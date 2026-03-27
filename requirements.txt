@@ -7,3 +7,4 @@ requests
 google-genai
 python-dotenv
 APScheduler
+psycopg2-binary
