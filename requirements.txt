@@ -1,0 +1,9 @@
+flask
+flask-cors
+yfinance
+pandas
+numpy
+requests
+google-genai
+python-dotenv
+APScheduler
