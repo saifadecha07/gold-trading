@@ -14,27 +14,53 @@ from google import genai
 # ==========================================
 STARTING_CAPITAL      = 1500.0
 DB_FILE               = os.getenv("DB_PATH", "trade_history.db")
+DATABASE_URL          = os.getenv("DATABASE_URL")
+_DB_IS_POSTGRES       = bool(DATABASE_URL)
+
+if _DB_IS_POSTGRES:
+    import psycopg2
+    import psycopg2.extras
 
 
 def _get_db():
-    conn = sqlite3.connect(DB_FILE)
-    conn.row_factory = sqlite3.Row
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS trades (
-            id               INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp        TEXT,
-            action           TEXT,
-            amount_thb       REAL,
-            stop_loss_price  REAL,
-            take_profit_price REAL,
-            confidence_score REAL,
-            reasoning        TEXT,
-            cash_after       REAL,
-            gold_value_after REAL
-        )
-    """)
-    conn.commit()
-    return conn
+    if _DB_IS_POSTGRES:
+        conn = psycopg2.connect(DATABASE_URL)
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS trades (
+                    id               SERIAL PRIMARY KEY,
+                    timestamp        TEXT,
+                    action           TEXT,
+                    amount_thb       REAL,
+                    stop_loss_price  REAL,
+                    take_profit_price REAL,
+                    confidence_score REAL,
+                    reasoning        TEXT,
+                    cash_after       REAL,
+                    gold_value_after REAL
+                )
+            """)
+        conn.commit()
+        return conn
+    else:
+        conn = sqlite3.connect(DB_FILE)
+        conn.row_factory = sqlite3.Row
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS trades (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp        TEXT,
+                action           TEXT,
+                amount_thb       REAL,
+                stop_loss_price  REAL,
+                take_profit_price REAL,
+                confidence_score REAL,
+                reasoning        TEXT,
+                cash_after       REAL,
+                gold_value_after REAL
+            )
+        """)
+        conn.commit()
+        return conn
 GEMINI_API_KEY        = os.getenv("GEMINI_API_KEY")
 FINNHUB_API_KEY       = os.getenv("FINNHUB_API_KEY")
 ALPHA_VANTAGE_API_KEY = os.getenv("ALPHA_VANTAGE_API_KEY")
@@ -383,22 +409,26 @@ def call_llm(prompt: str) -> dict:
 # ==========================================
 def load_history():
     conn = _get_db()
-    rows = conn.execute("SELECT * FROM trades ORDER BY id DESC").fetchall()
+    if _DB_IS_POSTGRES:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT * FROM trades ORDER BY id DESC")
+            rows = [dict(r) for r in cur.fetchall()]
+    else:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM trades ORDER BY id DESC").fetchall()]
     conn.close()
-    return {
-        "starting_capital": STARTING_CAPITAL,
-        "trades": [dict(r) for r in rows],
-    }
+    return {"starting_capital": STARTING_CAPITAL, "trades": rows}
 
 
 def save_trade(decision: dict, capital: float, gold_value_thb: float):
     conn = _get_db()
-    conn.execute("""
+    ph = "%s" if _DB_IS_POSTGRES else "?"
+    sql = f"""
         INSERT INTO trades
             (timestamp, action, amount_thb, stop_loss_price, take_profit_price,
              confidence_score, reasoning, cash_after, gold_value_after)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
+        VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+    """
+    params = (
         datetime.now().isoformat(),
         decision.get("action"),
         decision.get("amount_thb"),
@@ -408,10 +438,15 @@ def save_trade(decision: dict, capital: float, gold_value_thb: float):
         decision.get("reasoning"),
         capital,
         gold_value_thb,
-    ))
+    )
+    if _DB_IS_POSTGRES:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+    else:
+        conn.execute(sql, params)
     conn.commit()
     conn.close()
-    print(f"[LOG] Saved to {DB_FILE}")
+    print(f"[LOG] Trade saved")
 
 
 # ==========================================
