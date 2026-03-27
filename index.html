@@ -1,0 +1,913 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Gold Trade Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: 'Segoe UI', Tahoma, sans-serif;
+    background: #f4f5f7;
+    color: #1a1a2e;
+    min-height: 100vh;
+  }
+
+  /* ── Header ─────────────────────────────────────────── */
+  header {
+    background: #fff;
+    border-bottom: 1px solid #e8e8ee;
+    padding: 14px 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    position: sticky; top: 0; z-index: 100;
+  }
+  .logo-area { display: flex; align-items: center; gap: 12px; }
+  .logo-badge {
+    width: 42px; height: 42px; border-radius: 10px;
+    background: linear-gradient(135deg,#c8a84b,#e8c96a);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 900; font-size: 16px; color: #fff;
+  }
+  .logo-text h1 { font-size: 18px; font-weight: 700; color: #1a1a2e; }
+  .logo-text p  { font-size: 12px; color: #888; }
+  .header-right { display: flex; align-items: center; gap: 20px; }
+  .live-badge {
+    display: flex; align-items: center; gap: 6px;
+    font-size: 13px; font-weight: 600; color: #22c55e;
+  }
+  .live-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #22c55e;
+    animation: pulse 1.5s infinite;
+  }
+  @keyframes pulse {
+    0%,100% { opacity:1; }
+    50%      { opacity:.3; }
+  }
+  .updated-at { font-size: 12px; color: #888; }
+
+  /* ── Layout ─────────────────────────────────────────── */
+  main { max-width: 1440px; margin: 0 auto; padding: 20px 24px; }
+
+  /* ── Top stat cards ─────────────────────────────────── */
+  .stats-grid {
+    display: grid;
+    grid-template-columns: 280px 1fr 1fr 1fr;
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+  .card {
+    background: #fff;
+    border-radius: 14px;
+    padding: 20px 22px;
+    box-shadow: 0 1px 4px rgba(0,0,0,.06);
+  }
+  .card-label {
+    font-size: 11px; font-weight: 600; letter-spacing: .8px;
+    color: #aaa; text-transform: uppercase; margin-bottom: 10px;
+  }
+
+  /* recommendation card */
+  .rec-card { border: 2px solid #e8e8ee; }
+  .rec-badge {
+    width: 100%; padding: 12px;
+    border-radius: 10px;
+    font-size: 28px; font-weight: 900;
+    text-align: center;
+    margin-bottom: 10px;
+  }
+  .rec-HOLD  { background: #fef9e7; color: #d4a017; }
+  .rec-BUY   { background: #edfaf1; color: #16a34a; }
+  .rec-SELL  { background: #fef2f2; color: #dc2626; }
+  .rec-sub   { font-size: 11px; color: #999; text-align: center; line-height: 1.5; }
+
+  /* price cards */
+  .stat-big   { font-size: 32px; font-weight: 700; margin-bottom: 4px; }
+  .stat-change { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 4px; }
+  .stat-change.up   { color: #22c55e; }
+  .stat-change.down { color: #ef4444; }
+  .stat-sub   { font-size: 12px; color: #aaa; margin-top: 2px; }
+  .gold-now-price { font-size: 32px; font-weight: 700; color: #c8a84b; margin-bottom: 4px; }
+
+  /* ── Main chart card ─────────────────────────────────── */
+  .chart-card { background:#fff; border-radius:14px; padding:22px; box-shadow:0 1px 4px rgba(0,0,0,.06); margin-bottom:20px; }
+  .chart-header { display:flex; align-items:center; justify-content:space-between; margin-bottom:16px; }
+  .chart-title  { font-size:15px; font-weight:700; border-left:3px solid #c8a84b; padding-left:10px; }
+  .tf-btns { display:flex; gap:6px; }
+  .tf-btn {
+    padding: 5px 14px; border-radius: 8px; border: 1px solid #e0e0e0;
+    font-size: 12px; font-weight: 600; cursor: pointer;
+    background: #f4f5f7; color: #555; transition: all .2s;
+  }
+  .tf-btn.active { background:#c8a84b; color:#fff; border-color:#c8a84b; }
+  .chart-legend { display:flex; gap:18px; font-size:12px; margin-bottom:10px; }
+  .legend-item  { display:flex; align-items:center; gap:6px; }
+  .legend-box   { width:28px; height:3px; border-radius:2px; }
+  canvas#mainChart { width:100% !important; }
+
+  /* ── Section title ───────────────────────────────────── */
+  .section-title { font-size:16px; font-weight:700; border-left:3px solid #c8a84b; padding-left:10px; margin-bottom:16px; }
+
+  /* ── Indicators grid ─────────────────────────────────── */
+  .indicators-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-bottom:24px; }
+  .ind-card { background:#fff; border-radius:12px; padding:18px; box-shadow:0 1px 4px rgba(0,0,0,.06); position:relative; overflow:hidden; }
+  .ind-card .ind-border { position:absolute; left:0; top:0; bottom:0; width:4px; border-radius:12px 0 0 12px; }
+  .border-red    { background:#ef4444; }
+  .border-orange { background:#f59e0b; }
+  .border-blue   { background:#3b82f6; }
+  .border-purple { background:#8b5cf6; }
+  .border-green  { background:#22c55e; }
+  .border-gray   { background:#d1d5db; }
+  .ind-label  { font-size:11px; color:#aaa; font-weight:600; letter-spacing:.5px; margin-bottom:6px; }
+  .ind-value  { font-size:26px; font-weight:800; margin-bottom:2px; }
+  .ind-sub    { font-size:11px; color:#aaa; }
+  .ind-disabled { font-size:22px; font-weight:800; color:#ccc; }
+  .ind-disabled-sub { font-size:11px; color:#ccc; }
+  .sparkline-wrap { height:50px; margin-top:8px; }
+
+  /* ── Macro grid ──────────────────────────────────────── */
+  .macro-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-bottom:24px; }
+  .macro-card { background:#fff; border-radius:12px; padding:18px; box-shadow:0 1px 4px rgba(0,0,0,.06); position:relative; overflow:hidden; }
+  .macro-border { position:absolute; left:0; top:0; bottom:0; width:4px; border-radius:12px 0 0 12px; }
+  .border-red-m    { background:#ef4444; }
+  .border-orange-m { background:#f59e0b; }
+  .border-blue-m   { background:#3b82f6; }
+  .border-purple-m { background:#8b5cf6; }
+  .macro-label { font-size:11px; color:#aaa; font-weight:600; letter-spacing:.5px; margin-bottom:6px; }
+  .macro-value { font-size:24px; font-weight:800; margin-bottom:2px; }
+  .macro-signal { font-size:12px; font-weight:600; margin-bottom:2px; }
+  .macro-desc  { font-size:11px; color:#aaa; }
+  .signal-up   { color:#ef4444; }
+  .signal-down { color:#22c55e; }
+  .signal-warn { color:#f59e0b; }
+  .signal-safe { color:#3b82f6; }
+
+  /* ── Bottom row ──────────────────────────────────────── */
+  .bottom-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:24px; }
+  .rules-card  { background:#fff; border-radius:12px; padding:20px; box-shadow:0 1px 4px rgba(0,0,0,.06); }
+  .rules-title { font-size:13px; font-weight:700; margin-bottom:14px; display:flex; align-items:center; gap:8px; }
+  .rule-item { display:flex; align-items:flex-start; gap:10px; margin-bottom:10px; font-size:13px; line-height:1.5; }
+  .rule-dot { width:8px; height:8px; border-radius:50%; flex-shrink:0; margin-top:5px; }
+
+  .sessions-card { background:#fff; border-radius:12px; padding:20px; box-shadow:0 1px 4px rgba(0,0,0,.06); }
+  .sessions-title { font-size:13px; font-weight:700; margin-bottom:14px; display:flex; align-items:center; gap:8px; }
+  .session-row { display:flex; align-items:center; gap:12px; margin-bottom:12px; }
+  .session-name { font-size:13px; width:80px; flex-shrink:0; }
+  .session-bar-wrap { flex:1; height:10px; background:#f0f0f0; border-radius:6px; overflow:hidden; }
+  .session-bar { height:100%; border-radius:6px; }
+  .session-time { font-size:12px; color:#aaa; width:40px; text-align:right; }
+  .session-tip  { background:#f0fdf4; border-radius:8px; padding:10px 14px; font-size:12px; color:#16a34a; font-weight:600; margin-top:8px; }
+
+  /* ── News section ────────────────────────────────────── */
+  .news-section { background:#fff; border-radius:14px; padding:22px; box-shadow:0 1px 4px rgba(0,0,0,.06); margin-bottom:24px; }
+  .news-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:16px; margin-top:16px; }
+  .news-col-title { font-size:12px; font-weight:700; color:#888; text-transform:uppercase; letter-spacing:.6px; margin-bottom:10px; }
+  .news-item { border-left:3px solid #e8e8ee; padding-left:10px; margin-bottom:10px; }
+  .news-item a { font-size:13px; color:#1a1a2e; text-decoration:none; line-height:1.5; display:block; }
+  .news-item a:hover { color:#c8a84b; }
+  .news-meta { font-size:11px; color:#aaa; margin-top:2px; }
+  .sentiment-bull { color:#22c55e; font-weight:600; }
+  .sentiment-bear { color:#ef4444; font-weight:600; }
+  .sentiment-neut { color:#aaa; font-weight:600; }
+
+  /* ── Trade History ───────────────────────────────────── */
+  .history-section { background:#fff; border-radius:14px; padding:22px; box-shadow:0 1px 4px rgba(0,0,0,.06); margin-bottom:24px; }
+  .history-table { width:100%; border-collapse:collapse; font-size:13px; }
+  .history-table th { text-align:left; padding:8px 10px; color:#aaa; font-weight:600; font-size:11px; border-bottom:1px solid #f0f0f0; }
+  .history-table td { padding:9px 10px; border-bottom:1px solid #f5f5f5; }
+  .action-buy  { background:#edfaf1; color:#16a34a; border-radius:6px; padding:2px 10px; font-weight:700; font-size:12px; }
+  .action-sell { background:#fef2f2; color:#dc2626; border-radius:6px; padding:2px 10px; font-weight:700; font-size:12px; }
+  .action-hold { background:#fef9e7; color:#d4a017; border-radius:6px; padding:2px 10px; font-weight:700; font-size:12px; }
+
+  /* ── Run Agent button ────────────────────────────────── */
+  .run-btn {
+    background: linear-gradient(135deg,#c8a84b,#e8c96a);
+    color: #fff; border: none; border-radius: 10px;
+    padding: 12px 28px; font-size: 14px; font-weight: 700;
+    cursor: pointer; transition: opacity .2s;
+  }
+  .run-btn:hover { opacity:.88; }
+  .run-btn:disabled { opacity:.5; cursor:not-allowed; }
+
+  /* ── Decision modal overlay ──────────────────────────── */
+  .overlay {
+    display:none; position:fixed; inset:0;
+    background:rgba(0,0,0,.45); z-index:999;
+    align-items:center; justify-content:center;
+  }
+  .overlay.show { display:flex; }
+  .modal {
+    background:#fff; border-radius:16px; padding:30px;
+    max-width:540px; width:90%; box-shadow:0 8px 40px rgba(0,0,0,.18);
+  }
+  .modal h2 { font-size:18px; margin-bottom:16px; }
+  .modal-action { font-size:36px; font-weight:900; text-align:center; margin-bottom:8px; }
+  .modal-field  { display:flex; justify-content:space-between; font-size:13px; padding:6px 0; border-bottom:1px solid #f0f0f0; }
+  .modal-reasoning { font-size:12px; color:#555; line-height:1.6; margin-top:10px; background:#f9f9f9; border-radius:8px; padding:12px; max-height:180px; overflow-y:auto; }
+  .modal-close { background:#f4f5f7; border:none; border-radius:8px; padding:9px 22px; font-size:13px; font-weight:600; cursor:pointer; margin-top:16px; }
+
+  /* ── Loading spinner ─────────────────────────────────── */
+  .spinner { display:inline-block; width:16px; height:16px; border:2px solid #fff; border-top-color:transparent; border-radius:50%; animation:spin .7s linear infinite; vertical-align:middle; margin-right:6px; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+
+  /* ── Portfolio row ───────────────────────────────────── */
+  .portfolio-row { display:flex; align-items:center; gap:16px; margin-bottom:18px; flex-wrap:wrap; }
+  .pf-field { display:flex; flex-direction:column; }
+  .pf-field label { font-size:11px; color:#aaa; font-weight:600; margin-bottom:4px; }
+  .pf-input { border:1px solid #e0e0e0; border-radius:8px; padding:8px 12px; font-size:14px; width:130px; }
+
+  @media(max-width:1024px) {
+    .stats-grid        { grid-template-columns:1fr 1fr; }
+    .indicators-grid   { grid-template-columns:repeat(2,1fr); }
+    .macro-grid        { grid-template-columns:repeat(2,1fr); }
+    .bottom-grid       { grid-template-columns:1fr; }
+    .news-grid         { grid-template-columns:1fr; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ══ Header ══════════════════════════════════════════════════════════════ -->
+<header>
+  <div class="logo-area">
+    <div class="logo-badge">Au</div>
+    <div class="logo-text">
+      <h1>Gold Trade Dashboard</h1>
+      <p>Master Data Template: เวโกเวลอป 67 | Swing Trading (H4/D1)</p>
+    </div>
+  </div>
+  <div class="header-right">
+    <div class="live-badge">
+      <div class="live-dot"></div>
+      LIVE (Connected to Backend)
+    </div>
+    <div class="updated-at">อัปเดตล่าสุด: <span id="updatedAt">--:--:--</span></div>
+  </div>
+</header>
+
+<!-- ══ Main ════════════════════════════════════════════════════════════════ -->
+<main>
+
+  <!-- Top stats -->
+  <div class="stats-grid">
+    <!-- Recommendation -->
+    <div class="card rec-card">
+      <div class="card-label">System Recommendation</div>
+      <div class="rec-badge rec-HOLD" id="recBadge">HOLD</div>
+      <div class="rec-sub" id="recSub">กำลังโหลดผลวิเคราะห์ล่าสุด...</div>
+      <div style="margin-top:8px;font-size:11px;color:#bbb;text-align:center;" id="recUpdated"></div>
+      <div style="margin-top:2px;font-size:11px;color:#bbb;text-align:center;" id="recNextRun"></div>
+    </div>
+    <!-- XAU/USD -->
+    <div class="card">
+      <div class="card-label">XAU/USD (Spot)</div>
+      <div class="stat-big" id="xauusd">—</div>
+      <div class="stat-change up" id="xauusdChange"><span id="xauusdChangeIcon">▲</span> <span id="xauusdChangeVal">—</span></div>
+      <div class="stat-sub">ราคาทองโลก Spot</div>
+    </div>
+    <!-- USD/THB -->
+    <div class="card">
+      <div class="card-label">USD/THB (ค่าเงินบาท)</div>
+      <div class="stat-big" id="usdthb">—</div>
+      <div class="stat-change" id="usdthbChange"><span id="usdthbDir">▲</span> <span id="usdthbLabel">—</span></div>
+      <div class="stat-sub">อัตราแลกเปลี่ยน</div>
+    </div>
+    <!-- Gold Now -->
+    <div class="card">
+      <div class="card-label">Gold Now (บาทอง 96.5%)</div>
+      <div class="gold-now-price" id="goldNow">—</div>
+      <div class="stat-sub">ราคาซื้อคืน ~<span id="buyBack">—</span></div>
+      <div class="stat-sub">ราคาขายออก (ประมาณ)</div>
+    </div>
+  </div>
+
+  <!-- Main chart -->
+  <div class="chart-card">
+    <div class="chart-header">
+      <div class="chart-title">XAUUSD Price with EMA 14/30</div>
+      <div class="tf-btns">
+        <button class="tf-btn" data-tf="1H">1H</button>
+        <button class="tf-btn active" data-tf="4H">4H</button>
+        <button class="tf-btn" data-tf="D1">D1</button>
+        <button class="tf-btn" data-tf="W1">W1</button>
+      </div>
+    </div>
+    <div style="display:flex; justify-content:flex-end;">
+      <div class="chart-legend">
+        <div class="legend-item"><div class="legend-box" style="background:#c8a84b;height:3px;"></div> XAU/USD</div>
+        <div class="legend-item"><div class="legend-box" style="background:#22c55e; border-top:2px dashed #22c55e; height:0;width:28px;"></div> EMA 14</div>
+        <div class="legend-item"><div class="legend-box" style="border-top:2px dashed #ef4444; height:0;width:28px;"></div> EMA 30</div>
+      </div>
+    </div>
+    <canvas id="mainChart" height="90"></canvas>
+  </div>
+
+  <!-- Technical Indicators -->
+  <div class="section-title">Technical Indicators</div>
+  <div class="indicators-grid">
+
+    <!-- MA Crossover -->
+    <div class="ind-card">
+      <div class="ind-border border-red" id="maBorder"></div>
+      <div class="ind-label">MA Crossover (EMA 14/30)</div>
+      <div class="ind-value" id="maSignal" style="color:#ef4444; font-size:18px;">Death Cross ↘</div>
+      <div class="ind-sub" id="maDetail">EMA14 (—) &lt; EMA30 (—)</div>
+      <div class="sparkline-wrap"><canvas id="sparkMA"></canvas></div>
+    </div>
+
+    <!-- RSI -->
+    <div class="ind-card">
+      <div class="ind-border border-orange"></div>
+      <div class="ind-label">RSI (14)</div>
+      <div class="ind-value" id="rsiVal" style="color:#f59e0b;">—</div>
+      <div class="ind-sub" id="rsiLabel">เป็นกลาง</div>
+      <div class="sparkline-wrap"><canvas id="sparkRSI"></canvas></div>
+    </div>
+
+    <!-- MACD -->
+    <div class="ind-card">
+      <div class="ind-border border-blue"></div>
+      <div class="ind-label">MACD</div>
+      <div class="ind-value" id="macdVal" style="color:#3b82f6;">—</div>
+      <div class="ind-sub" id="macdLabel">Histogram</div>
+      <div class="sparkline-wrap"><canvas id="sparkMACD"></canvas></div>
+    </div>
+
+    <!-- ATR -->
+    <div class="ind-card">
+      <div class="ind-border border-purple"></div>
+      <div class="ind-label">ATR (Volatility)</div>
+      <div class="ind-value" id="atrVal" style="color:#8b5cf6;">—</div>
+      <div class="ind-sub" id="atrLabel">ผันผวนสูง!</div>
+      <div class="sparkline-wrap"><canvas id="sparkATR"></canvas></div>
+    </div>
+
+    <!-- Fibonacci -->
+    <div class="ind-card">
+      <div class="ind-border border-green"></div>
+      <div class="ind-label">Fibonacci Retracement</div>
+      <div class="ind-value" id="fiboVal" style="color:#22c55e;">—</div>
+      <div class="ind-sub" id="fiboDetail">High:— Low:—</div>
+    </div>
+
+    <!-- Bollinger Bands -->
+    <div class="ind-card">
+      <div class="ind-border border-blue"></div>
+      <div class="ind-label">Bollinger Bands (20,2)</div>
+      <div class="ind-value" id="bbStatus" style="color:#3b82f6; font-size:20px;">กลาง Band</div>
+      <div class="ind-sub" id="bbLabel">ปกติ</div>
+    </div>
+
+    <!-- ROC (disabled) -->
+    <div class="ind-card">
+      <div class="ind-border border-gray"></div>
+      <div class="ind-label" style="color:#ccc;">ROC (Rate of Change)</div>
+      <div class="ind-disabled">DISABLED</div>
+      <div class="ind-disabled-sub">ปิดเพื่อลด Rate Limit API</div>
+    </div>
+
+    <!-- Stochastic (disabled) -->
+    <div class="ind-card">
+      <div class="ind-border border-gray"></div>
+      <div class="ind-label" style="color:#ccc;">Stochastic (14,3,3)</div>
+      <div class="ind-disabled">DISABLED</div>
+      <div class="ind-disabled-sub">ปิดเพื่อลด Rate Limit API</div>
+    </div>
+
+  </div>
+
+  <!-- Macro & Intermarket -->
+  <div class="section-title">Macro &amp; Intermarket Indicators</div>
+  <div class="macro-grid">
+
+    <!-- DXY -->
+    <div class="macro-card">
+      <div class="macro-border border-red-m"></div>
+      <div class="macro-label">DXY (Dollar Index)</div>
+      <div class="macro-value" id="dxyVal">—</div>
+      <div class="macro-signal signal-up" id="dxySignal">—</div>
+      <div class="macro-desc">DXY ↑ = ทอง ↓ / DXY ↓ = ทอง ↑</div>
+      <div class="sparkline-wrap"><canvas id="sparkDXY"></canvas></div>
+    </div>
+
+    <!-- US 10Y -->
+    <div class="macro-card">
+      <div class="macro-border border-orange-m"></div>
+      <div class="macro-label">US 10-Year Treasury Yield</div>
+      <div class="macro-value" id="us10yVal">—</div>
+      <div class="macro-signal signal-down" id="us10ySignal">—</div>
+      <div class="macro-desc">Yield ↑ = กดทอง / Yield ↓ = หนุนทอง</div>
+      <div class="sparkline-wrap"><canvas id="sparkUS10Y"></canvas></div>
+    </div>
+
+    <!-- VIX -->
+    <div class="macro-card">
+      <div class="macro-border border-blue-m"></div>
+      <div class="macro-label">VIX Index (Fear Gauge)</div>
+      <div class="macro-value" id="vixVal">—</div>
+      <div class="macro-signal signal-safe" id="vixSignal">—</div>
+      <div class="macro-desc">VIX ↑ = ตลาดกลัว = ทองขึ้น</div>
+      <div class="sparkline-wrap"><canvas id="sparkVIX"></canvas></div>
+    </div>
+
+    <!-- USD/THB -->
+    <div class="macro-card">
+      <div class="macro-border border-purple-m"></div>
+      <div class="macro-label">USD/THB (ตัวคูณ Gold Now)</div>
+      <div class="macro-value" id="usdthbMacro">—</div>
+      <div class="macro-signal" id="usdthbMacroSignal">—</div>
+      <div class="macro-desc">บาทอ่อน = Gold Now แพง / บาทแข็ง = ถูก</div>
+      <div class="sparkline-wrap"><canvas id="sparkUSDTHB"></canvas></div>
+    </div>
+  </div>
+
+  <!-- Bottom: Rules + Sessions -->
+  <div class="bottom-grid">
+    <div class="rules-card">
+      <div class="rules-title">📋 กฎการตัดสินใจ (Trading Rules)</div>
+      <div class="rule-item">
+        <div class="rule-dot" style="background:#22c55e;"></div>
+        <div><strong>BUY</strong>: EMA14 ตัดขึ้น 30 + บาทอ่อนค่า + ข่าวสนับสนุน + RSI &lt; 70</div>
+      </div>
+      <div class="rule-item">
+        <div class="rule-dot" style="background:#ef4444;"></div>
+        <div><strong>SELL/TP</strong>: RSI &gt; 70 + ชนแนวต้าน Fibonacci + DXY กลับตัวแข็ง</div>
+      </div>
+      <div class="rule-item">
+        <div class="rule-dot" style="background:#f59e0b;"></div>
+        <div><strong>HOLD</strong>: ราคาวิ่งในกรอบ Bollinger Bands หรือ Spread ห่างเกินไป</div>
+      </div>
+      <div class="rule-item">
+        <div class="rule-dot" style="background:#ef4444;"></div>
+        <div><strong>STOP LOSS</strong>: ใช้ ATR × 1.5 จากจุดเข้า — ตั้ง Trailing Stop</div>
+      </div>
+    </div>
+    <div class="sessions-card">
+      <div class="sessions-title">⏰ ช่วงเวลาผันผวนสูง</div>
+      <div class="session-row">
+        <div class="session-name">Asian</div>
+        <div class="session-bar-wrap"><div class="session-bar" style="width:55%;background:#22c55e;"></div></div>
+        <div class="session-time">07-14</div>
+      </div>
+      <div class="session-row">
+        <div class="session-name">London</div>
+        <div class="session-bar-wrap"><div class="session-bar" style="width:70%;background:#f59e0b;"></div></div>
+        <div class="session-time">14-19</div>
+      </div>
+      <div class="session-row">
+        <div class="session-name">NY Overlap</div>
+        <div class="session-bar-wrap"><div class="session-bar" style="width:100%;background:#ef4444;"></div></div>
+        <div class="session-time">19-23</div>
+      </div>
+      <div class="session-row">
+        <div class="session-name">After Hours</div>
+        <div class="session-bar-wrap"><div class="session-bar" style="width:30%;background:#22c55e;"></div></div>
+        <div class="session-time">23-07</div>
+      </div>
+      <div class="session-tip">⚡ แนะนำ: 19:00 – 23:00 น. (London-NY Overlap)</div>
+    </div>
+  </div>
+
+
+  <!-- News -->
+  <div class="news-section">
+    <div class="section-title">ข่าวและ Sentiment</div>
+    <div class="news-grid">
+      <div>
+        <div class="news-col-title">Finnhub — Macro / Geopolitics</div>
+        <div id="newsFinnhub"><div style="color:#ccc;font-size:13px;">กำลังโหลด...</div></div>
+      </div>
+      <div>
+        <div class="news-col-title">Yahoo Finance — Gold Specific</div>
+        <div id="newsYahoo"><div style="color:#ccc;font-size:13px;">กำลังโหลด...</div></div>
+      </div>
+      <div>
+        <div class="news-col-title">Alpha Vantage — AI Sentiment (GLD)</div>
+        <div id="newsAlpha"><div style="color:#ccc;font-size:13px;">กำลังโหลด...</div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Trade History -->
+  <div class="history-section">
+    <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:16px;">
+      <div class="section-title" style="margin:0;">Trade History</div>
+      <button class="run-btn" style="font-size:12px;padding:8px 18px;" onclick="loadHistory()">↺ Refresh</button>
+    </div>
+    <div style="overflow-x:auto;">
+      <table class="history-table">
+        <thead>
+          <tr>
+            <th>Timestamp</th>
+            <th>Action</th>
+            <th>Amount (THB)</th>
+            <th>Stop Loss (USD)</th>
+            <th>Take Profit (USD)</th>
+            <th>Confidence</th>
+            <th>Cash After</th>
+            <th>Gold After</th>
+          </tr>
+        </thead>
+        <tbody id="historyBody">
+          <tr><td colspan="8" style="color:#ccc;text-align:center;padding:20px;">ยังไม่มีประวัติ</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+</main>
+
+<!-- ══ Decision Modal ══════════════════════════════════════════════════════ -->
+<div class="overlay" id="decisionOverlay">
+  <div class="modal">
+    <h2>AI Trading Decision</h2>
+    <div class="modal-action" id="modalAction">—</div>
+    <div class="modal-field"><span>Amount (THB)</span><strong id="modalAmount">—</strong></div>
+    <div class="modal-field"><span>Stop Loss (USD)</span><strong id="modalSL">—</strong></div>
+    <div class="modal-field"><span>Take Profit (USD)</span><strong id="modalTP">—</strong></div>
+    <div class="modal-field"><span>Confidence</span><strong id="modalConf">—</strong></div>
+    <div class="modal-reasoning" id="modalReasoning"></div>
+    <button class="modal-close" onclick="document.getElementById('decisionOverlay').classList.remove('show')">ปิด</button>
+  </div>
+</div>
+
+<script>
+// ── Config ──────────────────────────────────────────────────────────────────
+const API = "";          // same origin
+let currentTF  = "4H";
+let mainChart  = null;
+let sparklines = {};
+let marketData = null;
+
+// ── Sparkline helper ─────────────────────────────────────────────────────────
+function makeSparkline(id, values, color, fill = false) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const ctx = el.getContext("2d");
+  if (sparklines[id]) { sparklines[id].destroy(); }
+  const clean = (values || []).filter(v => v != null);
+  sparklines[id] = new Chart(ctx, {
+    type: "line",
+    data: {
+      labels: clean.map((_, i) => i),
+      datasets: [{
+        data: clean, borderColor: color, borderWidth: 2,
+        pointRadius: 0, fill: fill,
+        backgroundColor: fill ? color.replace(")", ",.15)").replace("rgb","rgba") : "transparent",
+        tension: 0.4,
+      }]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { display: false }, tooltip: { enabled: false } },
+      scales: { x: { display: false }, y: { display: false } },
+      animation: false,
+    }
+  });
+}
+
+// ── Main chart ───────────────────────────────────────────────────────────────
+function renderMainChart(chart) {
+  const ctx = document.getElementById("mainChart").getContext("2d");
+  if (mainChart) mainChart.destroy();
+  mainChart = new Chart(ctx, {
+    type: "line",
+    data: {
+      labels: chart.timestamps,
+      datasets: [
+        {
+          label: "XAU/USD",
+          data: chart.close,
+          borderColor: "#c8a84b", borderWidth: 2.5,
+          pointRadius: 0, tension: 0.3, fill: true,
+          backgroundColor: "rgba(200,168,75,.08)",
+          order: 1,
+        },
+        {
+          label: "EMA 14",
+          data: chart.ema14,
+          borderColor: "#22c55e", borderWidth: 1.5, borderDash: [5,4],
+          pointRadius: 0, tension: 0.3, fill: false,
+          order: 2,
+        },
+        {
+          label: "EMA 30",
+          data: chart.ema30,
+          borderColor: "#ef4444", borderWidth: 1.5, borderDash: [5,4],
+          pointRadius: 0, tension: 0.3, fill: false,
+          order: 3,
+        },
+      ]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: true,
+      interaction: { mode: "index", intersect: false },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          callbacks: {
+            label: ctx => `${ctx.dataset.label}: ${ctx.parsed.y?.toFixed(3)}`,
+          }
+        }
+      },
+      scales: {
+        x: {
+          ticks: {
+            maxTicksLimit: 10,
+            font: { size: 10 },
+            maxRotation: 0,
+          },
+          grid: { color: "#f0f0f0" }
+        },
+        y: {
+          ticks: { font: { size: 10 } },
+          grid: { color: "#f0f0f0" }
+        }
+      },
+      animation: false,
+    }
+  });
+}
+
+// ── Update DOM from market data ──────────────────────────────────────────────
+function applyMarket(d) {
+  marketData = d;
+  document.getElementById("updatedAt").textContent = d.updated_at || "--:--:--";
+
+  // Prices
+  const p = d.prices;
+  document.getElementById("xauusd").textContent = p.xauusd?.toLocaleString("en-US", { minimumFractionDigits: 3 }) ?? "—";
+  const chg = p.xauusd_change ?? 0;
+  const chgEl = document.getElementById("xauusdChange");
+  const chgIcon = document.getElementById("xauusdChangeIcon");
+  const chgVal  = document.getElementById("xauusdChangeVal");
+  chgEl.className = "stat-change " + (chg >= 0 ? "up" : "down");
+  chgIcon.textContent = chg >= 0 ? "▲" : "▼";
+  chgVal.textContent  = (chg >= 0 ? "+" : "") + chg.toFixed(3);
+
+  // USD/THB
+  const usdthb = d.macro?.usd_thb;
+  document.getElementById("usdthb").textContent = typeof usdthb === "number" ? usdthb.toFixed(2) : usdthb ?? "—";
+  const roc = d.macro?.roc_usd_thb ?? 0;
+  const usdDir = document.getElementById("usdthbDir");
+  const usdLbl = document.getElementById("usdthbLabel");
+  const usdChgEl = document.getElementById("usdthbChange");
+  if (typeof roc === "number" && roc > 0) {
+    usdDir.textContent = "▲"; usdLbl.textContent = "บาทอ่อนค่า";
+    usdChgEl.className = "stat-change down";
+  } else {
+    usdDir.textContent = "▼"; usdLbl.textContent = "บาทแข็งค่า";
+    usdChgEl.className = "stat-change up";
+  }
+
+  // Gold Now
+  document.getElementById("goldNow").textContent = p.gold_now_thb ? p.gold_now_thb.toLocaleString("th-TH") : "—";
+  document.getElementById("buyBack").textContent  = p.buy_back_thb ? p.buy_back_thb.toLocaleString("th-TH") : "—";
+
+  // Indicators
+  const ind = d.indicators;
+
+  // MA
+  const isGolden = ind.ma_signal === "Golden Cross";
+  document.getElementById("maSignal").textContent = isGolden ? "Golden Cross ↗" : "Death Cross ↘";
+  document.getElementById("maSignal").style.color = isGolden ? "#22c55e" : "#ef4444";
+  document.getElementById("maBorder").className = "ind-border " + (isGolden ? "border-green" : "border-red");
+  document.getElementById("maDetail").textContent = `EMA14 (${ind.ema14}) ${isGolden ? ">" : "<"} EMA30 (${ind.ema30})`;
+
+  // RSI
+  const rsi = ind.rsi;
+  document.getElementById("rsiVal").textContent = rsi ?? "—";
+  document.getElementById("rsiLabel").textContent = rsi >= 70 ? "ซื้อมากเกิน (Overbought)" : rsi <= 30 ? "ขายมากเกิน (Oversold)" : "เป็นกลาง";
+
+  // MACD
+  const macdH = ind.macd_histogram;
+  document.getElementById("macdVal").textContent = macdH != null ? macdH.toFixed(2) : "—";
+  document.getElementById("macdLabel").textContent = `Histogram ${macdH >= 0 ? "บวก (Buy)" : "ลบ (Sell)"}`;
+  document.getElementById("macdVal").style.color = macdH >= 0 ? "#22c55e" : "#ef4444";
+
+  // ATR
+  document.getElementById("atrVal").textContent = ind.atr ?? "—";
+
+  // Fibonacci
+  document.getElementById("fiboVal").textContent = (ind.fibo_pct ?? "—") + "%";
+  document.getElementById("fiboDetail").textContent = `High:${ind.fibo_high} Low:${ind.fibo_low}`;
+
+  // BB
+  const bb = ind.bb_status;
+  document.getElementById("bbStatus").textContent = bb;
+  document.getElementById("bbStatus").style.color = bb === "Upper Band" ? "#ef4444" : bb === "Lower Band" ? "#22c55e" : "#3b82f6";
+  document.getElementById("bbLabel").textContent = bb === "กลาง Band" ? "ปกติ" : bb === "Upper Band" ? "แนวต้านบน" : "แนวรับล่าง";
+
+  // Macro
+  const m = d.macro;
+  document.getElementById("dxyVal").textContent = typeof m.dxy === "number" ? m.dxy.toFixed(2) : m.dxy ?? "—";
+  document.getElementById("dxySignal").textContent = "ปรับเพิ่มขึ้น ↑";
+
+  document.getElementById("us10yVal").textContent = typeof m.us10y === "number" ? m.us10y.toFixed(2) + "%" : m.us10y ?? "—";
+  document.getElementById("us10ySignal").textContent = "ปรับลดลง ↓";
+
+  const vix = m.vix;
+  document.getElementById("vixVal").textContent = typeof vix === "number" ? vix.toFixed(1) : vix ?? "—";
+  document.getElementById("vixSignal").textContent = vix > 25 ? "กังวลสูง (Safe Haven)" : "ตลาดสงบ";
+  document.getElementById("vixSignal").className = "macro-signal " + (vix > 25 ? "signal-warn" : "signal-safe");
+
+  document.getElementById("usdthbMacro").textContent = typeof m.usd_thb === "number" ? m.usd_thb.toFixed(2) : m.usd_thb ?? "—";
+  const macroRoc = m.roc_usd_thb;
+  const macroSigEl = document.getElementById("usdthbMacroSignal");
+  if (typeof macroRoc === "number" && macroRoc > 0) {
+    macroSigEl.textContent = "กดดันราคาทองไทย ↓"; macroSigEl.className = "macro-signal signal-up";
+  } else {
+    macroSigEl.textContent = "หนุนราคาทองไทย ↑"; macroSigEl.className = "macro-signal signal-down";
+  }
+
+  // Sparklines from chart data (use close prices for MA sparkline)
+  const closeVals = d.chart?.close ?? [];
+  makeSparkline("sparkMA",   closeVals, "rgb(239,68,68)", true);
+  makeSparkline("sparkRSI",  closeVals.map(() => rsi), "rgb(245,158,11)", true);  // flat; real RSI series not in chart
+  makeSparkline("sparkMACD", closeVals, "rgb(59,130,246)", false);
+  makeSparkline("sparkATR",  closeVals, "rgb(139,92,246)", true);
+
+  // Main chart
+  renderMainChart(d.chart);
+}
+
+// ── Fetch market data ────────────────────────────────────────────────────────
+async function loadMarket() {
+  try {
+    const res  = await fetch(`${API}/api/market?tf=${currentTF}`);
+    const json = await res.json();
+    if (json.ok) applyMarket(json.data);
+  } catch(e) {
+    console.error("Market fetch error", e);
+  }
+}
+
+// ── Macro sparklines ─────────────────────────────────────────────────────────
+async function loadMacroSparklines() {
+  try {
+    const res  = await fetch(`${API}/api/macro-sparklines`);
+    const json = await res.json();
+    if (!json.ok) return;
+    const d = json.data;
+    makeSparkline("sparkDXY",    d.dxy,    "rgb(239,68,68)",  true);
+    makeSparkline("sparkUS10Y",  d.us10y,  "rgb(245,158,11)", true);
+    makeSparkline("sparkVIX",    d.vix,    "rgb(59,130,246)", true);
+    makeSparkline("sparkUSDTHB", d.usdthb, "rgb(139,92,246)", true);
+  } catch(e) {
+    console.error("Macro sparklines error", e);
+  }
+}
+
+// ── News ─────────────────────────────────────────────────────────────────────
+function renderNewsItems(items, elId) {
+  const el = document.getElementById(elId);
+  if (!items || items.length === 0) {
+    el.innerHTML = '<div style="color:#ccc;font-size:13px;">ไม่มีข้อมูล</div>'; return;
+  }
+  el.innerHTML = items.map(n => {
+    let sentHtml = "";
+    if (n.sentiment) {
+      const cls = n.sentiment.toLowerCase().includes("bull") ? "sentiment-bull"
+                : n.sentiment.toLowerCase().includes("bear") ? "sentiment-bear" : "sentiment-neut";
+      sentHtml = `<span class="${cls}">[${n.sentiment}]</span> `;
+    }
+    return `<div class="news-item">
+      <a href="${n.url}" target="_blank" rel="noopener">${n.title}</a>
+      <div class="news-meta">${sentHtml}${n.source} — ${n.date}</div>
+    </div>`;
+  }).join("");
+}
+
+async function loadNews() {
+  try {
+    const res  = await fetch(`${API}/api/news`);
+    const json = await res.json();
+    if (!json.ok) return;
+    renderNewsItems(json.data.finnhub,    "newsFinnhub");
+    renderNewsItems(json.data.yahoo,      "newsYahoo");
+    renderNewsItems(json.data.alphavantage, "newsAlpha");
+  } catch(e) { console.error("News error", e); }
+}
+
+// ── Trade History ─────────────────────────────────────────────────────────────
+async function loadHistory() {
+  try {
+    const res  = await fetch(`${API}/api/history`);
+    const json = await res.json();
+    if (!json.ok) return;
+    const trades = (json.data.trades || []).slice().reverse();
+    const tbody  = document.getElementById("historyBody");
+    if (!trades.length) {
+      tbody.innerHTML = '<tr><td colspan="8" style="color:#ccc;text-align:center;padding:20px;">ยังไม่มีประวัติ</td></tr>';
+      return;
+    }
+    tbody.innerHTML = trades.map(t => {
+      const cls = t.action === "BUY" ? "action-buy" : t.action === "SELL" ? "action-sell" : "action-hold";
+      const ts  = t.timestamp ? t.timestamp.replace("T"," ").slice(0,19) : "—";
+      return `<tr>
+        <td>${ts}</td>
+        <td><span class="${cls}">${t.action}</span></td>
+        <td>${t.amount_thb ?? "—"}</td>
+        <td>${t.stop_loss_price ?? "—"}</td>
+        <td>${t.take_profit_price ?? "—"}</td>
+        <td>${t.confidence_score != null ? (t.confidence_score * 100).toFixed(0) + "%" : "—"}</td>
+        <td>${t.cash_after?.toFixed(2) ?? "—"}</td>
+        <td>${t.gold_value_after?.toFixed(2) ?? "—"}</td>
+      </tr>`;
+    }).join("");
+  } catch(e) { console.error("History error", e); }
+}
+
+// ── Latest Decision (auto) ────────────────────────────────────────────────────
+let _lastDecisionId = null;
+
+function _formatCountdown(isoStr) {
+  if (!isoStr) return "";
+  const diff = Math.max(0, Math.round((new Date(isoStr) - Date.now()) / 1000));
+  const h = Math.floor(diff / 3600);
+  const m = Math.floor((diff % 3600) / 60);
+  const s = diff % 60;
+  return `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`;
+}
+
+let _nextRunIso = null;
+setInterval(() => {
+  const el = document.getElementById("recNextRun");
+  if (el && _nextRunIso) el.textContent = `วิเคราะห์ครั้งถัดไป: ${_formatCountdown(_nextRunIso)}`;
+}, 1000);
+
+async function loadLatestDecision() {
+  try {
+    const res  = await fetch(`${API}/api/latest-decision`);
+    const json = await res.json();
+    if (!json.ok) return;
+    const { decision: d, next_run_at } = json.data;
+    _nextRunIso = next_run_at;
+
+    if (!d) {
+      document.getElementById("recSub").textContent = "ยังไม่มีผลวิเคราะห์ — รอรอบแรก";
+      return;
+    }
+
+    // Update badge
+    const badge = document.getElementById("recBadge");
+    badge.textContent = d.action;
+    badge.className   = `rec-badge rec-${d.action}`;
+    document.getElementById("recSub").textContent =
+      `Confidence: ${d.confidence_score != null ? (d.confidence_score * 100).toFixed(0) + "%" : "—"}`;
+    document.getElementById("recUpdated").textContent =
+      `อัปเดตล่าสุด: ${d.timestamp ? d.timestamp.replace("T", " ").slice(0, 19) : "—"}`;
+
+    // If new decision arrived, show modal
+    if (d.id && d.id !== _lastDecisionId) {
+      _lastDecisionId = d.id;
+      document.getElementById("modalAction").textContent = d.action;
+      document.getElementById("modalAction").style.color =
+        d.action === "BUY" ? "#16a34a" : d.action === "SELL" ? "#dc2626" : "#d4a017";
+      document.getElementById("modalAmount").textContent  = d.amount_thb ?? "—";
+      document.getElementById("modalSL").textContent      = d.stop_loss_price ?? "—";
+      document.getElementById("modalTP").textContent      = d.take_profit_price ?? "—";
+      document.getElementById("modalConf").textContent    =
+        d.confidence_score != null ? (d.confidence_score * 100).toFixed(0) + "%" : "—";
+      document.getElementById("modalReasoning").textContent = d.reasoning ?? "";
+      document.getElementById("decisionOverlay").classList.add("show");
+      loadHistory();
+    }
+  } catch(e) { console.error("Latest decision error", e); }
+}
+
+// ── Timeframe buttons ─────────────────────────────────────────────────────────
+document.querySelectorAll(".tf-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tf-btn").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    currentTF = btn.dataset.tf;
+    loadMarket();
+  });
+});
+
+// ── Close modal on overlay click ──────────────────────────────────────────────
+document.getElementById("decisionOverlay").addEventListener("click", function(e) {
+  if (e.target === this) this.classList.remove("show");
+});
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+(async function init() {
+  await loadMarket();
+  loadMacroSparklines();
+  loadNews();
+  loadHistory();
+  loadLatestDecision();
+  // Auto-refresh market every 60 seconds
+  setInterval(loadMarket, 60_000);
+  // Refresh news every 5 minutes
+  setInterval(loadNews, 300_000);
+  // Poll latest decision every 2 minutes
+  setInterval(loadLatestDecision, 120_000);
+})();
+</script>
+</body>
+</html>
