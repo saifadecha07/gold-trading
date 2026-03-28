@@ -362,20 +362,13 @@
       <div class="ind-sub" id="bbLabel">ปกติ</div>
     </div>
 
-    <!-- ROC (disabled) -->
+    <!-- ROC (14) -->
     <div class="ind-card">
-      <div class="ind-border border-gray"></div>
-      <div class="ind-label" style="color:#ccc;">ROC (Rate of Change)</div>
-      <div class="ind-disabled">DISABLED</div>
-      <div class="ind-disabled-sub">ปิดเพื่อลด Rate Limit API</div>
-    </div>
-
-    <!-- Stochastic (disabled) -->
-    <div class="ind-card">
-      <div class="ind-border border-gray"></div>
-      <div class="ind-label" style="color:#ccc;">Stochastic (14,3,3)</div>
-      <div class="ind-disabled">DISABLED</div>
-      <div class="ind-disabled-sub">ปิดเพื่อลด Rate Limit API</div>
+      <div class="ind-border border-purple"></div>
+      <div class="ind-label">ROC (14)</div>
+      <div class="ind-value" id="rocVal">—</div>
+      <div class="ind-sub" id="rocSub">Rate of Change</div>
+      <div class="sparkline-wrap"><canvas id="sparkROC"></canvas></div>
     </div>
 
   </div>
@@ -738,12 +731,23 @@ function applyMarket(d) {
     macroSigEl.textContent = "หนุนราคาทองไทย ↑"; macroSigEl.className = "macro-signal signal-down";
   }
 
+  // ROC (14)
+  const roc14 = ind.roc14;
+  const rocEl  = document.getElementById("rocVal");
+  const rocSub = document.getElementById("rocSub");
+  if (roc14 != null) {
+    rocEl.textContent = (roc14 >= 0 ? "+" : "") + roc14.toFixed(2) + "%";
+    rocEl.style.color = roc14 >= 0 ? "#16a34a" : "#dc2626";
+    rocSub.textContent = roc14 >= 0 ? "โมเมนตัมบวก (Buy)" : "โมเมนตัมลบ (Sell)";
+  }
+
   // Sparklines from chart data (use close prices for MA sparkline)
   const closeVals = d.chart?.close ?? [];
   makeSparkline("sparkMA",   closeVals, "rgb(239,68,68)", true);
-  makeSparkline("sparkRSI",  closeVals.map(() => rsi), "rgb(245,158,11)", true);  // flat; real RSI series not in chart
+  makeSparkline("sparkRSI",  closeVals.map(() => rsi), "rgb(245,158,11)", true);
   makeSparkline("sparkMACD", closeVals, "rgb(59,130,246)", false);
   makeSparkline("sparkATR",  closeVals, "rgb(139,92,246)", true);
+  makeSparkline("sparkROC",  closeVals, "rgb(168,85,247)", false);
 
   // Main chart
   renderMainChart(d.chart);

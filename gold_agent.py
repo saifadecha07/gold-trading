@@ -335,6 +335,9 @@ def calculate_indicators(df):
     df['Spread']     = df['High'] - df['Low']
     df['Avg_Spread'] = df['Spread'].rolling(14).mean()
 
+    # ROC (14)
+    df['ROC_14'] = df['Close'].pct_change(periods=14) * 100
+
     return df
 
 
