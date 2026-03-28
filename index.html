@@ -93,7 +93,7 @@
   .gold-now-price { font-size: 32px; font-weight: 700; color: #c8a84b; margin-bottom: 4px; }
 
   /* ── Main chart card ─────────────────────────────────── */
-  .chart-card { background:#fff; border-radius:14px; padding:22px; box-shadow:0 1px 4px rgba(0,0,0,.06); margin-bottom:20px; }
+  .chart-card { background:#fff; border-radius:18px; padding:28px; box-shadow:0 2px 16px rgba(0,0,0,.08); margin-bottom:24px; }
   .chart-header { display:flex; align-items:center; justify-content:space-between; margin-bottom:16px; }
   .chart-title  { font-size:15px; font-weight:700; border-left:3px solid #c8a84b; padding-left:10px; }
   .tf-btns { display:flex; gap:6px; }
@@ -106,7 +106,7 @@
   .chart-legend { display:flex; gap:18px; font-size:12px; margin-bottom:10px; }
   .legend-item  { display:flex; align-items:center; gap:6px; }
   .legend-box   { width:28px; height:3px; border-radius:2px; }
-  canvas#mainChart { width:100% !important; }
+  canvas#mainChart { width:100% !important; height:480px !important; }
 
   /* ── Section title ───────────────────────────────────── */
   .section-title { font-size:16px; font-weight:700; border-left:3px solid #c8a84b; padding-left:10px; margin-bottom:16px; }
@@ -303,7 +303,7 @@
         <div class="legend-item"><div class="legend-box" style="border-top:2px dashed #ef4444; height:0;width:28px;"></div> EMA 30</div>
       </div>
     </div>
-    <canvas id="mainChart" height="45"></canvas>
+    <canvas id="mainChart"></canvas>
   </div>
 
   <!-- Technical Indicators -->
@@ -600,7 +600,7 @@ function renderMainChart(chart) {
       ]
     },
     options: {
-      responsive: true, maintainAspectRatio: true,
+      responsive: true, maintainAspectRatio: false,
       interaction: { mode: "index", intersect: false },
       plugins: {
         legend: { display: false },
