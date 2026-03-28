@@ -166,6 +166,7 @@ def _build_market_snapshot(tf="4H"):
             "fibo_pct":         fibo_pct,
             "spread":           _safe(row["Spread"], 2),
             "avg_spread":       _safe(row["Avg_Spread"], 2),
+            "roc14":            _safe(row["ROC_14"], 2),
         },
         "macro": {
             "dxy":         macro.get("DXY", "N/A"),
