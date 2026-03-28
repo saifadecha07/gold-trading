@@ -523,7 +523,6 @@
   <div class="modal">
     <h2>AI Trading Decision</h2>
     <div class="modal-action" id="modalAction">—</div>
-    <div class="modal-field"><span>Amount (THB)</span><strong id="modalAmount">—</strong></div>
     <div class="modal-field"><span>Stop Loss (USD)</span><strong id="modalSL">—</strong></div>
     <div class="modal-field"><span>Take Profit (USD)</span><strong id="modalTP">—</strong></div>
     <div class="modal-field"><span>Confidence</span><strong id="modalConf">—</strong></div>
@@ -862,7 +861,6 @@ async function loadLatestDecision() {
       document.getElementById("modalAction").textContent = d.action;
       document.getElementById("modalAction").style.color =
         d.action === "BUY" ? "#16a34a" : d.action === "SELL" ? "#dc2626" : "#d4a017";
-      document.getElementById("modalAmount").textContent  = d.amount_thb ?? "—";
       document.getElementById("modalSL").textContent      = d.stop_loss_price ?? "—";
       document.getElementById("modalTP").textContent      = d.take_profit_price ?? "—";
       document.getElementById("modalConf").textContent    =
@@ -897,7 +895,7 @@ document.getElementById("decisionOverlay").addEventListener("click", function(e)
   loadHistory();
   loadLatestDecision();
   // Auto-refresh market every 30 seconds
-  setInterval(loadMarket, 30_000);
+  setInterval(loadMarket, 1_800_000);
   // Refresh news every 5 minutes
   setInterval(loadNews, 300_000);
   // Poll latest decision every 5 minutes
