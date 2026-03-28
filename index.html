@@ -816,10 +816,11 @@ async function loadNews() {
 }
 
 // ── Reasoning toggle ──────────────────────────────────────────────────────────
-function toggleRsn(id, full) {
+function toggleRsn(id) {
   const el = document.getElementById(id);
   const btn = el.nextElementSibling;
   if (!el || !btn) return;
+  const full = el.dataset.full;
   if (btn.textContent === "แสดงทั้งหมด") {
     el.textContent = full;
     btn.textContent = "ย่อ";
@@ -848,6 +849,8 @@ async function loadHistory() {
       const short = rsn.length > 120 ? rsn.slice(0, 120) + "…" : rsn;
       const hasMore = rsn.length > 120;
       const rid = `rsn-${idx}`;
+      const escapedFull = rsn.replace(/&/g,"&amp;").replace(/"/g,"&quot;");
+      const escapedShort = short.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
       return `<tr>
         <td>${ts}</td>
         <td><span class="${cls}">${t.action}</span></td>
@@ -855,8 +858,8 @@ async function loadHistory() {
         <td>${t.take_profit_price ?? "—"}</td>
         <td>${t.confidence_score != null ? (t.confidence_score * 100).toFixed(0) + "%" : "—"}</td>
         <td>
-          <div class="reasoning-text" id="${rid}">${short}</div>
-          ${hasMore ? `<span class="reasoning-toggle" onclick="toggleRsn('${rid}',${JSON.stringify(rsn)})">แสดงทั้งหมด</span>` : ""}
+          <div class="reasoning-text" id="${rid}" data-full="${escapedFull}">${escapedShort}</div>
+          ${hasMore ? `<span class="reasoning-toggle" onclick="toggleRsn('${rid}')">แสดงทั้งหมด</span>` : ""}
         </td>
       </tr>`;
     }).join("");
