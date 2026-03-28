@@ -451,10 +451,16 @@ Return ONLY a valid JSON object. No markdown, no extra text.
 # 6. LLM CALL — Gemini
 # ==========================================
 def call_llm(prompt: str) -> dict:
+    from google.genai import types
     client = genai.Client(api_key=GEMINI_API_KEY)
-    response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+    response = client.models.generate_content(
+        model="gemini-3.1-pro",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            http_options=types.HttpOptions(timeout=30000)
+        )
+    )
     raw = response.text.strip()
-    # strip markdown code block if Gemini wraps response in ```json ... ```
     if raw.startswith("```"):
         raw = raw.split("```")[1]
         if raw.startswith("json"):
@@ -474,7 +480,7 @@ def load_history():
     else:
         rows = [dict(r) for r in conn.execute("SELECT * FROM trades ORDER BY id DESC").fetchall()]
     conn.close()
-    return {"starting_capital": STARTING_CAPITAL, "trades": rows}
+    return {"trades": rows}
 
 
 def save_trade(decision: dict, capital: float, gold_value_thb: float):
