@@ -256,8 +256,8 @@
     <!-- Recommendation -->
     <div class="card rec-card">
       <div class="card-label">System Recommendation</div>
-      <div class="rec-badge rec-HOLD" id="recBadge">HOLD</div>
-      <div class="rec-sub" id="recSub">กำลังโหลดผลวิเคราะห์ล่าสุด...</div>
+      <div class="rec-badge" id="recBadge">—</div>
+      <div class="rec-sub" id="recSub">กำลังโหลด...</div>
       <div style="margin-top:8px;font-size:11px;color:#bbb;text-align:center;" id="recUpdated"></div>
       <div style="margin-top:2px;font-size:11px;color:#bbb;text-align:center;" id="recNextRun"></div>
     </div>
@@ -836,8 +836,15 @@ setInterval(() => {
 async function loadLatestDecision() {
   try {
     const res  = await fetch(`${API}/api/latest-decision`);
+    if (!res.ok) {
+      document.getElementById("recSub").textContent = "เกิดข้อผิดพลาด — ลองใหม่อีกครั้ง";
+      return;
+    }
     const json = await res.json();
-    if (!json.ok) return;
+    if (!json.ok) {
+      document.getElementById("recSub").textContent = "เกิดข้อผิดพลาด — ลองใหม่อีกครั้ง";
+      return;
+    }
     const { decision: d, next_run_at } = json.data;
     _nextRunIso = next_run_at;
 
@@ -869,7 +876,10 @@ async function loadLatestDecision() {
       document.getElementById("decisionOverlay").classList.add("show");
       loadHistory();
     }
-  } catch(e) { console.error("Latest decision error", e); }
+  } catch(e) {
+    console.error("Latest decision error", e);
+    document.getElementById("recSub").textContent = "ไม่สามารถเชื่อมต่อ — กำลังลองใหม่...";
+  }
 }
 
 // ── Timeframe buttons ─────────────────────────────────────────────────────────
@@ -896,10 +906,8 @@ document.getElementById("decisionOverlay").addEventListener("click", function(e)
   loadLatestDecision();
   // Auto-refresh market every 30 seconds
   setInterval(loadMarket, 1_800_000);
-  // Refresh news every 5 minutes
-  setInterval(loadNews, 300_000);
-  // Poll latest decision every 5 minutes
-  setInterval(loadLatestDecision, 300_000);
+  setInterval(loadNews, 1_800_000);
+  setInterval(loadLatestDecision, 120_000);
 })();
 </script>
 </body>

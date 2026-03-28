@@ -6,7 +6,7 @@ Deps: pip install flask flask-cors APScheduler
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # load .env when running locally (ignored if vars already set)
@@ -75,6 +75,18 @@ def _safe(v, digits=3):
         return round(float(v), digits)
     except Exception:
         return None
+
+
+_market_cache: dict = {}   # { tf: {"data": ..., "expires": datetime} }
+_sparkline_cache: dict = {}
+
+def _get_cached(store, key, ttl_sec, build_fn):
+    entry = store.get(key)
+    if entry and datetime.now(timezone.utc) < entry["expires"]:
+        return entry["data"]
+    data = build_fn()
+    store[key] = {"data": data, "expires": datetime.now(timezone.utc) + timedelta(seconds=ttl_sec)}
+    return data
 
 
 def _build_market_snapshot(tf="4H"):
@@ -190,7 +202,7 @@ def api_market():
     """Price + indicators + macro + chart. Optional ?tf=1H|4H|D1|W1"""
     tf = request.args.get("tf", "4H").upper()
     try:
-        data = _build_market_snapshot(tf)
+        data = _get_cached(_market_cache, tf, 1200, lambda: _build_market_snapshot(tf))
         return jsonify({"ok": True, "data": data})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()}), 500
@@ -200,7 +212,8 @@ def api_market():
 def api_macro_sparklines():
     """30-day sparkline data for macro indicators."""
     try:
-        return jsonify({"ok": True, "data": _macro_sparklines()})
+        data = _get_cached(_sparkline_cache, "sparklines", 3600, _macro_sparklines)
+        return jsonify({"ok": True, "data": data})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
@@ -211,7 +224,7 @@ def api_news():
     try:
         yahoo   = agent._cached("yahoo",        30,  lambda: agent.get_yahoo_gold_news(limit=4))
         finnhub = agent._cached("finnhub",       60,  lambda: agent.get_finnhub_market_news(limit=4))
-        alphav  = agent._cached("alphavantage", 360, lambda: agent.get_alphavantage_gold_news(limit=4))
+        alphav  = agent._cached("alphavantage",  80, lambda: agent.get_alphavantage_gold_news(limit=4))
         return jsonify({"ok": True, "data": {
             "yahoo": yahoo, "finnhub": finnhub, "alphavantage": alphav
         }})
