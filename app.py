@@ -28,19 +28,11 @@ _next_run_at: datetime = None   # UTC time of next scheduled run
 
 
 def _scheduled_run():
-    """Run agent every hour using last portfolio state from DB."""
+    """Run agent every hour to generate trading signal."""
     global _next_run_at
     try:
-        history = agent.load_history()
-        trades  = history.get("trades", [])
-        if trades:
-            capital        = float(trades[0].get("cash_after",       1500))
-            gold_value_thb = float(trades[0].get("gold_value_after", 0))
-        else:
-            capital        = 1500.0
-            gold_value_thb = 0.0
-        print(f"[SCHEDULER] Running agent — capital={capital}, gold={gold_value_thb}")
-        agent.run_agent(capital=capital, gold_value_thb=gold_value_thb)
+        print(f"[SCHEDULER] Running signal agent...")
+        agent.run_agent()
     except Exception as e:
         print(f"[SCHEDULER ERROR] {e}")
     finally:
@@ -52,7 +44,7 @@ def _scheduled_run():
 
 
 scheduler = BackgroundScheduler(timezone="UTC")
-scheduler.add_job(_scheduled_run, "interval", hours=1, id="hourly_agent",
+scheduler.add_job(_scheduled_run, "interval", minutes=10, id="hourly_agent",
                   max_instances=1, coalesce=True)
 scheduler.start()
 # Set initial next_run_at after scheduler starts
@@ -63,10 +55,11 @@ if _job and _job.next_run_time:
 # ─── Helpers ────────────────────────────────────────────────────────────────
 
 TIMEFRAME_MAP = {
-    "1H": ("7d",  "1h"),
-    "4H": ("60d", "4h"),
-    "D1": ("1y",  "1d"),
-    "W1": ("5y",  "1wk"),
+    "30M": ("5d",  "30m"),
+    "1H":  ("30d", "1h"),
+    "4H":  ("60d", "4h"),
+    "D1":  ("1y",  "1d"),
+    "W1":  ("5y",  "1wk"),
 }
 
 MACRO_SYMBOLS = {
@@ -214,11 +207,11 @@ def api_macro_sparklines():
 
 @app.route("/api/news")
 def api_news():
-    """Latest news from all 3 sources."""
+    """Latest news from all 3 sources — served from cache, fetches only when expired."""
     try:
-        yahoo   = agent.get_yahoo_gold_news(limit=4)
-        finnhub = agent.get_finnhub_market_news(limit=4)
-        alphav  = agent.get_alphavantage_gold_news(limit=4)
+        yahoo   = agent._cached("yahoo",        30,  lambda: agent.get_yahoo_gold_news(limit=4))
+        finnhub = agent._cached("finnhub",       60,  lambda: agent.get_finnhub_market_news(limit=4))
+        alphav  = agent._cached("alphavantage", 360, lambda: agent.get_alphavantage_gold_news(limit=4))
         return jsonify({"ok": True, "data": {
             "yahoo": yahoo, "finnhub": finnhub, "alphavantage": alphav
         }})
@@ -228,12 +221,9 @@ def api_news():
 
 @app.route("/api/decision", methods=["POST"])
 def api_decision():
-    """Run the full LLM agent → trading decision."""
-    body           = request.get_json(silent=True) or {}
-    capital        = float(body.get("capital", 1500))
-    gold_value_thb = float(body.get("gold_value_thb", 0))
+    """Run the full LLM agent → trading signal."""
     try:
-        decision = agent.run_agent(capital=capital, gold_value_thb=gold_value_thb)
+        decision = agent.run_agent()
         return jsonify({"ok": True, "data": decision})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()}), 500
