@@ -289,6 +289,7 @@
     <div class="chart-header">
       <div class="chart-title">XAUUSD Price with EMA 14/30</div>
       <div class="tf-btns">
+        <button class="tf-btn" data-tf="30M">30M</button>
         <button class="tf-btn" data-tf="1H">1H</button>
         <button class="tf-btn active" data-tf="4H">4H</button>
         <button class="tf-btn" data-tf="D1">D1</button>
@@ -503,16 +504,13 @@
           <tr>
             <th>Timestamp</th>
             <th>Action</th>
-            <th>Amount (THB)</th>
             <th>Stop Loss (USD)</th>
             <th>Take Profit (USD)</th>
             <th>Confidence</th>
-            <th>Cash After</th>
-            <th>Gold After</th>
           </tr>
         </thead>
         <tbody id="historyBody">
-          <tr><td colspan="8" style="color:#ccc;text-align:center;padding:20px;">ยังไม่มีประวัติ</td></tr>
+          <tr><td colspan="5" style="color:#ccc;text-align:center;padding:20px;">ยังไม่มีประวัติ</td></tr>
         </tbody>
       </table>
     </div>
@@ -801,7 +799,7 @@ async function loadHistory() {
     const trades = (json.data.trades || []).slice().reverse();
     const tbody  = document.getElementById("historyBody");
     if (!trades.length) {
-      tbody.innerHTML = '<tr><td colspan="8" style="color:#ccc;text-align:center;padding:20px;">ยังไม่มีประวัติ</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="5" style="color:#ccc;text-align:center;padding:20px;">ยังไม่มีประวัติ</td></tr>';
       return;
     }
     tbody.innerHTML = trades.map(t => {
@@ -810,12 +808,9 @@ async function loadHistory() {
       return `<tr>
         <td>${ts}</td>
         <td><span class="${cls}">${t.action}</span></td>
-        <td>${t.amount_thb ?? "—"}</td>
         <td>${t.stop_loss_price ?? "—"}</td>
         <td>${t.take_profit_price ?? "—"}</td>
         <td>${t.confidence_score != null ? (t.confidence_score * 100).toFixed(0) + "%" : "—"}</td>
-        <td>${t.cash_after?.toFixed(2) ?? "—"}</td>
-        <td>${t.gold_value_after?.toFixed(2) ?? "—"}</td>
       </tr>`;
     }).join("");
   } catch(e) { console.error("History error", e); }
@@ -901,12 +896,12 @@ document.getElementById("decisionOverlay").addEventListener("click", function(e)
   loadNews();
   loadHistory();
   loadLatestDecision();
-  // Auto-refresh market every 60 seconds
-  setInterval(loadMarket, 60_000);
+  // Auto-refresh market every 30 seconds
+  setInterval(loadMarket, 30_000);
   // Refresh news every 5 minutes
   setInterval(loadNews, 300_000);
-  // Poll latest decision every 2 minutes
-  setInterval(loadLatestDecision, 120_000);
+  // Poll latest decision every 5 minutes
+  setInterval(loadLatestDecision, 300_000);
 })();
 </script>
 </body>

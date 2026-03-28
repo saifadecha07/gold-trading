@@ -40,6 +40,13 @@ def _get_db():
                     gold_value_after REAL
                 )
             """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS news_cache (
+                    key      TEXT PRIMARY KEY,
+                    data     TEXT,
+                    expires  TEXT
+                )
+            """)
         conn.commit()
         return conn
     else:
@@ -57,6 +64,13 @@ def _get_db():
                 reasoning        TEXT,
                 cash_after       REAL,
                 gold_value_after REAL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS news_cache (
+                key      TEXT PRIMARY KEY,
+                data     TEXT,
+                expires  TEXT
             )
         """)
         conn.commit()
@@ -107,16 +121,78 @@ def fetch_macro_data():
 # ==========================================
 # 2. NEWS FETCHING (3 Sources) — with cache
 # ==========================================
-_news_cache: dict = {}  # { key: {"data": [...], "expires": datetime} }
+_news_cache: dict = {}  # in-memory layer { key: {"data": [...], "expires": datetime} }
+
+
+def _db_save_news(key: str, data: list, expires: datetime):
+    try:
+        conn = _get_db()
+        ph = "%s" if _DB_IS_POSTGRES else "?"
+        sql = f"""
+            INSERT INTO news_cache (key, data, expires) VALUES ({ph}, {ph}, {ph})
+            ON CONFLICT (key) DO UPDATE SET data=EXCLUDED.data, expires=EXCLUDED.expires
+        """ if _DB_IS_POSTGRES else f"""
+            INSERT OR REPLACE INTO news_cache (key, data, expires) VALUES ({ph}, {ph}, {ph})
+        """
+        params = (key, json.dumps(data, ensure_ascii=False), expires.isoformat())
+        if _DB_IS_POSTGRES:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+        else:
+            conn.execute(sql, params)
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[WARN] news_cache save error: {e}")
+
+
+def _db_load_news(key: str):
+    try:
+        conn = _get_db()
+        if _DB_IS_POSTGRES:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT data, expires FROM news_cache WHERE key=%s", (key,))
+                row = cur.fetchone()
+        else:
+            row = conn.execute("SELECT data, expires FROM news_cache WHERE key=?", (key,)).fetchone()
+        conn.close()
+        if row:
+            return json.loads(row["data"]), datetime.fromisoformat(row["expires"])
+    except Exception as e:
+        print(f"[WARN] news_cache load error: {e}")
+    return None, None
+
 
 def _cached(key: str, ttl_minutes: int, fetch_fn):
+    # 1. check in-memory
     entry = _news_cache.get(key)
     if entry and datetime.now() < entry["expires"]:
-        print(f"[CACHE] {key} — using cached data (expires {entry['expires'].strftime('%H:%M')})")
+        print(f"[CACHE] {key} — memory cache hit")
         return entry["data"]
-    data = fetch_fn()
-    _news_cache[key] = {"data": data, "expires": datetime.now() + timedelta(minutes=ttl_minutes)}
-    return data
+
+    # 2. check DB (survives restarts)
+    db_data, db_expires = _db_load_news(key)
+    if db_data is not None and datetime.now() < db_expires:
+        print(f"[CACHE] {key} — DB cache hit (expires {db_expires.strftime('%H:%M')})")
+        _news_cache[key] = {"data": db_data, "expires": db_expires}
+        return db_data
+
+    # 3. fetch fresh — fallback to stale DB data if fetch fails
+    try:
+        data = fetch_fn()
+        if data:
+            expires = datetime.now() + timedelta(minutes=ttl_minutes)
+            _news_cache[key] = {"data": data, "expires": expires}
+            _db_save_news(key, data, expires)
+            return data
+    except Exception as e:
+        print(f"[WARN] fetch error for {key}: {e}")
+
+    # fallback: return stale DB data rather than empty
+    if db_data is not None:
+        print(f"[CACHE] {key} — using stale DB data as fallback")
+        return db_data
+    return []
 
 
 def get_yahoo_gold_news(limit=3):
@@ -209,7 +285,7 @@ def fetch_all_news(limit_each=3):
     return {
         'Macro_Geopolitics': fmt(_cached("finnhub",     60,  lambda: get_finnhub_market_news(limit=limit_each))),
         'WGC_Demand_Supply':  fmt(_cached("yahoo",       30,  lambda: get_yahoo_gold_news(limit=limit_each))),
-        'Trading_Econ_Stats': fmt(_cached("alphavantage", 60, lambda: get_alphavantage_gold_news(limit=limit_each))),
+        'Trading_Econ_Stats': fmt(_cached("alphavantage", 360, lambda: get_alphavantage_gold_news(limit=limit_each))),
     }
 
 
@@ -325,16 +401,15 @@ def generate_portfolio_state(capital, gold_value_thb):
 # ==========================================
 # 5. MASTER PROMPT ASSEMBLY
 # ==========================================
-def create_master_prompt(tech_state, macro_state, news_state, portfolio_state):
+def create_master_prompt(tech_state, macro_state, news_state):
     return f"""
 # ROLE
-You are an elite quantitative trading agent specializing in Thai Gold (Gold Now app) via Swing Trading.
+You are an elite quantitative trading analyst specializing in Gold (XAU/USD) via Swing Trading.
 
 # CONSTRAINTS & GOALS
-1. Maximize profit within a 1-month timeframe. All positions must close by April 27, 2026 at 23:59:59.
-2. Managing a strict fund of 1,500 THB. Do NOT exceed this balance.
-3. Review the market every session, but only trade when the Signal Score justifies it (score ≥ 3 to act).
-4. Base decisions strictly on provided data. Do not invent data.
+1. Analyze market conditions and give a clear BUY / SELL / HOLD signal.
+2. Only signal BUY or SELL when the Signal Score justifies it (score ≥ 3 to act).
+3. Base decisions strictly on provided data. Do not invent data.
 
 # SIGNAL SCORING SYSTEM
 Calculate a raw score from -6 to +6 by summing the following signals. Positive = Bullish, Negative = Bearish.
@@ -368,7 +443,6 @@ Calculate a raw score from -6 to +6 by summing the following signals. Positive =
 **Spread Override**: If Spread > 1.5× Avg_Spread, reduce position size by half (wide spread = higher slippage risk).
 **Fibonacci Override**: Price at Fibonacci resistance (±0.5%) adds -1 to score for BUY. Price at support adds +1 for SELL consideration.
 **WINDOW**: Optimal execution 19:00–23:00 Thai Time (London/NY overlap).
-{portfolio_state}
 
 {tech_state}
 
@@ -380,11 +454,10 @@ Calculate a raw score from -6 to +6 by summing the following signals. Positive =
 Return ONLY a valid JSON object. No markdown, no extra text.
 {{
   "action": "BUY" | "SELL" | "HOLD",
-  "amount_thb": <number — 0 if HOLD; must not exceed Cash if BUY; must not exceed Gold Holdings if SELL>,
-  "stop_loss_price": <number — suggested stop loss in USD based on ATR>,
-  "take_profit_price": <number — suggested take profit in USD based on Fibonacci>,
+  "stop_loss_price": <number — stop loss in USD based on ATR, always provide a real value>,
+  "take_profit_price": <number — take profit in USD based on Fibonacci, always provide a real value>,
   "reasoning": "<step-by-step logic combining indicators, macro, news, and playbook>",
-  "confidence_score": <float 0.0-1.0>
+  "confidence_score": <float 0.1-1.0, never 0>
 }}
 """.strip()
 
@@ -452,44 +525,41 @@ def save_trade(decision: dict, capital: float, gold_value_thb: float):
 # ==========================================
 # 8. MAIN AGENT RUNNER
 # ==========================================
-def run_agent(capital: float, gold_value_thb: float) -> dict:
+def run_agent() -> dict:
     sep = "=" * 55
     print(f"\n{sep}")
-    print(f"  GOLD TRADING AGENT — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"  GOLD SIGNAL AGENT — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(sep)
 
-    print("[1/5] Fetching gold price data...")
+    print("[1/4] Fetching gold price data...")
     df = fetch_gold_data()
 
-    print("[2/5] Fetching macro data...")
+    print("[2/4] Fetching macro data...")
     macro = fetch_macro_data()
 
-    print("[3/5] Fetching news (Yahoo / Finnhub / Alpha Vantage)...")
+    print("[3/4] Fetching news (Yahoo / Finnhub / Alpha Vantage)...")
     news = fetch_all_news()
 
-    print("[4/5] Calculating indicators...")
+    print("[4/4] Calculating indicators & sending to Gemini...")
     df  = calculate_indicators(df)
     row = df.iloc[-1]
 
-    tech_state      = generate_tech_state(row)
-    macro_state     = generate_macro_state(macro)
-    news_state      = generate_news_state(news)
-    portfolio_state = generate_portfolio_state(capital, gold_value_thb)
+    tech_state  = generate_tech_state(row)
+    macro_state = generate_macro_state(macro)
+    news_state  = generate_news_state(news)
 
-    print("[5/5] Sending to Gemini for decision...")
-    prompt   = create_master_prompt(tech_state, macro_state, news_state, portfolio_state)
+    prompt   = create_master_prompt(tech_state, macro_state, news_state)
     decision = call_llm(prompt)
 
     print(f"\n{'-'*55}")
-    print(f"  Action        : {decision.get('action')}")
-    print(f"  Amount (THB)  : {decision.get('amount_thb')}")
-    print(f"  Stop Loss     : {decision.get('stop_loss_price')} USD")
-    print(f"  Take Profit   : {decision.get('take_profit_price')} USD")
-    print(f"  Confidence    : {float(decision.get('confidence_score', 0)):.0%}")
+    print(f"  Action      : {decision.get('action')}")
+    print(f"  Stop Loss   : {decision.get('stop_loss_price')} USD")
+    print(f"  Take Profit : {decision.get('take_profit_price')} USD")
+    print(f"  Confidence  : {float(decision.get('confidence_score', 0)):.0%}")
     print(f"\n  Reasoning:\n  {decision.get('reasoning')}")
     print(sep)
 
-    save_trade(decision, capital, gold_value_thb)
+    save_trade(decision, 0, 0)
     return decision
 
 
@@ -497,10 +567,4 @@ def run_agent(capital: float, gold_value_thb: float) -> dict:
 # ENTRY POINT
 # ==========================================
 if __name__ == "__main__":
-    current_cash     = 1500.0  # THB เงินสดที่มี
-    current_gold_thb = 0.0     # THB มูลค่าทองที่ถือครองอยู่
-
-    run_agent(
-        capital=current_cash,
-        gold_value_thb=current_gold_thb,
-    )
+    run_agent()
