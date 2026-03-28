@@ -285,7 +285,7 @@ def fetch_all_news(limit_each=3):
     return {
         'Macro_Geopolitics': fmt(_cached("finnhub",     60,  lambda: get_finnhub_market_news(limit=limit_each))),
         'WGC_Demand_Supply':  fmt(_cached("yahoo",       30,  lambda: get_yahoo_gold_news(limit=limit_each))),
-        'Trading_Econ_Stats': fmt(_cached("alphavantage", 360, lambda: get_alphavantage_gold_news(limit=limit_each))),
+        'Trading_Econ_Stats': fmt(_cached("alphavantage", 80, lambda: get_alphavantage_gold_news(limit=limit_each))),
     }
 
 
