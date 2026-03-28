@@ -2,48 +2,56 @@ import pandas as pd
 import numpy as np
 import json
 import os
+import re
 import sqlite3
 import requests
+import time
 from datetime import datetime, timedelta
 
 import yfinance as yf
 from google import genai
 
 # ==========================================
-# 0. CONFIG — API Keys
+# 0. CONFIG — ENV VARS
 # ==========================================
 DB_FILE               = os.getenv("DB_PATH", "trade_history.db")
 DATABASE_URL          = os.getenv("DATABASE_URL")
 _DB_IS_POSTGRES       = bool(DATABASE_URL)
+
+GEMINI_API_KEY        = os.getenv("GEMINI_API_KEY")
+FINNHUB_API_KEY       = os.getenv("FINNHUB_API_KEY")
+ALPHA_VANTAGE_API_KEY = os.getenv("ALPHA_VANTAGE_API_KEY")
+
+LLM_MAX_RETRIES       = int(os.getenv("LLM_MAX_RETRIES", "3"))
 
 if _DB_IS_POSTGRES:
     import psycopg2
     import psycopg2.extras
 
 
+# ==========================================
+# 1. DATABASE
+# ==========================================
 def _get_db():
     if _DB_IS_POSTGRES:
         conn = psycopg2.connect(DATABASE_URL)
         with conn.cursor() as cur:
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS trades (
-                    id               SERIAL PRIMARY KEY,
-                    timestamp        TEXT,
-                    action           TEXT,
-                    amount_thb       REAL,
-                    stop_loss_price  REAL,
+                    id                SERIAL PRIMARY KEY,
+                    timestamp         TEXT,
+                    action            TEXT,
+                    stop_loss_price   REAL,
                     take_profit_price REAL,
-                    confidence_score REAL,
-                    reasoning        TEXT,
-                    cash_after       REAL,
-                    gold_value_after REAL
+                    confidence_score  REAL,
+                    reasoning         TEXT
                 )
             """)
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS news_cache (
-                    key      TEXT PRIMARY KEY,
-                    data     TEXT,
-                    expires  TEXT
+                    key     TEXT PRIMARY KEY,
+                    data    TEXT,
+                    expires TEXT
                 )
             """)
         conn.commit()
@@ -53,34 +61,28 @@ def _get_db():
         conn.row_factory = sqlite3.Row
         conn.execute("""
             CREATE TABLE IF NOT EXISTS trades (
-                id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp        TEXT,
-                action           TEXT,
-                amount_thb       REAL,
-                stop_loss_price  REAL,
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp         TEXT,
+                action            TEXT,
+                stop_loss_price   REAL,
                 take_profit_price REAL,
-                confidence_score REAL,
-                reasoning        TEXT,
-                cash_after       REAL,
-                gold_value_after REAL
+                confidence_score  REAL,
+                reasoning         TEXT
             )
         """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS news_cache (
-                key      TEXT PRIMARY KEY,
-                data     TEXT,
-                expires  TEXT
+                key     TEXT PRIMARY KEY,
+                data    TEXT,
+                expires TEXT
             )
         """)
         conn.commit()
         return conn
-GEMINI_API_KEY        = os.getenv("GEMINI_API_KEY")
-FINNHUB_API_KEY       = os.getenv("FINNHUB_API_KEY")
-ALPHA_VANTAGE_API_KEY = os.getenv("ALPHA_VANTAGE_API_KEY")
 
 
 # ==========================================
-# 1. PRICE & MACRO DATA (yfinance)
+# 2. PRICE & MACRO DATA (yfinance)
 # ==========================================
 def fetch_gold_data(period="60d", interval="1d"):
     """ดึงราคาทอง Gold Futures (GC=F) ย้อนหลัง 60 วัน"""
@@ -106,7 +108,9 @@ def fetch_macro_data():
             if not hist.empty:
                 current = hist['Close'].iloc[-1]
                 prev    = hist['Close'].iloc[-2] if len(hist) >= 2 else current
-                macro[key] = round(current, 4)
+                macro[key] = round(float(current), 4)
+                if key == 'DXY':
+                    macro['ROC_DXY'] = round(((current - prev) / prev) * 100, 4)
                 if key == 'USD_THB':
                     macro['ROC_USD_THB'] = round(((current - prev) / prev) * 100, 4)
             else:
@@ -118,21 +122,22 @@ def fetch_macro_data():
 
 
 # ==========================================
-# 2. NEWS FETCHING (3 Sources) — with cache
+# 3. NEWS FETCHING (3 Sources) — with cache
 # ==========================================
-_news_cache: dict = {}  # in-memory layer { key: {"data": [...], "expires": datetime} }
+_news_cache: dict = {}
 
 
 def _db_save_news(key: str, data: list, expires: datetime):
+    conn = None
     try:
         conn = _get_db()
-        ph = "%s" if _DB_IS_POSTGRES else "?"
-        sql = f"""
-            INSERT INTO news_cache (key, data, expires) VALUES ({ph}, {ph}, {ph})
-            ON CONFLICT (key) DO UPDATE SET data=EXCLUDED.data, expires=EXCLUDED.expires
-        """ if _DB_IS_POSTGRES else f"""
-            INSERT OR REPLACE INTO news_cache (key, data, expires) VALUES ({ph}, {ph}, {ph})
-        """
+        ph  = "%s" if _DB_IS_POSTGRES else "?"
+        sql = (
+            f"INSERT INTO news_cache (key, data, expires) VALUES ({ph},{ph},{ph})"
+            f" ON CONFLICT (key) DO UPDATE SET data=EXCLUDED.data, expires=EXCLUDED.expires"
+        ) if _DB_IS_POSTGRES else (
+            f"INSERT OR REPLACE INTO news_cache (key, data, expires) VALUES ({ph},{ph},{ph})"
+        )
         params = (key, json.dumps(data, ensure_ascii=False), expires.isoformat())
         if _DB_IS_POSTGRES:
             with conn.cursor() as cur:
@@ -140,12 +145,15 @@ def _db_save_news(key: str, data: list, expires: datetime):
         else:
             conn.execute(sql, params)
         conn.commit()
-        conn.close()
     except Exception as e:
         print(f"[WARN] news_cache save error: {e}")
+    finally:
+        if conn:
+            conn.close()
 
 
 def _db_load_news(key: str):
+    conn = None
     try:
         conn = _get_db()
         if _DB_IS_POSTGRES:
@@ -153,30 +161,34 @@ def _db_load_news(key: str):
                 cur.execute("SELECT data, expires FROM news_cache WHERE key=%s", (key,))
                 row = cur.fetchone()
         else:
-            row = conn.execute("SELECT data, expires FROM news_cache WHERE key=?", (key,)).fetchone()
-        conn.close()
+            row = conn.execute(
+                "SELECT data, expires FROM news_cache WHERE key=?", (key,)
+            ).fetchone()
         if row:
             return json.loads(row["data"]), datetime.fromisoformat(row["expires"])
     except Exception as e:
         print(f"[WARN] news_cache load error: {e}")
+    finally:
+        if conn:
+            conn.close()
     return None, None
 
 
 def _cached(key: str, ttl_minutes: int, fetch_fn):
-    # 1. check in-memory
+    # 1. in-memory
     entry = _news_cache.get(key)
     if entry and datetime.now() < entry["expires"]:
-        print(f"[CACHE] {key} — memory cache hit")
+        print(f"[CACHE] {key} — memory hit")
         return entry["data"]
 
-    # 2. check DB (survives restarts)
+    # 2. DB (survives restarts)
     db_data, db_expires = _db_load_news(key)
     if db_data is not None and datetime.now() < db_expires:
-        print(f"[CACHE] {key} — DB cache hit (expires {db_expires.strftime('%H:%M')})")
+        print(f"[CACHE] {key} — DB hit (expires {db_expires.strftime('%H:%M')})")
         _news_cache[key] = {"data": db_data, "expires": db_expires}
         return db_data
 
-    # 3. fetch fresh — fallback to stale DB data if fetch fails
+    # 3. fetch fresh
     try:
         data = fetch_fn()
         if data:
@@ -187,15 +199,14 @@ def _cached(key: str, ttl_minutes: int, fetch_fn):
     except Exception as e:
         print(f"[WARN] fetch error for {key}: {e}")
 
-    # fallback: return stale DB data rather than empty
+    # fallback: stale DB data
     if db_data is not None:
-        print(f"[CACHE] {key} — using stale DB data as fallback")
+        print(f"[CACHE] {key} — stale fallback")
         return db_data
     return []
 
 
 def get_yahoo_gold_news(limit=3):
-    """ดึงข่าวทองคำจาก Yahoo Finance — ไม่ต้อง API Key"""
     try:
         news_list = yf.Ticker("GC=F").news
         if not news_list:
@@ -217,12 +228,11 @@ def get_yahoo_gold_news(limit=3):
 
 
 def get_finnhub_market_news(limit=3):
-    """ดึงข่าวเศรษฐกิจมหภาคจาก Finnhub"""
     try:
-        url = f"https://finnhub.io/api/v1/news?category=general&token={FINNHUB_API_KEY}"
+        url  = f"https://finnhub.io/api/v1/news?category=general&token={FINNHUB_API_KEY}"
         resp = requests.get(url, timeout=10)
         if resp.status_code != 200:
-            print(f"[WARN] Finnhub error: {resp.status_code}")
+            print(f"[WARN] Finnhub: {resp.status_code}")
             return []
         results = []
         for item in resp.json()[:limit]:
@@ -240,16 +250,14 @@ def get_finnhub_market_news(limit=3):
 
 
 def get_alphavantage_gold_news(limit=3):
-    """ดึงข่าวทองคำ (GLD) พร้อม AI Sentiment จาก Alpha Vantage"""
     try:
-        url = (
+        url  = (
             f"https://www.alphavantage.co/query"
             f"?function=NEWS_SENTIMENT&tickers=GLD&limit={limit}"
             f"&apikey={ALPHA_VANTAGE_API_KEY}"
         )
         resp = requests.get(url, timeout=10)
         if resp.status_code != 200:
-            print(f"[WARN] Alpha Vantage error: {resp.status_code}")
             return []
         data = resp.json()
         if "Information" in data or "Error Message" in data:
@@ -271,7 +279,6 @@ def get_alphavantage_gold_news(limit=3):
 
 
 def fetch_all_news(limit_each=3):
-    """รวมข่าวจากทุกแหล่ง → dict พร้อมส่งเข้า prompt"""
     def fmt(items):
         if not items:
             return "No update"
@@ -282,14 +289,14 @@ def fetch_all_news(limit_each=3):
         return " | ".join(lines)
 
     return {
-        'Macro_Geopolitics': fmt(_cached("finnhub",     60,  lambda: get_finnhub_market_news(limit=limit_each))),
-        'WGC_Demand_Supply':  fmt(_cached("yahoo",       30,  lambda: get_yahoo_gold_news(limit=limit_each))),
+        'Macro_Geopolitics': fmt(_cached("finnhub",      60, lambda: get_finnhub_market_news(limit=limit_each))),
+        'WGC_Demand_Supply':  fmt(_cached("yahoo",        30, lambda: get_yahoo_gold_news(limit=limit_each))),
         'Trading_Econ_Stats': fmt(_cached("alphavantage", 80, lambda: get_alphavantage_gold_news(limit=limit_each))),
     }
 
 
 # ==========================================
-# 3. MATH ENGINE — Technical Indicators
+# 4. MATH ENGINE — Technical Indicators
 # ==========================================
 def calculate_indicators(df):
     df = df.copy()
@@ -301,8 +308,8 @@ def calculate_indicators(df):
     df['RSI'] = 100 - (100 / (1 + gain / loss))
 
     # EMA Crossover (14 vs 30)
-    df['EMA_14']   = df['Close'].ewm(span=14, adjust=False).mean()
-    df['EMA_30']   = df['Close'].ewm(span=30, adjust=False).mean()
+    df['EMA_14']    = df['Close'].ewm(span=14, adjust=False).mean()
+    df['EMA_30']    = df['Close'].ewm(span=30, adjust=False).mean()
     df['MA_Signal'] = np.where(df['EMA_14'] > df['EMA_30'], 1, -1)
 
     # MACD (12, 26, 9)
@@ -342,7 +349,7 @@ def calculate_indicators(df):
 
 
 # ==========================================
-# 4. STATE GENERATORS — Prompt Sections
+# 5. STATE GENERATORS — Prompt Sections
 # ==========================================
 def generate_tech_state(row):
     spread_label = "Wide — Caution" if row['Spread'] > row['Avg_Spread'] * 1.5 else "Normal"
@@ -368,6 +375,7 @@ def generate_macro_state(macro):
 | Indicator | Value | Interpretation |
 |---|---|---|
 | DXY | {macro.get('DXY','N/A')} | Strong DXY = pressure on Gold |
+| DXY ROC | {macro.get('ROC_DXY','N/A')} | Positive = DXY rising (Gold-negative) |
 | USD/THB | {macro.get('USD_THB','N/A')} | Weak Baht = more expensive Thai Gold |
 | US 10Y Yield | {macro.get('US_10Y_Yield','N/A')} | High yield = opportunity cost vs Gold |
 | VIX | {macro.get('VIX','N/A')} | High VIX = safe-haven Gold demand |
@@ -387,9 +395,9 @@ def generate_news_state(news):
 
 
 # ==========================================
-# 5. MASTER PROMPT ASSEMBLY
+# 6. MASTER PROMPT ASSEMBLY
 # ==========================================
-def create_master_prompt(tech_state, macro_state, news_state):
+def create_master_prompt(tech_state, macro_state, news_state, history_state=""):
     return f"""
 # ROLE
 You are an elite quantitative trading analyst specializing in Gold (XAU/USD) via Swing Trading.
@@ -411,7 +419,7 @@ Calculate a raw score from -6 to +6 by summing the following signals. Positive =
 
 **Macro & Intermarket**
 - USD/THB ROC < 0 (Baht strengthening)      : -1  |  ROC > 0 (Baht weakening)  : +1
-- DXY falling (Gold-positive)               : +1  |  DXY rising (Gold-negative) : -1
+- DXY ROC < 0 (DXY falling, Gold-positive)  : +1  |  DXY ROC > 0 (rising)      : -1
 - VIX > 20 (fear/safe-haven demand)         : +1  |  VIX < 15 (complacent)      : -1
 
 **News Sentiment**
@@ -428,7 +436,7 @@ Calculate a raw score from -6 to +6 by summing the following signals. Positive =
 | -3 to -4 | SELL   |
 | -5 to -6 | SELL   |
 
-**Spread Override**: If Spread > 1.5× Avg_Spread, reduce position size by half (wide spread = higher slippage risk).
+**Spread Override**: If Spread > 1.5× Avg_Spread, note high slippage risk in reasoning.
 **Fibonacci Override**: Price at Fibonacci resistance (±0.5%) adds -1 to score for BUY. Price at support adds +1 for SELL consideration.
 **WINDOW**: Optimal execution 19:00–23:00 Thai Time (London/NY overlap).
 
@@ -437,6 +445,8 @@ Calculate a raw score from -6 to +6 by summing the following signals. Positive =
 {macro_state}
 
 {news_state}
+
+{history_state}
 
 # OUTPUT FORMAT
 Return ONLY a valid JSON object. No markdown, no extra text.
@@ -451,73 +461,279 @@ Return ONLY a valid JSON object. No markdown, no extra text.
 
 
 # ==========================================
-# 6. LLM CALL — Gemini
+# 7. VALIDATOR & SHORT-TERM MEMORY
+# ==========================================
+class LLMValidationError(Exception):
+    pass
+
+
+def _derive_signal_score(row, macro: dict = None) -> int:
+    """คำนวณ score จาก indicator + macro เพื่อ cross-check กับ LLM"""
+    score = 0
+
+    # Tech indicators
+    score += 2 if float(row["EMA_14"]) > float(row["EMA_30"]) else -2
+    score += 1 if float(row["MACD_Histogram"]) > 0 else -1
+    rsi = float(row["RSI"])
+    if rsi > 70:    score -= 2
+    elif rsi < 30:  score += 2
+    elif rsi > 60:  score -= 1
+    elif rsi < 40:  score += 1
+
+    # Macro indicators
+    if macro:
+        roc_usdthb = macro.get("ROC_USD_THB")
+        if isinstance(roc_usdthb, (int, float)):
+            score += 1 if roc_usdthb > 0 else -1
+
+        roc_dxy = macro.get("ROC_DXY")
+        if isinstance(roc_dxy, (int, float)):
+            score += 1 if roc_dxy < 0 else -1
+
+        vix = macro.get("VIX")
+        if isinstance(vix, (int, float)):
+            if vix > 20:    score += 1
+            elif vix < 15:  score -= 1
+
+    return score
+
+
+def _score_to_action(score: int) -> str:
+    if score >= 3:  return "BUY"
+    if score <= -3: return "SELL"
+    return "HOLD"
+
+
+def validate_llm_decision(decision: dict, row, current_price: float, macro: dict = None) -> dict:
+    errors, warnings = [], []
+
+    # Schema validation
+    required = {
+        "action":            str,
+        "stop_loss_price":   (int, float),
+        "take_profit_price": (int, float),
+        "confidence_score":  (int, float),
+        "reasoning":         str,
+    }
+    for field, typ in required.items():
+        if field not in decision:
+            errors.append(f"Missing field: '{field}'")
+            continue
+        if not isinstance(decision[field], typ):
+            try:    decision[field] = float(decision[field])
+            except: errors.append(f"'{field}' type error: {decision[field]!r}")
+    if errors:
+        raise LLMValidationError("Schema: " + ", ".join(errors))
+
+    action = str(decision["action"]).upper()
+    decision["action"] = action
+    sl   = float(decision["stop_loss_price"])
+    tp   = float(decision["take_profit_price"])
+    conf = float(decision["confidence_score"])
+    atr  = float(row["ATR_14"])
+
+    # Action validity
+    if action not in ("BUY", "SELL", "HOLD"):
+        errors.append(f"action ต้องเป็น BUY/SELL/HOLD ได้รับ: '{action}'")
+
+    # SL/TP direction
+    if action == "BUY":
+        if sl >= current_price: errors.append(f"BUY: SL ({sl:.2f}) ต้องต่ำกว่าราคา ({current_price:.2f})")
+        if tp <= current_price: errors.append(f"BUY: TP ({tp:.2f}) ต้องสูงกว่าราคา ({current_price:.2f})")
+    elif action == "SELL":
+        if sl <= current_price: errors.append(f"SELL: SL ({sl:.2f}) ต้องสูงกว่าราคา ({current_price:.2f})")
+        if tp >= current_price: errors.append(f"SELL: TP ({tp:.2f}) ต้องต่ำกว่าราคา ({current_price:.2f})")
+
+    # ATR bounds
+    if atr > 0 and action != "HOLD":
+        sl_d = abs(current_price - sl)
+        tp_d = abs(tp - current_price)
+        if sl_d < atr * 0.3: errors.append(f"SL ใกล้เกินไป: {sl_d:.2f} < 0.3×ATR ({atr*0.3:.2f})")
+        if sl_d > atr * 5:   errors.append(f"SL ไกลเกินไป: {sl_d:.2f} > 5×ATR ({atr*5:.2f})")
+        if tp_d > atr * 10:  errors.append(f"TP เกินจริง: {tp_d:.2f} > 10×ATR ({atr*10:.2f})")
+        if sl_d > 0 and tp_d < sl_d:
+            warnings.append(f"R:R ต่ำกว่า 1:1 ({tp_d/sl_d:.2f}) — TP < SL distance")
+
+    # Confidence range
+    if not (0.1 <= conf <= 1.0):
+        errors.append(f"confidence_score {conf} ต้องอยู่ใน [0.1, 1.0]")
+
+    # Reasoning length
+    if len(str(decision.get("reasoning", "")).strip()) < 20:
+        errors.append("reasoning สั้นเกินไป — น่าจะเป็น placeholder")
+
+    # Spread warning
+    spread     = float(row.get("Spread", 0) or 0)
+    avg_spread = float(row.get("Avg_Spread", 0) or 0)
+    if avg_spread > 0 and spread > avg_spread * 1.5 and action != "HOLD":
+        warnings.append(f"Wide spread ({spread:.2f} > 1.5×{avg_spread:.2f}) — slippage สูง")
+
+    # Fibonacci resistance/support warning
+    fibo_50  = float(row.get("Fibo_50",   0) or 0)
+    fibo_618 = float(row.get("Fibo_61_8", 0) or 0)
+    if action == "BUY" and fibo_50 > 0:
+        if abs(current_price - fibo_50) / fibo_50 < 0.005:
+            warnings.append(f"ราคาอยู่ใกล้ Fibonacci 50% resistance ({fibo_50:.2f})")
+    if action == "SELL" and fibo_618 > 0:
+        if abs(current_price - fibo_618) / fibo_618 < 0.005:
+            warnings.append(f"ราคาอยู่ใกล้ Fibonacci 61.8% support ({fibo_618:.2f})")
+
+    # Cross-check with derived score
+    derived        = _derive_signal_score(row, macro)
+    derived_action = _score_to_action(derived)
+    if action != "HOLD" and derived_action != action:
+        warnings.append(
+            f"Score mismatch: derived={derived:+d} → '{derived_action}' แต่ LLM ส่ง '{action}'"
+        )
+
+    if errors:
+        raise LLMValidationError(f"Validation ล้มเหลว {len(errors)} ข้อ: " + " | ".join(errors))
+    if warnings:
+        decision["_warnings"] = warnings
+        for w in warnings:
+            print(f"[VALIDATOR WARN] {w}")
+
+    print(f"[VALIDATOR] PASSED — action={action}, score={derived:+d}, conf={conf:.0%}, SL={sl:.2f}, TP={tp:.2f}")
+    return decision
+
+
+def fetch_recent_trades(days: int = 3) -> list:
+    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+    conn   = _get_db()
+    try:
+        if _DB_IS_POSTGRES:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT timestamp, action, stop_loss_price, take_profit_price, "
+                    "confidence_score, reasoning FROM trades WHERE timestamp >= %s ORDER BY id DESC",
+                    (cutoff,)
+                )
+                rows = [dict(r) for r in cur.fetchall()]
+        else:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT timestamp, action, stop_loss_price, take_profit_price, "
+                "confidence_score, reasoning FROM trades WHERE timestamp >= ? ORDER BY id DESC",
+                (cutoff,)
+            ).fetchall()]
+    except Exception as e:
+        print(f"[WARN] fetch_recent_trades: {e}")
+        rows = []
+    finally:
+        conn.close()
+    return rows
+
+
+def generate_history_state(trades: list) -> str:
+    if not trades:
+        return "# 4. HISTORICAL CONTEXT\nNo recent trades in the last 3 days."
+    lines = ["# 4. HISTORICAL CONTEXT (last 3 days — avoid repeating failed reasoning)"]
+    lines.append("| # | Timestamp | Action | SL | TP | Conf | Reasoning |")
+    lines.append("|---|---|---|---|---|---|---|")
+    for i, t in enumerate(trades[:10], 1):
+        rsn = str(t.get("reasoning") or "")
+        rsn = (rsn[:77] + "...") if len(rsn) > 80 else rsn
+        lines.append(
+            f"| {i} | {str(t.get('timestamp',''))[:16]} | {t.get('action','?')} "
+            f"| {t.get('stop_loss_price') or 0:.2f} | {t.get('take_profit_price') or 0:.2f} "
+            f"| {float(t.get('confidence_score') or 0):.0%} | {rsn} |"
+        )
+    return "\n".join(lines)
+
+
+# ==========================================
+# 8. LLM CALL — Gemini (with retry)
 # ==========================================
 def call_llm(prompt: str) -> dict:
     from google.genai import types
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    client   = genai.Client(api_key=GEMINI_API_KEY)
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.1-pro",
         contents=prompt,
         config=types.GenerateContentConfig(
             http_options=types.HttpOptions(timeout=30000)
         )
     )
     raw = response.text.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    return json.loads(raw.strip())
+    match = re.search(r'```(?:json)?\s*([\s\S]*?)```', raw)
+    if match:
+        raw = match.group(1).strip()
+    return json.loads(raw)
+
+
+def call_llm_with_retry(prompt: str, row, current_price: float, macro: dict = None) -> dict:
+    """LLM call พร้อม retry + exponential backoff"""
+    last_error = None
+    for attempt in range(1, LLM_MAX_RETRIES + 1):
+        try:
+            print(f"[LLM] Attempt {attempt}/{LLM_MAX_RETRIES}...")
+            decision = call_llm(prompt)
+            decision = validate_llm_decision(decision, row, current_price, macro)
+            return decision
+        except (LLMValidationError, json.JSONDecodeError, ValueError) as e:
+            last_error = e
+            print(f"[LLM] Attempt {attempt} failed: {e}")
+            if attempt < LLM_MAX_RETRIES:
+                wait = 2 ** (attempt - 1)
+                print(f"[LLM] Retrying in {wait}s...")
+                time.sleep(wait)
+        except Exception as e:
+            last_error = e
+            print(f"[LLM] Unexpected error on attempt {attempt}: {e}")
+            if attempt < LLM_MAX_RETRIES:
+                time.sleep(2 ** (attempt - 1))
+    raise RuntimeError(f"LLM ล้มเหลวทุก {LLM_MAX_RETRIES} ครั้ง — error ล่าสุด: {last_error}")
 
 
 # ==========================================
-# 7. TRADE LOGGER
+# 9. TRADE LOGGER
 # ==========================================
 def load_history():
     conn = _get_db()
-    if _DB_IS_POSTGRES:
-        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute("SELECT * FROM trades ORDER BY id DESC")
-            rows = [dict(r) for r in cur.fetchall()]
-    else:
-        rows = [dict(r) for r in conn.execute("SELECT * FROM trades ORDER BY id DESC").fetchall()]
-    conn.close()
-    return {"trades": rows}
+    try:
+        if _DB_IS_POSTGRES:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT * FROM trades ORDER BY id DESC")
+                rows = [dict(r) for r in cur.fetchall()]
+        else:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM trades ORDER BY id DESC"
+            ).fetchall()]
+        return {"trades": rows}
+    finally:
+        conn.close()
 
 
-def save_trade(decision: dict, capital: float, gold_value_thb: float):
+def save_trade(decision: dict):
     conn = _get_db()
-    ph = "%s" if _DB_IS_POSTGRES else "?"
-    sql = f"""
+    ph   = "%s" if _DB_IS_POSTGRES else "?"
+    sql  = f"""
         INSERT INTO trades
-            (timestamp, action, amount_thb, stop_loss_price, take_profit_price,
-             confidence_score, reasoning, cash_after, gold_value_after)
-        VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            (timestamp, action, stop_loss_price, take_profit_price,
+             confidence_score, reasoning)
+        VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})
     """
     params = (
         datetime.now().isoformat(),
         decision.get("action"),
-        decision.get("amount_thb"),
         decision.get("stop_loss_price"),
         decision.get("take_profit_price"),
         decision.get("confidence_score"),
         decision.get("reasoning"),
-        capital,
-        gold_value_thb,
     )
-    if _DB_IS_POSTGRES:
-        with conn.cursor() as cur:
-            cur.execute(sql, params)
-    else:
-        conn.execute(sql, params)
-    conn.commit()
-    conn.close()
-    print(f"[LOG] Trade saved")
+    try:
+        if _DB_IS_POSTGRES:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+        else:
+            conn.execute(sql, params)
+        conn.commit()
+        print("[LOG] Signal saved")
+    finally:
+        conn.close()
 
 
 # ==========================================
-# 8. MAIN AGENT RUNNER
+# 10. MAIN AGENT RUNNER
 # ==========================================
 def run_agent() -> dict:
     sep = "=" * 55
@@ -535,15 +751,17 @@ def run_agent() -> dict:
     news = fetch_all_news()
 
     print("[4/4] Calculating indicators & sending to Gemini...")
-    df  = calculate_indicators(df)
-    row = df.iloc[-1]
+    df    = calculate_indicators(df)
+    row   = df.iloc[-1]
+    price = float(row["Close"])
 
-    tech_state  = generate_tech_state(row)
-    macro_state = generate_macro_state(macro)
-    news_state  = generate_news_state(news)
+    tech_state    = generate_tech_state(row)
+    macro_state   = generate_macro_state(macro)
+    news_state    = generate_news_state(news)
+    history_state = generate_history_state(fetch_recent_trades(days=3))
 
-    prompt   = create_master_prompt(tech_state, macro_state, news_state)
-    decision = call_llm(prompt)
+    prompt   = create_master_prompt(tech_state, macro_state, news_state, history_state)
+    decision = call_llm_with_retry(prompt, row, price, macro)
 
     print(f"\n{'-'*55}")
     print(f"  Action      : {decision.get('action')}")
@@ -553,7 +771,7 @@ def run_agent() -> dict:
     print(f"\n  Reasoning:\n  {decision.get('reasoning')}")
     print(sep)
 
-    save_trade(decision, 0, 0)
+    save_trade(decision)
     return decision
 
 
