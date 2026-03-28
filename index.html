@@ -280,7 +280,7 @@
     </div>
     <!-- Gold Now -->
     <div class="card">
-      <div class="card-label">Gold Now (บาทอง 96.5%)</div>
+      <div class="card-label">Gold Now (บาททอง 96.5%)</div>
       <div class="gold-now-price" id="goldNow">—</div>
       <div class="stat-sub">ราคาซื้อคืน ~<span id="buyBack">—</span></div>
       <div class="stat-sub">ราคาขายออก (ประมาณ)</div>
@@ -676,8 +676,8 @@ function applyMarket(d) {
   }
 
   // Gold Now
-  document.getElementById("goldNow").textContent = p.gold_now_thb ? p.gold_now_thb.toLocaleString("th-TH") : "—";
-  document.getElementById("buyBack").textContent  = p.buy_back_thb ? p.buy_back_thb.toLocaleString("th-TH") : "—";
+  document.getElementById("goldNow").textContent = p.gold_now_thb ? p.gold_now_thb.toLocaleString("th-TH") + " บาท" : "—";
+  document.getElementById("buyBack").textContent  = p.buy_back_thb ? p.buy_back_thb.toLocaleString("th-TH") + " บาท" : "—";
 
   // Indicators
   const ind = d.indicators;
