@@ -12,7 +12,6 @@ from google import genai
 # ==========================================
 # 0. CONFIG — API Keys
 # ==========================================
-STARTING_CAPITAL      = 1500.0
 DB_FILE               = os.getenv("DB_PATH", "trade_history.db")
 DATABASE_URL          = os.getenv("DATABASE_URL")
 _DB_IS_POSTGRES       = bool(DATABASE_URL)
@@ -384,20 +383,6 @@ def generate_news_state(news):
 """.strip()
 
 
-def generate_portfolio_state(capital, gold_value_thb):
-    total = capital + gold_value_thb
-    pnl   = total - STARTING_CAPITAL
-    pct   = (pnl / STARTING_CAPITAL) * 100
-    return f"""
-# 4. PORTFOLIO STATE
-- Starting Capital    : {STARTING_CAPITAL:.2f} THB
-- Current Cash        : {capital:.2f} THB
-- Gold Holdings Value : {gold_value_thb:.2f} THB
-- Total Value         : {total:.2f} THB
-- Unrealized P&L      : {pnl:+.2f} THB ({pct:+.2f}%)
-""".strip()
-
-
 # ==========================================
 # 5. MASTER PROMPT ASSEMBLY
 # ==========================================
@@ -431,14 +416,14 @@ Calculate a raw score from -6 to +6 by summing the following signals. Positive =
 - Major macro catalyst (Fed, CPI, NFP, war) — Bullish: +1 | Bearish: -1 | Neutral/None: 0
 
 # DECISION RULES
-| Score    | Action | Position Size (% of available cash/gold) |
-|----------|--------|------------------------------------------|
-| +5 to +6 | BUY    | 80–100%                                  |
-| +3 to +4 | BUY    | 40–60%                                   |
-| +1 to +2 | HOLD   | No trade — wait for clearer signal       |
-| -1 to -2 | HOLD   | No trade — wait for clearer signal       |
-| -3 to -4 | SELL   | 40–60% of gold holdings                  |
-| -5 to -6 | SELL   | 80–100% of gold holdings                 |
+| Score    | Action |
+|----------|--------|
+| +5 to +6 | BUY    |
+| +3 to +4 | BUY    |
+| +1 to +2 | HOLD   |
+| -1 to -2 | HOLD   |
+| -3 to -4 | SELL   |
+| -5 to -6 | SELL   |
 
 **Spread Override**: If Spread > 1.5× Avg_Spread, reduce position size by half (wide spread = higher slippage risk).
 **Fibonacci Override**: Price at Fibonacci resistance (±0.5%) adds -1 to score for BUY. Price at support adds +1 for SELL consideration.
