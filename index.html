@@ -579,18 +579,8 @@
       <!-- 1. เงินสดในพอร์ต -->
       <div class="pf-stat-card">
         <div class="pf-stat-label">เงินสดในพอร์ต</div>
-        <div id="pfCashDisplay">
-          <div class="pf-stat-big pf-neutral" id="pfCashVal">—</div>
-          <div class="pf-stat-sub">บาท &nbsp;<span onclick="toggleCashEdit()" style="color:#c8a84b;cursor:pointer;font-size:11px;">✎ ตั้งต้น</span></div>
-        </div>
-        <div id="pfCashEditArea" style="display:none; margin-top:8px;">
-          <input type="number" id="pfCashInput" class="txn-input" placeholder="0" min="0" step="100" style="width:100%; font-size:16px; font-weight:700;">
-          <div style="display:flex; gap:6px; margin-top:6px;">
-            <button onclick="saveCash()" class="run-btn" style="padding:6px 14px; font-size:12px; flex:1;">บันทึก</button>
-            <button onclick="toggleCashEdit()" style="padding:6px 14px; font-size:12px; border:1px solid #e0e0e0; border-radius:8px; background:#fff; cursor:pointer; flex:1;">ยกเลิก</button>
-          </div>
-        </div>
-        <div id="pfCashMsg" style="font-size:11px; margin-top:4px;"></div>
+        <div class="pf-stat-big pf-neutral" id="pfCashVal">—</div>
+        <div class="pf-stat-sub">บาท</div>
       </div>
 
       <!-- 2. ทองที่มี -->
@@ -609,7 +599,7 @@
 
     </div>
     <div style="background:#fff8ed; border-radius:12px; padding:12px 16px; font-size:12px; color:#aaa; border-left:4px solid #c8a84b;">
-      เงินสดปรับอัตโนมัติเมื่อมีรายการซื้อ/ขาย — กด "ตั้งต้น" เพื่อกำหนดยอดเงินเริ่มต้นครั้งแรก — Gemini นำข้อมูลทั้งหมดนี้ไปวิเคราะห์ทุก 1 ชั่วโมงครับ
+      เงินสดเริ่มต้น 1,500 บาท — ปรับอัตโนมัติเมื่อมีรายการซื้อ/ขาย — Gemini นำข้อมูลทั้งหมดนี้ไปวิเคราะห์ทุก 1 ชั่วโมงครับ
     </div>
   </div><!-- end tabPortfolio -->
 
@@ -1039,7 +1029,7 @@ function _renderHistoryRows(trades) {
   }
   tbody.innerHTML = trades.map((t, idx) => {
     const cls = t.action === "BUY" ? "action-buy" : t.action === "SELL" ? "action-sell" : "action-hold";
-    const ts  = t.timestamp ? t.timestamp.replace("T"," ").slice(0,19) : "—";
+    const ts  = _toThaiTime(t.timestamp);
     const rsn = t.reasoning ?? "";
     const short = rsn.length > 120 ? rsn.slice(0, 120) + "…" : rsn;
     const hasMore = rsn.length > 120;
@@ -1084,6 +1074,14 @@ async function loadHistory() {
     }
     _renderHistoryRows(_allTrades.slice(0, 5));
   } catch(e) { console.error("History error", e); }
+}
+
+// ── Timezone helper: UTC → Asia/Bangkok (UTC+7) ──────────────────────────────
+function _toThaiTime(utcStr) {
+  if (!utcStr) return "—";
+  const iso = utcStr.includes("T") ? utcStr : utcStr.replace(" ", "T");
+  const d = new Date(iso.includes("Z") || iso.includes("+") ? iso : iso + "Z");
+  return d.toLocaleString("sv-SE", { timeZone: "Asia/Bangkok" });
 }
 
 // ── Latest Decision (auto) ────────────────────────────────────────────────────
@@ -1132,7 +1130,7 @@ async function loadLatestDecision() {
     document.getElementById("recSub").textContent =
       `Confidence: ${d.confidence_score != null ? (d.confidence_score * 100).toFixed(0) + "%" : "—"}`;
     document.getElementById("recUpdated").textContent =
-      `อัปเดตล่าสุด: ${d.timestamp ? d.timestamp.replace("T", " ").slice(0, 19) : "—"}`;
+      `อัปเดตล่าสุด: ${_toThaiTime(d.timestamp)}`;
 
     // If new decision arrived, show modal
     if (d.id && d.id !== _lastDecisionId) {
@@ -1192,20 +1190,6 @@ function switchTab(name, btn) {
 }
 
 // ── Portfolio cash ────────────────────────────────────────────────────────────
-function toggleCashEdit() {
-  const editArea = document.getElementById("pfCashEditArea");
-  const display  = document.getElementById("pfCashDisplay");
-  const isHidden = editArea.style.display === "none";
-  editArea.style.display  = isHidden ? "block" : "none";
-  display.style.display   = isHidden ? "none"  : "block";
-  if (isHidden) {
-    const valEl = document.getElementById("pfCashVal");
-    const raw   = valEl.dataset.raw || "";
-    document.getElementById("pfCashInput").value = raw;
-    document.getElementById("pfCashInput").focus();
-  }
-}
-
 async function loadCash() {
   try {
     const res  = await fetch(`${API}/api/portfolio/cash`);
@@ -1213,43 +1197,8 @@ async function loadCash() {
     if (!json.ok) return;
     const val   = json.data.cash_balance || 0;
     const valEl = document.getElementById("pfCashVal");
-    if (valEl) {
-      valEl.textContent  = val > 0 ? val.toLocaleString("th-TH") : "0";
-      valEl.dataset.raw  = val;
-    }
+    if (valEl) valEl.textContent = val > 0 ? val.toLocaleString("th-TH") : "0";
   } catch(e) { console.error("loadCash error", e); }
-}
-
-async function saveCash() {
-  const el     = document.getElementById("pfCashInput");
-  const msgEl  = document.getElementById("pfCashMsg");
-  const amount = parseFloat(el.value);
-  if (isNaN(amount) || amount < 0) {
-    msgEl.style.color = "#ef4444";
-    msgEl.textContent = "กรุณากรอกจำนวนเงินที่ถูกต้อง";
-    return;
-  }
-  try {
-    const res  = await fetch(`${API}/api/portfolio/cash`, {
-      method:  "PUT",
-      headers: { "Content-Type": "application/json" },
-      body:    JSON.stringify({ cash_balance: amount }),
-    });
-    const json = await res.json();
-    if (json.ok) {
-      msgEl.style.color = "#22c55e";
-      msgEl.textContent = "บันทึกแล้ว!";
-      setTimeout(() => { msgEl.textContent = ""; }, 2000);
-      toggleCashEdit();
-      loadPortfolio();
-    } else {
-      msgEl.style.color = "#ef4444";
-      msgEl.textContent = json.error;
-    }
-  } catch(e) {
-    msgEl.style.color = "#ef4444";
-    msgEl.textContent = "เกิดข้อผิดพลาด";
-  }
 }
 
 // ── Portfolio ─────────────────────────────────────────────────────────────────
