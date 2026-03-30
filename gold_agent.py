@@ -401,6 +401,55 @@ def generate_tech_state(row):
 """.strip()
 
 
+def _tf_row_summary(label: str, row) -> str:
+    """สรุป indicator 1 แถวต่อ timeframe สำหรับ multi-TF table"""
+    ma = "Golden X" if float(row['MA_Signal']) == 1 else "Death X"
+    macd_dir = "▲" if float(row['MACD_Histogram']) > 0 else "▼"
+    bb_pos = "Upper" if float(row['Close']) >= float(row['BB_Upper']) else \
+             "Lower" if float(row['Close']) <= float(row['BB_Lower']) else "Mid"
+    spread_warn = " ⚠️Wide" if float(row['Spread']) > float(row['Avg_Spread']) * 1.5 else ""
+    return (
+        f"| {label} | {float(row['Close']):.2f} "
+        f"| RSI {float(row['RSI']):.1f} "
+        f"| {ma} ({float(row['EMA_14']):.1f}/{float(row['EMA_30']):.1f}) "
+        f"| MACD {macd_dir}{abs(float(row['MACD_Histogram'])):.2f} "
+        f"| BB {bb_pos} ({float(row['BB_Upper']):.1f}/{float(row['BB_Lower']):.1f}) "
+        f"| ATR {float(row['ATR_14']):.2f}{spread_warn} |"
+    )
+
+
+def generate_multi_tf_state() -> str:
+    """ดึงข้อมูลและคำนวณ indicator ทั้ง 4 timeframe แล้วรวมเป็น section เดียว"""
+    TF_CONFIG = [
+        ("D1",  "60d",  "1d"),
+        ("4H",  "60d",  "4h"),
+        ("1H",  "30d",  "1h"),
+        ("30M", "10d",  "30m"),
+    ]
+    lines = [
+        "# 1b. MULTI-TIMEFRAME ANALYSIS",
+        "Use these to confirm trend alignment across timeframes before acting.",
+        "| TF | Price | RSI | EMA Cross (14/30) | MACD Hist | BB Position | ATR |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for label, period, interval in TF_CONFIG:
+        try:
+            df  = fetch_gold_data(period=period, interval=interval)
+            df  = calculate_indicators(df)
+            row = df.iloc[-1]
+            lines.append(_tf_row_summary(label, row))
+        except Exception as e:
+            lines.append(f"| {label} | N/A | N/A | N/A | N/A | N/A | N/A | (fetch error: {e}) |")
+
+    lines.append("")
+    lines.append("**Interpretation guide:**")
+    lines.append("- All 4 TF aligned bullish → Strong BUY conviction")
+    lines.append("- All 4 TF aligned bearish → Strong SELL conviction")
+    lines.append("- D1/4H bullish but 1H/30M bearish → Wait for pullback, do not chase")
+    lines.append("- D1/4H bearish but 1H/30M bullish → Counter-trend bounce only, high risk")
+    return "\n".join(lines)
+
+
 def generate_macro_state(macro):
     return f"""
 # 2. MACRO & INTERMARKET STATE
@@ -429,7 +478,7 @@ def generate_news_state(news):
 # ==========================================
 # 6. MASTER PROMPT ASSEMBLY
 # ==========================================
-def create_master_prompt(tech_state, macro_state, news_state, history_state="", portfolio_state=""):
+def create_master_prompt(tech_state, macro_state, news_state, history_state="", portfolio_state="", multi_tf_state=""):
     return f"""
 # ROLE
 You are an elite quantitative trading analyst specializing in Gold (XAU/USD) via Swing Trading.
@@ -473,6 +522,8 @@ Calculate a raw score from -6 to +6 by summing the following signals. Positive =
 **WINDOW**: Optimal execution 19:00–23:00 Thai Time (London/NY overlap).
 
 {tech_state}
+
+{multi_tf_state}
 
 {macro_state}
 
@@ -920,11 +971,12 @@ def run_agent() -> dict:
     portfolio_state = generate_portfolio_state(portfolio, current_gold_thb)
 
     tech_state    = generate_tech_state(row)
+    multi_tf_state = generate_multi_tf_state()
     macro_state   = generate_macro_state(macro)
     news_state    = generate_news_state(news)
     history_state = generate_history_state(fetch_recent_trades(days=3))
 
-    prompt   = create_master_prompt(tech_state, macro_state, news_state, history_state, portfolio_state)
+    prompt   = create_master_prompt(tech_state, macro_state, news_state, history_state, portfolio_state, multi_tf_state)
     decision = call_llm_with_retry(prompt, row, price, macro)
 
     print(f"\n{'-'*55}")
