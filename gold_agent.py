@@ -448,14 +448,21 @@ def generate_multi_tf_state() -> str:
         "|---|---|---|---|---|---|---|",
     ]
     for label, period, interval in TF_CONFIG:
-        try:
-            df  = fetch_gold_data(period=period, interval=interval)
-            df  = calculate_indicators(df)
-            row = df.iloc[-1]
+        row = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                df  = fetch_gold_data(period=period, interval=interval)
+                df  = calculate_indicators(df)
+                row = df.iloc[-1]
+                break
+            except Exception as e:
+                last_err = e
+                time.sleep(2 ** attempt)
+        if row is not None:
             lines.append(_tf_row_summary(label, row))
-        except Exception as e:
-            lines.append(f"| {label} | N/A | N/A | N/A | N/A | N/A | N/A | (fetch error: {e}) |")
-
+        else:
+            lines.append(f"| {label} | N/A | N/A | N/A | N/A | N/A | N/A | (fetch error: {last_err}) |")
     lines.append("")
     lines.append("**Interpretation guide:**")
     lines.append("- All 4 TF aligned bullish → Strong BUY conviction")
@@ -870,7 +877,7 @@ def call_llm(prompt: str) -> dict:
     print(f"[LLM] Prompt size: {len(prompt)} chars / ~{len(prompt)//4} tokens")
     client   = genai.Client(api_key=GEMINI_API_KEY)
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-2.5",
         contents=prompt,
         config=types.GenerateContentConfig(
             http_options=types.HttpOptions(timeout=300000)
