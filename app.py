@@ -24,19 +24,20 @@ CORS(app)
 
 # ─── Hourly scheduler ────────────────────────────────────────────────────────
 
-_next_run_at: datetime = None   # UTC time of next scheduled run
-_last_error: str = None          # เก็บ error ล่าสุดจาก scheduler
+_next_run_at: datetime = None
+_agent_status = {"state": "idle", "error": None}  # idle | running | success | error
 
 
 def _scheduled_run():
     """Run agent every hour to generate trading signal."""
-    global _next_run_at, _last_error
+    global _next_run_at, _agent_status
+    _agent_status = {"state": "running", "error": None}
     try:
         print(f"[SCHEDULER] Running signal agent...")
-        _last_error = None
         agent.run_agent()
+        _agent_status = {"state": "success", "error": None}
     except Exception as e:
-        _last_error = str(e)
+        _agent_status = {"state": "error", "error": str(e)}
         print(f"[SCHEDULER ERROR] {e}")
     finally:
         job = scheduler.get_job("hourly_agent")
@@ -255,7 +256,7 @@ def api_latest_decision():
         trades  = history.get("trades", [])
         latest  = trades[0] if trades else None
         next_run = _next_run_at.isoformat() if _next_run_at else None
-        return jsonify({"ok": True, "data": {"decision": latest, "next_run_at": next_run, "last_error": _last_error}})
+        return jsonify({"ok": True, "data": {"decision": latest, "next_run_at": next_run, "agent_status": _agent_status}})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
