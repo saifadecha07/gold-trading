@@ -6,6 +6,7 @@ import re
 import sqlite3
 import requests
 import time
+import concurrent.futures
 from datetime import datetime, timedelta
 
 import yfinance as yf
@@ -70,6 +71,10 @@ def _get_db():
                     cash_balance REAL DEFAULT 0
                 )
             """)
+            cur.execute(
+                "INSERT INTO portfolio_config (id, cash_balance) VALUES (1, 1500)"
+                " ON CONFLICT (id) DO NOTHING"
+            )
         conn.commit()
         return conn
     else:
@@ -109,6 +114,9 @@ def _get_db():
                 cash_balance REAL DEFAULT 0
             )
         """)
+        conn.execute(
+            "INSERT OR IGNORE INTO portfolio_config (id, cash_balance) VALUES (1, 1500)"
+        )
         conn.commit()
         return conn
 
@@ -116,9 +124,16 @@ def _get_db():
 # ==========================================
 # 2. PRICE & MACRO DATA (yfinance)
 # ==========================================
+def _yf_history(symbol: str, period: str, interval: str, timeout: int = 30) -> pd.DataFrame:
+    """yfinance.history() พร้อม timeout — ป้องกัน hang ไม่มีวันจบ"""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        future = ex.submit(yf.Ticker(symbol).history, period=period, interval=interval)
+        return future.result(timeout=timeout)
+
+
 def fetch_gold_data(period="60d", interval="1d"):
     """ดึงราคาทอง Gold Futures (GC=F) ย้อนหลัง 60 วัน"""
-    df = yf.Ticker("GC=F").history(period=period, interval=interval)
+    df = _yf_history("GC=F", period=period, interval=interval)
     df = df[['Open', 'High', 'Low', 'Close', 'Volume']].dropna()
     if df.empty:
         raise ValueError("Cannot fetch gold price data from yfinance.")
@@ -136,7 +151,7 @@ def fetch_macro_data():
     macro = {}
     for key, symbol in symbols.items():
         try:
-            hist = yf.Ticker(symbol).history(period="5d", interval="1d")
+            hist = _yf_history(symbol, period="5d", interval="1d")
             if not hist.empty:
                 current = hist['Close'].iloc[-1]
                 prev    = hist['Close'].iloc[-2] if len(hist) >= 2 else current
@@ -857,7 +872,7 @@ def call_llm(prompt: str) -> dict:
         model="gemini-3.1-pro-preview",
         contents=prompt,
         config=types.GenerateContentConfig(
-            http_options=types.HttpOptions(timeout=30000)
+            http_options=types.HttpOptions(timeout=180000)
         )
     )
     raw = response.text.strip()
