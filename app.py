@@ -50,7 +50,7 @@ def _scheduled_run():
 scheduler = BackgroundScheduler(timezone="UTC")
 scheduler.add_job(_scheduled_run, "interval", hours=1, id="hourly_agent",
                   max_instances=1, coalesce=True,
-                  next_run_time=datetime.now(timezone.utc))
+                  next_run_time=datetime.now(timezone.utc) + timedelta(minutes=1))
 scheduler.start()
 # Set initial next_run_at after scheduler starts
 _job = scheduler.get_job("hourly_agent")
