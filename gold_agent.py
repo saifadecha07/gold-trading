@@ -54,6 +54,22 @@ def _get_db():
                     expires TEXT
                 )
             """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS transactions (
+                    id             SERIAL PRIMARY KEY,
+                    timestamp      TEXT,
+                    type           TEXT,
+                    gold_weight    REAL,
+                    price_per_unit REAL,
+                    note           TEXT
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS portfolio_config (
+                    id           INTEGER PRIMARY KEY,
+                    cash_balance REAL DEFAULT 0
+                )
+            """)
         conn.commit()
         return conn
     else:
@@ -75,6 +91,22 @@ def _get_db():
                 key     TEXT PRIMARY KEY,
                 data    TEXT,
                 expires TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS transactions (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp      TEXT,
+                type           TEXT,
+                gold_weight    REAL,
+                price_per_unit REAL,
+                note           TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS portfolio_config (
+                id           INTEGER PRIMARY KEY,
+                cash_balance REAL DEFAULT 0
             )
         """)
         conn.commit()
@@ -397,7 +429,7 @@ def generate_news_state(news):
 # ==========================================
 # 6. MASTER PROMPT ASSEMBLY
 # ==========================================
-def create_master_prompt(tech_state, macro_state, news_state, history_state=""):
+def create_master_prompt(tech_state, macro_state, news_state, history_state="", portfolio_state=""):
     return f"""
 # ROLE
 You are an elite quantitative trading analyst specializing in Gold (XAU/USD) via Swing Trading.
@@ -447,6 +479,8 @@ Calculate a raw score from -6 to +6 by summing the following signals. Positive =
 {news_state}
 
 {history_state}
+
+{portfolio_state}
 
 # OUTPUT FORMAT
 Return ONLY a valid JSON object. No markdown, no extra text.
@@ -641,6 +675,128 @@ def generate_history_state(trades: list) -> str:
 
 
 # ==========================================
+# 8b. PORTFOLIO STATUS
+# ==========================================
+def fetch_portfolio() -> dict:
+    """คำนวณ portfolio ปัจจุบันจาก transactions (Weighted Average Cost)"""
+    conn = _get_db()
+    try:
+        if _DB_IS_POSTGRES:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT * FROM transactions ORDER BY id ASC")
+                rows = [dict(r) for r in cur.fetchall()]
+        else:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM transactions ORDER BY id ASC"
+            ).fetchall()]
+    except Exception as e:
+        print(f"[WARN] fetch_portfolio: {e}")
+        rows = []
+    finally:
+        conn.close()
+
+    total_gold = 0.0
+    total_cost = 0.0
+
+    for t in rows:
+        weight = float(t['gold_weight'])
+        price  = float(t['price_per_unit'])
+        if t['type'] == 'BUY':
+            total_cost += weight * price
+            total_gold += weight
+        elif t['type'] == 'SELL' and total_gold > 0:
+            avg = total_cost / total_gold
+            total_cost -= weight * avg
+            total_gold -= weight
+
+    if total_gold < 0:
+        total_gold = 0.0
+        total_cost = 0.0
+
+    avg_cost = (total_cost / total_gold) if total_gold > 0 else 0.0
+
+    # fetch cash balance
+    cash_balance = 0.0
+    try:
+        conn2 = _get_db()
+        if _DB_IS_POSTGRES:
+            with conn2.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT cash_balance FROM portfolio_config WHERE id=1")
+                row = cur.fetchone()
+        else:
+            row = conn2.execute(
+                "SELECT cash_balance FROM portfolio_config WHERE id=1"
+            ).fetchone()
+        if row:
+            cash_balance = float(row["cash_balance"] or 0)
+        conn2.close()
+    except Exception:
+        pass
+
+    return {
+        'total_gold':   round(total_gold, 4),
+        'avg_cost':     round(avg_cost, 2),
+        'total_cost':   round(total_cost, 2),
+        'cash_balance': round(cash_balance, 2),
+    }
+
+
+def save_cash_balance(amount: float):
+    conn = _get_db()
+    ph   = "%s" if _DB_IS_POSTGRES else "?"
+    try:
+        if _DB_IS_POSTGRES:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"INSERT INTO portfolio_config (id, cash_balance) VALUES (1, {ph})"
+                    f" ON CONFLICT (id) DO UPDATE SET cash_balance=EXCLUDED.cash_balance",
+                    (amount,)
+                )
+        else:
+            conn.execute(
+                f"INSERT OR REPLACE INTO portfolio_config (id, cash_balance) VALUES (1, {ph})",
+                (amount,)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def generate_portfolio_state(portfolio: dict, current_gold_thb: float = None) -> str:
+    total_gold   = portfolio.get('total_gold', 0)
+    avg_cost     = portfolio.get('avg_cost', 0)
+    cash_balance = portfolio.get('cash_balance', 0)
+
+    lines = [
+        "# 5. PORTFOLIO STATUS",
+        "| Field | Value |",
+        "|---|---|",
+        f"| เงินสดในพอร์ต | {cash_balance:,.0f} บาท |",
+    ]
+
+    if total_gold > 0:
+        lines.append(f"| ทองที่ถืออยู่ | {total_gold:.4f} บาทน้ำหนัก |")
+        lines.append(f"| ราคาทุนเฉลี่ย | {avg_cost:,.0f} บาท/บาทน้ำหนัก |")
+        if current_gold_thb and avg_cost > 0:
+            current_value = total_gold * current_gold_thb
+            cost_value    = total_gold * avg_cost
+            pnl           = current_value - cost_value
+            pnl_pct       = (pnl / cost_value) * 100
+            lines.append(f"| ราคาปัจจุบัน (Gold Now) | {current_gold_thb:,.0f} บาท/บาทน้ำหนัก |")
+            lines.append(f"| กำไร/ขาดทุน | {pnl:+,.0f} บาท ({pnl_pct:+.1f}%) |")
+    else:
+        lines.append("| ทองที่ถืออยู่ | ไม่มี |")
+
+    if current_gold_thb and current_gold_thb > 0 and cash_balance > 0:
+        can_buy = cash_balance / current_gold_thb
+        lines.append(f"| สามารถซื้อทองได้สูงสุด | {can_buy:.4f} บาทน้ำหนัก (ถ้าใช้เงินทั้งหมด) |")
+
+    lines.append("")
+    lines.append("ใช้ข้อมูล portfolio นี้ประกอบการแนะนำใน reasoning เสมอ: แนะนำว่าควรซื้อกี่บาทน้ำหนัก หรือควรขายเท่าไหร่ โดยพิจารณาจากเงินสดที่มี, position ปัจจุบัน และ P/L")
+    return "\n".join(lines)
+
+
+# ==========================================
 # 8. LLM CALL — Gemini (with retry)
 # ==========================================
 def call_llm(prompt: str) -> dict:
@@ -755,12 +911,20 @@ def run_agent() -> dict:
     row   = df.iloc[-1]
     price = float(row["Close"])
 
+    portfolio = fetch_portfolio()
+    try:
+        usd_thb_val = macro.get('USD_THB', 33.0)
+        current_gold_thb = round(float(price) * float(usd_thb_val) / 31.1035 * 15.244 * 0.965 / 100) * 100
+    except Exception:
+        current_gold_thb = None
+    portfolio_state = generate_portfolio_state(portfolio, current_gold_thb)
+
     tech_state    = generate_tech_state(row)
     macro_state   = generate_macro_state(macro)
     news_state    = generate_news_state(news)
     history_state = generate_history_state(fetch_recent_trades(days=3))
 
-    prompt   = create_master_prompt(tech_state, macro_state, news_state, history_state)
+    prompt   = create_master_prompt(tech_state, macro_state, news_state, history_state, portfolio_state)
     decision = call_llm_with_retry(prompt, row, price, macro)
 
     print(f"\n{'-'*55}")
