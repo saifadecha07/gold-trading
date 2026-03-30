@@ -869,7 +869,7 @@ def call_llm(prompt: str) -> dict:
     from google.genai import types
     client   = genai.Client(api_key=GEMINI_API_KEY)
     response = client.models.generate_content(
-        model="gemini-3.1-pro-preview",
+        model="gemini-2.5",
         contents=prompt,
         config=types.GenerateContentConfig(
             http_options=types.HttpOptions(timeout=300000)
@@ -888,7 +888,7 @@ def call_llm_with_retry(prompt: str, row, current_price: float, macro: dict = No
     for attempt in range(1, LLM_MAX_RETRIES + 1):
         if attempt > 1:
             print(f"[LLM] Waiting 300s before attempt {attempt}...")
-            time.sleep(300)
+            time.sleep(600)
         try:
             print(f"[LLM] Attempt {attempt}/{LLM_MAX_RETRIES}...")
             decision = call_llm(prompt)
