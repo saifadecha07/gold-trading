@@ -867,9 +867,10 @@ def generate_portfolio_state(portfolio: dict, current_gold_thb: float = None) ->
 # ==========================================
 def call_llm(prompt: str) -> dict:
     from google.genai import types
+    print(f"[LLM] Prompt size: {len(prompt)} chars / ~{len(prompt)//4} tokens")
     client   = genai.Client(api_key=GEMINI_API_KEY)
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-2.5-pro",
         contents=prompt,
         config=types.GenerateContentConfig(
             http_options=types.HttpOptions(timeout=300000)
