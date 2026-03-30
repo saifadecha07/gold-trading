@@ -1115,8 +1115,29 @@ async function loadLatestDecision() {
       document.getElementById("recSub").textContent = "เกิดข้อผิดพลาด — ลองใหม่อีกครั้ง";
       return;
     }
-    const { decision: d, next_run_at } = json.data;
+    const { decision: d, next_run_at, agent_status } = json.data;
     _nextRunIso = next_run_at;
+
+    // ── แสดงสถานะ Gemini ──
+    const recUpdatedEl = document.getElementById("recUpdated");
+    if (agent_status?.state === "running") {
+      document.getElementById("recSub").innerHTML =
+        `<span style="color:#d4a017;">⏳ กำลังถาม Gemini... รอคำตอบอยู่</span>`;
+      recUpdatedEl.textContent = "";
+      // poll เร็วขึ้นทุก 5 วินาทีจนกว่าจะเสร็จ
+      setTimeout(loadLatestDecision, 5000);
+      return;
+    }
+    if (agent_status?.state === "error") {
+      document.getElementById("recSub").innerHTML =
+        `<span style="color:#dc2626;">❌ Gemini ตอบไม่สำเร็จ</span>`;
+      recUpdatedEl.textContent = agent_status.error ?? "";
+      return;
+    }
+    if (agent_status?.state === "success" && !d) {
+      document.getElementById("recSub").textContent = "✅ Gemini ตอบสำเร็จ — กำลังโหลดผล...";
+      return;
+    }
 
     if (!d) {
       document.getElementById("recSub").textContent = "ยังไม่มีผลวิเคราะห์ — รอรอบแรก";
@@ -1129,8 +1150,7 @@ async function loadLatestDecision() {
     badge.className   = `rec-badge rec-${d.action}`;
     document.getElementById("recSub").textContent =
       `Confidence: ${d.confidence_score != null ? (d.confidence_score * 100).toFixed(0) + "%" : "—"}`;
-    document.getElementById("recUpdated").textContent =
-      `อัปเดตล่าสุด: ${_toThaiTime(d.timestamp)}`;
+    recUpdatedEl.textContent = `อัปเดตล่าสุด: ${_toThaiTime(d.timestamp)}`;
 
     // If new decision arrived, show modal
     if (d.id && d.id !== _lastDecisionId) {
