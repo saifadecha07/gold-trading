@@ -1091,7 +1091,8 @@ let _lastDecisionId = null;
 
 function _formatCountdown(isoStr) {
   if (!isoStr) return "";
-  const diff = Math.max(0, Math.round((new Date(isoStr) - Date.now()) / 1000));
+  const diff = Math.round((new Date(isoStr) - Date.now()) / 1000);
+  if (diff <= 0) return "กำลังวิเคราะห์...";
   const h = Math.floor(diff / 3600);
   const m = Math.floor((diff % 3600) / 60);
   const s = diff % 60;
