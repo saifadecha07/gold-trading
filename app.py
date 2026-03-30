@@ -8,6 +8,7 @@ from flask_cors import CORS
 import traceback
 from datetime import datetime, timezone, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
+import concurrent.futures
 
 # load .env when running locally (ignored if vars already set)
 try:
@@ -27,20 +28,28 @@ CORS(app)
 _next_run_at: datetime = None   # UTC time of next scheduled run
 
 
+_AGENT_TIMEOUT = 300  # seconds — kill hung run_agent after 5 min
+
+
 def _scheduled_run():
     """Run agent every hour to generate trading signal."""
     global _next_run_at
     try:
         print(f"[SCHEDULER] Running signal agent...")
-        agent.run_agent()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            future = ex.submit(agent.run_agent)
+            future.result(timeout=_AGENT_TIMEOUT)
+    except concurrent.futures.TimeoutError:
+        print(f"[SCHEDULER ERROR] run_agent timed out after {_AGENT_TIMEOUT}s — skipping")
     except Exception as e:
         print(f"[SCHEDULER ERROR] {e}")
     finally:
-        # Record next run time
-        from apscheduler.schedulers.background import BackgroundScheduler as _BS
+        # Always push _next_run_at forward so the frontend countdown resets
         job = scheduler.get_job("hourly_agent")
         if job and job.next_run_time:
             _next_run_at = job.next_run_time
+        else:
+            _next_run_at = datetime.now(timezone.utc) + timedelta(hours=1)
 
 
 scheduler = BackgroundScheduler(timezone="UTC")
