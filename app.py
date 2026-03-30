@@ -8,7 +8,6 @@ from flask_cors import CORS
 import traceback
 from datetime import datetime, timezone, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
-import concurrent.futures
 
 # load .env when running locally (ignored if vars already set)
 try:
@@ -28,23 +27,15 @@ CORS(app)
 _next_run_at: datetime = None   # UTC time of next scheduled run
 
 
-_AGENT_TIMEOUT = 300  # seconds — kill hung run_agent after 5 min
-
-
 def _scheduled_run():
     """Run agent every hour to generate trading signal."""
     global _next_run_at
     try:
         print(f"[SCHEDULER] Running signal agent...")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            future = ex.submit(agent.run_agent)
-            future.result(timeout=_AGENT_TIMEOUT)
-    except concurrent.futures.TimeoutError:
-        print(f"[SCHEDULER ERROR] run_agent timed out after {_AGENT_TIMEOUT}s — skipping")
+        agent.run_agent()
     except Exception as e:
         print(f"[SCHEDULER ERROR] {e}")
     finally:
-        # Always push _next_run_at forward so the frontend countdown resets
         job = scheduler.get_job("hourly_agent")
         if job and job.next_run_time:
             _next_run_at = job.next_run_time
@@ -147,7 +138,7 @@ def _build_market_snapshot(tf="4H"):
     prev_close = _safe(df["Close"].iloc[-2])
 
     return {
-        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "updated_at": datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=7))).strftime("%H:%M:%S"),
         "timeframe":  tf,
         "prices": {
             "xauusd":        price,
@@ -431,17 +422,6 @@ def api_get_cash():
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
-@app.route("/api/portfolio/cash", methods=["PUT"])
-def api_put_cash():
-    try:
-        body   = request.get_json(force=True)
-        amount = float(body.get("cash_balance", 0))
-        if amount < 0:
-            return jsonify({"ok": False, "error": "cash_balance ต้องไม่ติดลบ"}), 400
-        agent.save_cash_balance(amount)
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
 
 
 if __name__ == "__main__":
