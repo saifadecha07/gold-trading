@@ -229,6 +229,38 @@
     .bottom-grid       { grid-template-columns:1fr; }
     .news-grid         { grid-template-columns:1fr; }
   }
+
+  /* ── Tabs ──────────────────────────────────────────── */
+  .tab-nav { display:flex; gap:2px; margin-bottom:24px; border-bottom:2px solid #e8e8ee; }
+  .tab-btn { padding:10px 26px; border:none; border-bottom:3px solid transparent; font-size:14px; font-weight:600; cursor:pointer; background:transparent; color:#aaa; transition:all .2s; margin-bottom:-2px; }
+  .tab-btn.active { color:#c8a84b; border-bottom-color:#c8a84b; }
+  .tab-panel { display:none; }
+  .tab-panel.active { display:block; }
+
+  /* ── Portfolio tab ──────────────────────────────────── */
+  .pf-summary-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:16px; margin-bottom:24px; }
+  .pf-stat-card { background:#fff; border-radius:14px; padding:22px; box-shadow:0 1px 4px rgba(0,0,0,.06); }
+  .pf-stat-label { font-size:11px; color:#aaa; font-weight:600; letter-spacing:.8px; text-transform:uppercase; margin-bottom:10px; }
+  .pf-stat-big { font-size:28px; font-weight:800; margin-bottom:4px; }
+  .pf-stat-sub { font-size:12px; color:#aaa; }
+  .pf-profit { color:#22c55e; }
+  .pf-loss { color:#ef4444; }
+  .pf-neutral { color:#888; }
+
+  /* ── Transaction tab ────────────────────────────────── */
+  .txn-form-card { background:#fff; border-radius:14px; padding:22px; box-shadow:0 1px 4px rgba(0,0,0,.06); margin-bottom:24px; }
+  .txn-form { display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end; margin-top:16px; }
+  .txn-field { display:flex; flex-direction:column; gap:4px; }
+  .txn-field label { font-size:11px; color:#aaa; font-weight:600; letter-spacing:.5px; }
+  .txn-input, .txn-select { border:1px solid #e0e0e0; border-radius:8px; padding:9px 12px; font-size:14px; outline:none; }
+  .txn-input:focus, .txn-select:focus { border-color:#c8a84b; }
+  .txn-table-card { background:#fff; border-radius:14px; padding:22px; box-shadow:0 1px 4px rgba(0,0,0,.06); margin-bottom:24px; }
+  .txn-table { width:100%; border-collapse:collapse; font-size:13px; }
+  .txn-table th { text-align:left; padding:8px 10px; color:#aaa; font-weight:600; font-size:11px; border-bottom:1px solid #f0f0f0; }
+  .txn-table td { padding:9px 10px; border-bottom:1px solid #f5f5f5; vertical-align:middle; }
+  .txn-delete { background:none; border:none; color:#ef4444; cursor:pointer; font-size:12px; font-weight:600; padding:0; }
+  .txn-delete:hover { text-decoration:underline; }
+  @media(max-width:1024px) { .pf-summary-grid { grid-template-columns:repeat(2,1fr); } }
 </style>
 </head>
 <body>
@@ -253,6 +285,16 @@
 
 <!-- ══ Main ════════════════════════════════════════════════════════════════ -->
 <main>
+
+  <!-- Tab nav -->
+  <div class="tab-nav">
+    <button class="tab-btn active" id="tabBtnDashboard" onclick="switchTab('Dashboard', this)">Dashboard</button>
+    <button class="tab-btn" id="tabBtnPortfolio" onclick="switchTab('Portfolio', this)">Portfolio</button>
+    <button class="tab-btn" id="tabBtnTransaction" onclick="switchTab('Transaction', this)">Transaction</button>
+  </div>
+
+  <!-- ── Tab: Dashboard ─────────────────────────────── -->
+  <div id="tabDashboard" class="tab-panel active">
 
   <!-- Top stats -->
   <div class="stats-grid">
@@ -281,9 +323,16 @@
     <!-- Gold Now -->
     <div class="card">
       <div class="card-label">Gold Now (บาททอง 96.5%)</div>
-      <div class="gold-now-price" id="goldNow">—</div>
-      <div class="stat-sub">ราคาซื้อคืน ~<span id="buyBack">—</span></div>
-      <div class="stat-sub">ราคาขายออก (ประมาณ)</div>
+      <div style="display:flex; flex-direction:column; gap:10px; margin-top:4px;">
+        <div>
+          <div style="font-size:10px; font-weight:700; letter-spacing:.7px; color:#aaa; text-transform:uppercase; margin-bottom:2px;">ราคาที่คุณซื้อ (ร้านขายให้)</div>
+          <div class="gold-now-price" id="goldNow" style="margin:0; line-height:1.1;">—</div>
+        </div>
+        <div style="border-top:1px solid #f0f0f0; padding-top:10px;">
+          <div style="font-size:10px; font-weight:700; letter-spacing:.7px; color:#aaa; text-transform:uppercase; margin-bottom:2px;">ราคาที่คุณขาย (ร้านรับซื้อคืน)</div>
+          <div style="font-size:22px; font-weight:800; color:#64748b;">~<span id="buyBack">—</span></div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -511,7 +560,155 @@
         </tbody>
       </table>
     </div>
+    <div id="historyShowMore" style="display:none; text-align:center; margin-top:12px;">
+      <button onclick="toggleHistoryExpand()" id="historyToggleBtn"
+        style="background:none; border:1px solid #e0e0e0; border-radius:8px; padding:7px 22px; font-size:13px; color:#888; cursor:pointer;">
+        ▼ ดูทั้งหมด
+      </button>
+    </div>
   </div>
+
+  </div><!-- end tabDashboard -->
+
+  <!-- ── Tab: Portfolio ─────────────────────────────── -->
+  <div id="tabPortfolio" class="tab-panel">
+
+    <!-- 3 cards -->
+    <div style="display:grid; grid-template-columns:repeat(3,1fr); gap:14px; margin-bottom:16px;">
+
+      <!-- 1. เงินสดในพอร์ต -->
+      <div class="pf-stat-card">
+        <div class="pf-stat-label">เงินสดในพอร์ต</div>
+        <div id="pfCashDisplay">
+          <div class="pf-stat-big pf-neutral" id="pfCashVal">—</div>
+          <div class="pf-stat-sub">บาท &nbsp;<span onclick="toggleCashEdit()" style="color:#c8a84b;cursor:pointer;font-size:11px;">✎ ตั้งต้น</span></div>
+        </div>
+        <div id="pfCashEditArea" style="display:none; margin-top:8px;">
+          <input type="number" id="pfCashInput" class="txn-input" placeholder="0" min="0" step="100" style="width:100%; font-size:16px; font-weight:700;">
+          <div style="display:flex; gap:6px; margin-top:6px;">
+            <button onclick="saveCash()" class="run-btn" style="padding:6px 14px; font-size:12px; flex:1;">บันทึก</button>
+            <button onclick="toggleCashEdit()" style="padding:6px 14px; font-size:12px; border:1px solid #e0e0e0; border-radius:8px; background:#fff; cursor:pointer; flex:1;">ยกเลิก</button>
+          </div>
+        </div>
+        <div id="pfCashMsg" style="font-size:11px; margin-top:4px;"></div>
+      </div>
+
+      <!-- 2. ทองที่มี -->
+      <div class="pf-stat-card">
+        <div class="pf-stat-label">ทองที่ถืออยู่</div>
+        <div class="pf-stat-big pf-neutral" id="pfGold">—</div>
+        <div class="pf-stat-sub" id="pfGoldSub">บาทน้ำหนัก</div>
+      </div>
+
+      <!-- 3. กำไร / ขาดทุน -->
+      <div class="pf-stat-card">
+        <div class="pf-stat-label">กำไร / ขาดทุน</div>
+        <div class="pf-stat-big pf-neutral" id="pfPnL">—</div>
+        <div class="pf-stat-sub" id="pfPnLPct">—</div>
+      </div>
+
+    </div>
+    <div style="background:#fff8ed; border-radius:12px; padding:12px 16px; font-size:12px; color:#aaa; border-left:4px solid #c8a84b;">
+      เงินสดปรับอัตโนมัติเมื่อมีรายการซื้อ/ขาย — กด "ตั้งต้น" เพื่อกำหนดยอดเงินเริ่มต้นครั้งแรก — Gemini นำข้อมูลทั้งหมดนี้ไปวิเคราะห์ทุก 1 ชั่วโมงครับ
+    </div>
+  </div><!-- end tabPortfolio -->
+
+  <!-- ── Tab: Transaction ───────────────────────────── -->
+  <div id="tabTransaction" class="tab-panel">
+    <div class="txn-form-card">
+      <div class="section-title" style="margin:0 0 14px;">เพิ่ม Transaction</div>
+
+      <!-- Row 1: วันที่ + ประเภท -->
+      <div style="display:flex; gap:16px; flex-wrap:wrap; margin-bottom:14px; align-items:flex-end;">
+        <div class="txn-field" style="margin:0;">
+          <label>วันที่/เวลา</label>
+          <input type="datetime-local" id="txnTimestamp" class="txn-input" style="width:200px;">
+        </div>
+        <div class="txn-field" style="margin:0;">
+          <label>ประเภท</label>
+          <select id="txnType" class="txn-select" onchange="autoFillPrice()" style="width:160px;">
+            <option value="BUY">ซื้อ (BUY)</option>
+            <option value="SELL">ขาย (SELL)</option>
+          </select>
+        </div>
+        <div class="txn-field" style="margin:0;">
+          <label>หมายเหตุ (ถ้ามี)</label>
+          <input type="text" id="txnNote" class="txn-input" placeholder="ไม่บังคับ" style="width:180px;">
+        </div>
+      </div>
+
+      <!-- Row 2: 3 fields คำนวณข้ามกัน -->
+      <div style="background:#f8f9fb; border-radius:12px; padding:16px; margin-bottom:14px;">
+        <div style="font-size:11px; font-weight:700; color:#aaa; letter-spacing:.7px; text-transform:uppercase; margin-bottom:12px;">กรอกอย่างน้อย 2 ช่อง — ระบบคำนวณช่องที่เหลือให้อัตโนมัติ</div>
+        <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+
+          <!-- น้ำหนัก -->
+          <div style="flex:1; min-width:140px;">
+            <label style="font-size:11px; font-weight:700; color:#555; display:block; margin-bottom:4px;">น้ำหนักทอง</label>
+            <input type="number" id="txnWeight" class="txn-input" placeholder="บาทน้ำหนัก" min="0.0001" step="0.01"
+              style="width:100%;" oninput="txnCalcFrom('weight')">
+            <div style="font-size:10px; color:#aaa; margin-top:3px;">บาทน้ำหนัก</div>
+          </div>
+
+          <div style="color:#ccc; font-size:20px; padding-top:12px;">×</div>
+
+          <!-- ราคา/บาทน้ำหนัก -->
+          <div style="flex:1; min-width:160px;">
+            <label style="font-size:11px; font-weight:700; color:#555; display:block; margin-bottom:4px;">
+              ราคาที่ซื้อ/ขายจริง (บาท/บาทน้ำหนัก)
+            </label>
+            <input type="number" id="txnPrice" class="txn-input" placeholder="ราคาที่จ่ายจริง" min="1" step="100"
+              style="width:100%;" oninput="txnCalcFrom('price')">
+            <div style="font-size:10px; color:#aaa; margin-top:3px;">
+              อ้างอิงระบบ: <span id="txnPriceHint" style="color:#c8a84b; font-weight:600;"></span>
+            </div>
+          </div>
+
+          <div style="color:#ccc; font-size:20px; padding-top:12px;">=</div>
+
+          <!-- ยอดเงินรวม -->
+          <div style="flex:1; min-width:160px;">
+            <label style="font-size:11px; font-weight:700; color:#555; display:block; margin-bottom:4px;">ยอดเงินรวม</label>
+            <input type="number" id="txnTotal" class="txn-input" placeholder="บาท" min="1" step="100"
+              style="width:100%;" oninput="txnCalcFrom('total')">
+            <div style="font-size:10px; color:#aaa; margin-top:3px;">บาท</div>
+          </div>
+
+        </div>
+
+        <!-- สรุป -->
+        <div id="txnSummary" style="margin-top:12px; font-size:13px; color:#555; min-height:20px;"></div>
+      </div>
+
+      <button class="run-btn" onclick="submitTransaction()" style="padding:10px 28px;">+ บันทึก</button>
+      <div id="txnFormMsg" style="margin-top:10px; font-size:13px;"></div>
+    </div>
+
+    <div class="txn-table-card">
+      <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:16px;">
+        <div class="section-title" style="margin:0;">รายการทั้งหมด</div>
+        <button class="run-btn" style="font-size:12px;padding:8px 18px;" onclick="loadTransactions()">↺ Refresh</button>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="txn-table">
+          <thead>
+            <tr>
+              <th>วันที่/เวลา</th>
+              <th>ประเภท</th>
+              <th>น้ำหนัก (บาท)</th>
+              <th>ราคาต่อบาท</th>
+              <th>มูลค่ารวม</th>
+              <th>หมายเหตุ</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="txnBody">
+            <tr><td colspan="7" style="color:#ccc;text-align:center;padding:20px;">ยังไม่มีรายการ</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div><!-- end tabTransaction -->
 
 </main>
 
@@ -831,38 +1028,61 @@ function toggleRsn(id) {
 }
 
 // ── Trade History ─────────────────────────────────────────────────────────────
+let _allTrades = [];
+let _historyExpanded = false;
+
+function _renderHistoryRows(trades) {
+  const tbody = document.getElementById("historyBody");
+  if (!trades.length) {
+    tbody.innerHTML = '<tr><td colspan="6" style="color:#ccc;text-align:center;padding:20px;">ยังไม่มีประวัติ</td></tr>';
+    return;
+  }
+  tbody.innerHTML = trades.map((t, idx) => {
+    const cls = t.action === "BUY" ? "action-buy" : t.action === "SELL" ? "action-sell" : "action-hold";
+    const ts  = t.timestamp ? t.timestamp.replace("T"," ").slice(0,19) : "—";
+    const rsn = t.reasoning ?? "";
+    const short = rsn.length > 120 ? rsn.slice(0, 120) + "…" : rsn;
+    const hasMore = rsn.length > 120;
+    const rid = `rsn-${idx}`;
+    const escapedFull = rsn.replace(/&/g,"&amp;").replace(/"/g,"&quot;");
+    const escapedShort = short.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    return `<tr>
+      <td>${ts}</td>
+      <td><span class="${cls}">${t.action}</span></td>
+      <td>${t.stop_loss_price ?? "—"}</td>
+      <td>${t.take_profit_price ?? "—"}</td>
+      <td>${t.confidence_score != null ? (t.confidence_score * 100).toFixed(0) + "%" : "—"}</td>
+      <td>
+        <div class="reasoning-text" id="${rid}" data-full="${escapedFull}">${escapedShort}</div>
+        ${hasMore ? `<span class="reasoning-toggle" onclick="toggleRsn('${rid}')">แสดงทั้งหมด</span>` : ""}
+      </td>
+    </tr>`;
+  }).join("");
+}
+
+function toggleHistoryExpand() {
+  _historyExpanded = !_historyExpanded;
+  const btn = document.getElementById("historyToggleBtn");
+  _renderHistoryRows(_historyExpanded ? _allTrades : _allTrades.slice(0, 5));
+  btn.textContent = _historyExpanded ? "▲ ย่อลง" : "▼ ดูทั้งหมด";
+}
+
 async function loadHistory() {
   try {
     const res  = await fetch(`${API}/api/history`);
     const json = await res.json();
     if (!json.ok) return;
-    const trades = (json.data.trades || []).slice().reverse();
-    const tbody  = document.getElementById("historyBody");
-    if (!trades.length) {
-      tbody.innerHTML = '<tr><td colspan="6" style="color:#ccc;text-align:center;padding:20px;">ยังไม่มีประวัติ</td></tr>';
-      return;
+    _allTrades = (json.data.trades || []).slice().reverse();
+    _historyExpanded = false;
+    const showMore = document.getElementById("historyShowMore");
+    const btn = document.getElementById("historyToggleBtn");
+    if (_allTrades.length > 5) {
+      showMore.style.display = "block";
+      btn.textContent = "▼ ดูทั้งหมด";
+    } else {
+      showMore.style.display = "none";
     }
-    tbody.innerHTML = trades.map((t, idx) => {
-      const cls = t.action === "BUY" ? "action-buy" : t.action === "SELL" ? "action-sell" : "action-hold";
-      const ts  = t.timestamp ? t.timestamp.replace("T"," ").slice(0,19) : "—";
-      const rsn = t.reasoning ?? "";
-      const short = rsn.length > 120 ? rsn.slice(0, 120) + "…" : rsn;
-      const hasMore = rsn.length > 120;
-      const rid = `rsn-${idx}`;
-      const escapedFull = rsn.replace(/&/g,"&amp;").replace(/"/g,"&quot;");
-      const escapedShort = short.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-      return `<tr>
-        <td>${ts}</td>
-        <td><span class="${cls}">${t.action}</span></td>
-        <td>${t.stop_loss_price ?? "—"}</td>
-        <td>${t.take_profit_price ?? "—"}</td>
-        <td>${t.confidence_score != null ? (t.confidence_score * 100).toFixed(0) + "%" : "—"}</td>
-        <td>
-          <div class="reasoning-text" id="${rid}" data-full="${escapedFull}">${escapedShort}</div>
-          ${hasMore ? `<span class="reasoning-toggle" onclick="toggleRsn('${rid}')">แสดงทั้งหมด</span>` : ""}
-        </td>
-      </tr>`;
-    }).join("");
+    _renderHistoryRows(_allTrades.slice(0, 5));
   } catch(e) { console.error("History error", e); }
 }
 
@@ -960,6 +1180,255 @@ document.getElementById("decisionOverlay").addEventListener("click", function(e)
   setInterval(loadNews, 1_800_000);
   setInterval(loadLatestDecision, 120_000);
 })();
+// ── Tab switching ─────────────────────────────────────────────────────────────
+function switchTab(name, btn) {
+  document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  document.getElementById("tab" + name).classList.add("active");
+  btn.classList.add("active");
+  if (name === "Portfolio")    loadPortfolio();
+  if (name === "Transaction")  { setDefaultTxnTime(); autoFillPrice(); loadTransactions(); }
+}
+
+// ── Portfolio cash ────────────────────────────────────────────────────────────
+function toggleCashEdit() {
+  const editArea = document.getElementById("pfCashEditArea");
+  const display  = document.getElementById("pfCashDisplay");
+  const isHidden = editArea.style.display === "none";
+  editArea.style.display  = isHidden ? "block" : "none";
+  display.style.display   = isHidden ? "none"  : "block";
+  if (isHidden) {
+    const valEl = document.getElementById("pfCashVal");
+    const raw   = valEl.dataset.raw || "";
+    document.getElementById("pfCashInput").value = raw;
+    document.getElementById("pfCashInput").focus();
+  }
+}
+
+async function loadCash() {
+  try {
+    const res  = await fetch(`${API}/api/portfolio/cash`);
+    const json = await res.json();
+    if (!json.ok) return;
+    const val   = json.data.cash_balance || 0;
+    const valEl = document.getElementById("pfCashVal");
+    if (valEl) {
+      valEl.textContent  = val > 0 ? val.toLocaleString("th-TH") : "0";
+      valEl.dataset.raw  = val;
+    }
+  } catch(e) { console.error("loadCash error", e); }
+}
+
+async function saveCash() {
+  const el     = document.getElementById("pfCashInput");
+  const msgEl  = document.getElementById("pfCashMsg");
+  const amount = parseFloat(el.value);
+  if (isNaN(amount) || amount < 0) {
+    msgEl.style.color = "#ef4444";
+    msgEl.textContent = "กรุณากรอกจำนวนเงินที่ถูกต้อง";
+    return;
+  }
+  try {
+    const res  = await fetch(`${API}/api/portfolio/cash`, {
+      method:  "PUT",
+      headers: { "Content-Type": "application/json" },
+      body:    JSON.stringify({ cash_balance: amount }),
+    });
+    const json = await res.json();
+    if (json.ok) {
+      msgEl.style.color = "#22c55e";
+      msgEl.textContent = "บันทึกแล้ว!";
+      setTimeout(() => { msgEl.textContent = ""; }, 2000);
+      toggleCashEdit();
+      loadPortfolio();
+    } else {
+      msgEl.style.color = "#ef4444";
+      msgEl.textContent = json.error;
+    }
+  } catch(e) {
+    msgEl.style.color = "#ef4444";
+    msgEl.textContent = "เกิดข้อผิดพลาด";
+  }
+}
+
+// ── Portfolio ─────────────────────────────────────────────────────────────────
+async function loadPortfolio() {
+  loadCash();
+  try {
+    const res  = await fetch(`${API}/api/portfolio`);
+    const json = await res.json();
+    if (!json.ok) return;
+    const d = json.data;
+
+    // ทองที่มี
+    const goldEl  = document.getElementById("pfGold");
+    const goldSub = document.getElementById("pfGoldSub");
+    goldEl.textContent = d.total_gold > 0 ? d.total_gold.toFixed(4) : "0";
+    if (goldSub && d.current_gold_thb && d.total_gold > 0)
+      goldSub.textContent = `บาทน้ำหนัก · ราคาปัจจุบัน ${d.current_gold_thb.toLocaleString("th-TH")} บาท`;
+    else if (goldSub)
+      goldSub.textContent = "บาทน้ำหนัก";
+
+    // กำไร / ขาดทุน
+    const pnlEl    = document.getElementById("pfPnL");
+    const pnlPctEl = document.getElementById("pfPnLPct");
+    if (d.pnl_thb != null) {
+      pnlEl.textContent    = (d.pnl_thb >= 0 ? "+" : "") + d.pnl_thb.toLocaleString("th-TH") + " บาท";
+      pnlEl.className      = "pf-stat-big " + (d.pnl_thb >= 0 ? "pf-profit" : "pf-loss");
+      pnlPctEl.textContent = (d.pnl_pct >= 0 ? "+" : "") + d.pnl_pct.toFixed(2) + "%";
+    } else {
+      pnlEl.textContent    = "—";
+      pnlEl.className      = "pf-stat-big pf-neutral";
+      pnlPctEl.textContent = "ยังไม่มี position";
+    }
+  } catch(e) { console.error("Portfolio error", e); }
+}
+
+// ── Transactions ──────────────────────────────────────────────────────────────
+function autoFillPrice() {
+  const type    = document.getElementById("txnType").value;
+  const priceEl = document.getElementById("txnPrice");
+  const hintEl  = document.getElementById("txnPriceHint");
+  if (!marketData) return;
+  const p = type === "BUY" ? marketData.prices.gold_now_thb : marketData.prices.buy_back_thb;
+  if (p) {
+    priceEl.value = p;
+    if (hintEl) hintEl.textContent = `${p.toLocaleString("th-TH")} บาท (ราคาปัจจุบันจากระบบ — ใส่ราคาจริงที่ซื้อ/ขายได้เลย)`;
+    txnCalcFrom("price");
+  }
+}
+
+// คำนวณ field ที่สามจาก 2 field ที่มี
+function txnCalcFrom(changedField) {
+  const wEl = document.getElementById("txnWeight");
+  const pEl = document.getElementById("txnPrice");
+  const tEl = document.getElementById("txnTotal");
+  const sumEl = document.getElementById("txnSummary");
+
+  const w = parseFloat(wEl.value);
+  const p = parseFloat(pEl.value);
+  const t = parseFloat(tEl.value);
+
+  if (changedField === "weight" && !isNaN(w) && !isNaN(p) && p > 0) {
+    tEl.value = Math.round(w * p);
+  } else if (changedField === "total" && !isNaN(t) && !isNaN(p) && p > 0) {
+    wEl.value = (t / p).toFixed(4);
+  } else if (changedField === "price") {
+    if (!isNaN(w) && w > 0) {
+      tEl.value = Math.round(w * p);
+    } else if (!isNaN(t) && t > 0 && !isNaN(p) && p > 0) {
+      wEl.value = (t / p).toFixed(4);
+    }
+  }
+
+  // อัปเดต summary
+  const wFinal = parseFloat(wEl.value);
+  const pFinal = parseFloat(pEl.value);
+  const tFinal = parseFloat(tEl.value);
+  if (!isNaN(wFinal) && !isNaN(pFinal) && !isNaN(tFinal) && wFinal > 0 && pFinal > 0) {
+    sumEl.innerHTML = `<span style="color:#c8a84b; font-weight:700;">${wFinal.toFixed(4)} บาทน้ำหนัก</span> × <span style="font-weight:600;">${pFinal.toLocaleString("th-TH")} บาท</span> = <span style="color:#1a1a2e; font-weight:800;">${Math.round(tFinal).toLocaleString("th-TH")} บาท</span>`;
+  } else {
+    sumEl.textContent = "";
+  }
+}
+
+function setDefaultTxnTime() {
+  const el = document.getElementById("txnTimestamp");
+  if (!el) return;
+  const now = new Date();
+  now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+  el.value = now.toISOString().slice(0, 16);
+}
+
+async function loadTransactions() {
+  try {
+    const res  = await fetch(`${API}/api/transactions`);
+    const json = await res.json();
+    if (!json.ok) return;
+    const txns  = json.data.transactions || [];
+    const tbody = document.getElementById("txnBody");
+    if (!txns.length) {
+      tbody.innerHTML = '<tr><td colspan="7" style="color:#ccc;text-align:center;padding:20px;">ยังไม่มีรายการ</td></tr>';
+      return;
+    }
+    tbody.innerHTML = txns.map(t => {
+      const cls   = t.type === "BUY" ? "action-buy" : "action-sell";
+      const label = t.type === "BUY" ? "ซื้อ" : "ขาย";
+      const total = Math.round(t.gold_weight * t.price_per_unit).toLocaleString("th-TH");
+      const ts    = t.timestamp ? t.timestamp.replace("T", " ").slice(0, 16) : "—";
+      return `<tr>
+        <td>${ts}</td>
+        <td><span class="${cls}">${label}</span></td>
+        <td>${t.gold_weight}</td>
+        <td>${Number(t.price_per_unit).toLocaleString("th-TH")}</td>
+        <td>${total}</td>
+        <td>${t.note || "—"}</td>
+        <td><button class="txn-delete" onclick="deleteTransaction(${t.id})">ลบ</button></td>
+      </tr>`;
+    }).join("");
+  } catch(e) { console.error("Transactions error", e); }
+}
+
+async function submitTransaction() {
+  const ts     = document.getElementById("txnTimestamp").value;
+  const type   = document.getElementById("txnType").value;
+  const weight = parseFloat(document.getElementById("txnWeight").value);
+  const price  = parseFloat(document.getElementById("txnPrice").value);
+  const note   = document.getElementById("txnNote").value.trim();
+  const msgEl  = document.getElementById("txnFormMsg");
+
+  if (!ts) {
+    msgEl.style.color = "#ef4444";
+    msgEl.textContent = "กรุณาเลือกวันที่/เวลาครับ";
+    return;
+  }
+  if (isNaN(weight) || weight <= 0) {
+    msgEl.style.color = "#ef4444";
+    msgEl.textContent = "กรุณากรอกน้ำหนักทองให้ถูกต้องครับ";
+    return;
+  }
+  if (isNaN(price) || price <= 0) {
+    msgEl.style.color = "#ef4444";
+    msgEl.textContent = "กรุณากรอกราคา/บาทน้ำหนักให้ถูกต้องครับ";
+    return;
+  }
+  try {
+    const res  = await fetch(`${API}/api/transactions`, {
+      method:  "POST",
+      headers: { "Content-Type": "application/json" },
+      body:    JSON.stringify({ timestamp: ts, type, gold_weight: weight, price_per_unit: price, note }),
+    });
+    const json = await res.json();
+    if (json.ok) {
+      msgEl.style.color = "#22c55e";
+      msgEl.textContent = "บันทึกสำเร็จ!";
+      document.getElementById("txnWeight").value = "";
+      document.getElementById("txnPrice").value  = "";
+      document.getElementById("txnTotal").value  = "";
+      document.getElementById("txnNote").value   = "";
+      document.getElementById("txnSummary").textContent = "";
+      setDefaultTxnTime();
+      autoFillPrice();
+      loadTransactions();
+      loadPortfolio();
+    } else {
+      msgEl.style.color = "#ef4444";
+      msgEl.textContent = "เกิดข้อผิดพลาด: " + json.error;
+    }
+  } catch(e) {
+    msgEl.style.color = "#ef4444";
+    msgEl.textContent = "เกิดข้อผิดพลาด";
+  }
+}
+
+async function deleteTransaction(id) {
+  if (!confirm("ต้องการลบรายการนี้ใช่ไหม?")) return;
+  try {
+    const res  = await fetch(`${API}/api/transactions/${id}`, { method: "DELETE" });
+    const json = await res.json();
+    if (json.ok) { loadTransactions(); loadPortfolio(); }
+  } catch(e) { console.error("Delete error", e); }
+}
 </script>
 </body>
 </html>

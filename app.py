@@ -129,7 +129,7 @@ def _build_market_snapshot(tf="4H"):
 
     usd_thb = macro.get("USD_THB", 33.0)
     try:
-        gold_now_thb = round(price * float(usd_thb) / 31.1035 * 0.965 / 100) * 100
+        gold_now_thb = round(price * float(usd_thb) / 31.1035 * 15.244 * 0.965 / 100) * 100
         buy_back_thb = gold_now_thb - 100
     except Exception:
         gold_now_thb = None
@@ -263,6 +263,174 @@ def api_history():
     try:
         history = agent.load_history()
         return jsonify({"ok": True, "data": history})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/transactions", methods=["GET"])
+def api_get_transactions():
+    """Return all transactions in reverse chronological order."""
+    try:
+        conn = agent._get_db()
+        try:
+            if agent._DB_IS_POSTGRES:
+                import psycopg2.extras as _pge
+                with conn.cursor(cursor_factory=_pge.RealDictCursor) as cur:
+                    cur.execute("SELECT * FROM transactions ORDER BY id DESC")
+                    rows = [dict(r) for r in cur.fetchall()]
+            else:
+                rows = [dict(r) for r in conn.execute(
+                    "SELECT * FROM transactions ORDER BY id DESC"
+                ).fetchall()]
+        finally:
+            conn.close()
+        return jsonify({"ok": True, "data": {"transactions": rows}})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/transactions", methods=["POST"])
+def api_post_transaction():
+    """Add a new transaction and auto-adjust cash balance."""
+    try:
+        body           = request.get_json(force=True)
+        ts             = body.get("timestamp") or datetime.now().isoformat()
+        txn_type       = str(body.get("type", "BUY")).upper()
+        gold_weight    = float(body.get("gold_weight", 0))
+        price_per_unit = float(body.get("price_per_unit", 0))
+        note           = str(body.get("note", ""))
+        if txn_type not in ("BUY", "SELL"):
+            return jsonify({"ok": False, "error": "type ต้องเป็น BUY หรือ SELL"}), 400
+        if gold_weight <= 0 or price_per_unit <= 0:
+            return jsonify({"ok": False, "error": "gold_weight และ price_per_unit ต้องมากกว่า 0"}), 400
+
+        txn_value = gold_weight * price_per_unit
+
+        conn = agent._get_db()
+        ph   = "%s" if agent._DB_IS_POSTGRES else "?"
+        sql  = f"INSERT INTO transactions (timestamp, type, gold_weight, price_per_unit, note) VALUES ({ph},{ph},{ph},{ph},{ph})"
+        try:
+            if agent._DB_IS_POSTGRES:
+                with conn.cursor() as cur:
+                    cur.execute(sql, (ts, txn_type, gold_weight, price_per_unit, note))
+            else:
+                conn.execute(sql, (ts, txn_type, gold_weight, price_per_unit, note))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Auto-adjust cash balance
+        pf = agent.fetch_portfolio()
+        current_cash = pf["cash_balance"]
+        if txn_type == "BUY":
+            new_cash = max(0.0, current_cash - txn_value)
+        else:
+            new_cash = current_cash + txn_value
+        agent.save_cash_balance(round(new_cash, 2))
+
+        return jsonify({"ok": True})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/transactions/<int:txn_id>", methods=["DELETE"])
+def api_delete_transaction(txn_id):
+    """Delete a transaction and reverse its cash effect."""
+    try:
+        conn = agent._get_db()
+        ph   = "%s" if agent._DB_IS_POSTGRES else "?"
+        try:
+            # Fetch transaction before deleting to reverse cash
+            if agent._DB_IS_POSTGRES:
+                import psycopg2.extras as _pge
+                with conn.cursor(cursor_factory=_pge.RealDictCursor) as cur:
+                    cur.execute(f"SELECT type, gold_weight, price_per_unit FROM transactions WHERE id={ph}", (txn_id,))
+                    row = cur.fetchone()
+                    row = dict(row) if row else None
+            else:
+                row = conn.execute(
+                    f"SELECT type, gold_weight, price_per_unit FROM transactions WHERE id={ph}", (txn_id,)
+                ).fetchone()
+                row = dict(row) if row else None
+
+            if not row:
+                return jsonify({"ok": False, "error": "ไม่พบรายการ"}), 404
+
+            if agent._DB_IS_POSTGRES:
+                with conn.cursor() as cur:
+                    cur.execute(f"DELETE FROM transactions WHERE id={ph}", (txn_id,))
+            else:
+                conn.execute(f"DELETE FROM transactions WHERE id={ph}", (txn_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Reverse cash effect
+        txn_value = float(row["gold_weight"]) * float(row["price_per_unit"])
+        pf = agent.fetch_portfolio()
+        current_cash = pf["cash_balance"]
+        if row["type"] == "BUY":
+            new_cash = current_cash + txn_value   # add back
+        else:
+            new_cash = max(0.0, current_cash - txn_value)  # deduct back
+        agent.save_cash_balance(round(new_cash, 2))
+
+        return jsonify({"ok": True})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/portfolio")
+def api_portfolio():
+    """Compute portfolio summary from transactions + current gold price."""
+    try:
+        portfolio = agent.fetch_portfolio()
+        current_gold_thb = None
+        pnl_thb   = None
+        pnl_pct   = None
+        current_value_thb = None
+        if portfolio["total_gold"] > 0:
+            try:
+                macro    = agent.fetch_macro_data()
+                df       = agent.fetch_gold_data(period="5d", interval="1d")
+                price    = float(df["Close"].iloc[-1])
+                usd_thb  = macro.get("USD_THB", 33.0)
+                current_gold_thb  = round(price * float(usd_thb) / 31.1035 * 15.244 * 0.965 / 100) * 100
+                current_value_thb = round(portfolio["total_gold"] * current_gold_thb)
+                cost_value        = portfolio["total_gold"] * portfolio["avg_cost"]
+                pnl_thb  = round(current_value_thb - cost_value)
+                pnl_pct  = round((pnl_thb / cost_value) * 100, 2) if cost_value > 0 else 0
+            except Exception as ex:
+                print(f"[WARN] portfolio price calc: {ex}")
+        return jsonify({"ok": True, "data": {
+            **portfolio,
+            "current_gold_thb":  current_gold_thb,
+            "current_value_thb": current_value_thb,
+            "pnl_thb":           pnl_thb,
+            "pnl_pct":           pnl_pct,
+        }})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/portfolio/cash", methods=["GET"])
+def api_get_cash():
+    try:
+        pf = agent.fetch_portfolio()
+        return jsonify({"ok": True, "data": {"cash_balance": pf["cash_balance"]}})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/portfolio/cash", methods=["PUT"])
+def api_put_cash():
+    try:
+        body   = request.get_json(force=True)
+        amount = float(body.get("cash_balance", 0))
+        if amount < 0:
+            return jsonify({"ok": False, "error": "cash_balance ต้องไม่ติดลบ"}), 400
+        agent.save_cash_balance(amount)
+        return jsonify({"ok": True})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
