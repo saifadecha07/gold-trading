@@ -872,7 +872,7 @@ def call_llm(prompt: str) -> dict:
         model="gemini-3.1-pro-preview",
         contents=prompt,
         config=types.GenerateContentConfig(
-            http_options=types.HttpOptions(timeout=180000)
+            http_options=types.HttpOptions(timeout=300000)
         )
     )
     raw = response.text.strip()
@@ -883,25 +883,24 @@ def call_llm(prompt: str) -> dict:
 
 
 def call_llm_with_retry(prompt: str, row, current_price: float, macro: dict = None) -> dict:
-    """LLM call พร้อม retry — รอ 2 นาทีก่อน attempt 2, รอ 3 นาทีก่อน attempt 3"""
-    RETRY_WAITS = [0, 120, 180]  # วินาทีที่รอก่อนแต่ละ attempt (attempt 1 ไม่รอ)
+    """ยิง Gemini ทีละตัว — ถ้าล้มเหลวรอ 5 นาทีแล้วค่อยยิงตัวถัดไป สำเร็จเมื่อไหร่หยุดทันที"""
     last_error = None
     for attempt in range(1, LLM_MAX_RETRIES + 1):
-        wait = RETRY_WAITS[attempt - 1]
-        if wait > 0:
-            print(f"[LLM] Waiting {wait}s before attempt {attempt}...")
-            time.sleep(wait)
+        if attempt > 1:
+            print(f"[LLM] Waiting 300s before attempt {attempt}...")
+            time.sleep(300)
         try:
             print(f"[LLM] Attempt {attempt}/{LLM_MAX_RETRIES}...")
             decision = call_llm(prompt)
             decision = validate_llm_decision(decision, row, current_price, macro)
+            print(f"[LLM] Success on attempt {attempt}")
             return decision
         except (LLMValidationError, json.JSONDecodeError, ValueError) as e:
             last_error = e
             print(f"[LLM] Attempt {attempt} failed: {e}")
         except Exception as e:
             last_error = e
-            print(f"[LLM] Unexpected error on attempt {attempt}: {e}")
+            print(f"[LLM] Attempt {attempt} failed: {e}")
     raise RuntimeError(f"LLM ล้มเหลวทุก {LLM_MAX_RETRIES} ครั้ง — error ล่าสุด: {last_error}")
 
 
