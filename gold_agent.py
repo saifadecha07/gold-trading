@@ -883,9 +883,14 @@ def call_llm(prompt: str) -> dict:
 
 
 def call_llm_with_retry(prompt: str, row, current_price: float, macro: dict = None) -> dict:
-    """LLM call พร้อม retry + exponential backoff"""
+    """LLM call พร้อม retry — รอ 2 นาทีก่อน attempt 2, รอ 3 นาทีก่อน attempt 3"""
+    RETRY_WAITS = [0, 120, 180]  # วินาทีที่รอก่อนแต่ละ attempt (attempt 1 ไม่รอ)
     last_error = None
     for attempt in range(1, LLM_MAX_RETRIES + 1):
+        wait = RETRY_WAITS[attempt - 1]
+        if wait > 0:
+            print(f"[LLM] Waiting {wait}s before attempt {attempt}...")
+            time.sleep(wait)
         try:
             print(f"[LLM] Attempt {attempt}/{LLM_MAX_RETRIES}...")
             decision = call_llm(prompt)
@@ -894,15 +899,9 @@ def call_llm_with_retry(prompt: str, row, current_price: float, macro: dict = No
         except (LLMValidationError, json.JSONDecodeError, ValueError) as e:
             last_error = e
             print(f"[LLM] Attempt {attempt} failed: {e}")
-            if attempt < LLM_MAX_RETRIES:
-                wait = 2 ** (attempt - 1)
-                print(f"[LLM] Retrying in {wait}s...")
-                time.sleep(wait)
         except Exception as e:
             last_error = e
             print(f"[LLM] Unexpected error on attempt {attempt}: {e}")
-            if attempt < LLM_MAX_RETRIES:
-                time.sleep(2 ** (attempt - 1))
     raise RuntimeError(f"LLM ล้มเหลวทุก {LLM_MAX_RETRIES} ครั้ง — error ล่าสุด: {last_error}")
 
 
