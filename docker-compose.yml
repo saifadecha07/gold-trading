@@ -1,0 +1,43 @@
+version: "3.9"
+
+services:
+  app:
+    build: .
+    container_name: gold_dashboard
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    env_file:
+      - .env
+    environment:
+      - PORT=5000
+      # ── Use Postgres instead of SQLite in production ──────────────────────
+      # DATABASE_URL: postgresql://gold:gold@db:5432/gold_db
+    volumes:
+      - gold_data:/data   # SQLite DB persistent storage
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # ── Optional: PostgreSQL (comment out if using SQLite) ───────────────────
+  db:
+    image: postgres:16-alpine
+    container_name: gold_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: gold
+      POSTGRES_PASSWORD: gold
+      POSTGRES_DB: gold_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gold -d gold_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "5432:5432"   # expose only if you need external DB access
+
+volumes:
+  gold_data:
+  postgres_data:
