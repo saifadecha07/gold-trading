@@ -869,7 +869,7 @@ def call_llm(prompt: str) -> dict:
     from google.genai import types
     client   = genai.Client(api_key=GEMINI_API_KEY)
     response = client.models.generate_content(
-        model="gemini-3.1-pro-preview",
+        model="gemini-2.5-pro",
         contents=prompt,
         config=types.GenerateContentConfig(
             http_options=types.HttpOptions(timeout=180000)
