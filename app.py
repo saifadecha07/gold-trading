@@ -16,6 +16,7 @@ try:
 except ImportError:
     pass
 
+import pandas as pd
 import yfinance as yf
 import gold_agent as agent
 
@@ -226,14 +227,11 @@ def api_macro_sparklines():
 
 @app.route("/api/news")
 def api_news():
-    """Latest news from all 3 sources — served from cache, fetches only when expired."""
+    """Latest news from Yahoo and Finnhub — served from cache, fetches only when expired."""
     try:
-        yahoo   = agent._cached("yahoo",        30,  lambda: agent.get_yahoo_gold_news(limit=4))
-        finnhub = agent._cached("finnhub",       60,  lambda: agent.get_finnhub_market_news(limit=4))
-        alphav  = agent._cached("alphavantage",  80, lambda: agent.get_alphavantage_gold_news(limit=4))
-        return jsonify({"ok": True, "data": {
-            "yahoo": yahoo, "finnhub": finnhub, "alphavantage": alphav
-        }})
+        yahoo   = agent._cached("yahoo",   30, lambda: agent.get_yahoo_gold_news(limit=4))
+        finnhub = agent._cached("finnhub", 60, lambda: agent.get_finnhub_market_news(limit=4))
+        return jsonify({"ok": True, "data": {"yahoo": yahoo, "finnhub": finnhub}})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
@@ -415,6 +413,77 @@ def api_portfolio():
         }})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/prediction-accuracy")
+def api_prediction_accuracy():
+    """Compare AI decisions against actual next-day price movement."""
+    try:
+        history = agent.load_history()
+        trades  = history.get("trades", [])
+        if not trades:
+            return jsonify({"ok": True, "data": {"trades": [], "summary": {
+                "total": 0, "actionable": 0, "correct": 0, "accuracy_pct": None
+            }}})
+
+        df = agent.fetch_gold_data(period="1y", interval="1d")
+        df.index = pd.to_datetime(df.index, utc=True)
+
+        results = []
+        correct = 0
+        actionable = 0
+
+        for t in trades:
+            action = t.get("action", "HOLD")
+            ts_str = t.get("timestamp", "")
+            entry = {
+                "timestamp":  ts_str,
+                "action":     action,
+                "confidence": t.get("confidence_score"),
+                "sl":         t.get("stop_loss_price"),
+                "tp":         t.get("take_profit_price"),
+                "price_at":   None,
+                "price_next": None,
+                "pct_change": None,
+                "is_correct": None,
+            }
+            try:
+                ts = pd.to_datetime(ts_str, utc=True)
+                pos = df.index.searchsorted(ts)
+                if pos >= len(df):
+                    pos = len(df) - 1
+                price_at   = float(df["Close"].iloc[pos])
+                price_next = float(df["Close"].iloc[min(pos + 1, len(df) - 1)])
+                pct        = (price_next - price_at) / price_at * 100
+
+                entry["price_at"]   = round(price_at, 2)
+                entry["price_next"] = round(price_next, 2)
+                entry["pct_change"] = round(pct, 3)
+
+                if action == "BUY":
+                    entry["is_correct"] = pct > 0
+                    actionable += 1
+                    if pct > 0: correct += 1
+                elif action == "SELL":
+                    entry["is_correct"] = pct < 0
+                    actionable += 1
+                    if pct < 0: correct += 1
+            except Exception:
+                pass
+            results.append(entry)
+
+        acc = round(correct / actionable * 100, 1) if actionable > 0 else None
+        return jsonify({"ok": True, "data": {
+            "trades": results,
+            "summary": {
+                "total":        len(trades),
+                "actionable":   actionable,
+                "correct":      correct,
+                "accuracy_pct": acc,
+            }
+        }})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()}), 500
 
 
 @app.route("/api/portfolio/cash", methods=["GET"])
