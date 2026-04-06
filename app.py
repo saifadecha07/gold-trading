@@ -23,38 +23,38 @@ import gold_agent as agent
 app = Flask(__name__, static_folder=".", static_url_path="")
 CORS(app)
 
-# ─── Hourly scheduler ────────────────────────────────────────────────────────
+# ─── 30-min scheduler ────────────────────────────────────────────────────────
 
 _next_run_at: datetime = None
 _agent_status = {"state": "idle", "error": None}  # idle | running | success | error
 
 
 def _scheduled_run():
-    """Run agent every hour to generate trading signal."""
+    """Run agent every 30 minutes to generate trading signal."""
     global _next_run_at, _agent_status
     _agent_status = {"state": "running", "error": None}
     try:
-        print(f"[SCHEDULER] Running signal agent...")
+        print(f"[SCHEDULER] Running signal agent...", flush=True)
         agent.run_agent()
         _agent_status = {"state": "success", "error": None}
     except Exception as e:
         _agent_status = {"state": "error", "error": str(e)}
-        print(f"[SCHEDULER ERROR] {e}")
+        print(f"[SCHEDULER ERROR] {e}", flush=True)
     finally:
-        job = scheduler.get_job("hourly_agent")
+        job = scheduler.get_job("signal_agent")
         if job and job.next_run_time:
             _next_run_at = job.next_run_time
         else:
-            _next_run_at = datetime.now(timezone.utc) + timedelta(hours=1)
+            _next_run_at = datetime.now(timezone.utc) + timedelta(minutes=30)
 
 
 scheduler = BackgroundScheduler(timezone="UTC")
-scheduler.add_job(_scheduled_run, "interval", hours=1, id="hourly_agent",
+scheduler.add_job(_scheduled_run, "interval", minutes=30, id="signal_agent",
                   max_instances=1, coalesce=True,
                   next_run_time=datetime.now(timezone.utc) + timedelta(minutes=1))
 scheduler.start()
 # Set initial next_run_at after scheduler starts
-_job = scheduler.get_job("hourly_agent")
+_job = scheduler.get_job("signal_agent")
 if _job and _job.next_run_time:
     _next_run_at = _job.next_run_time
 
