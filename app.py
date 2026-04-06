@@ -226,7 +226,43 @@ def api_market():
         data = _get_cached(_market_cache, tf, 1200, lambda: _build_market_snapshot(tf))
         return jsonify({"ok": True, "data": data})
     except Exception as e:
-        return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()}), 500
+        tb = traceback.format_exc()
+        print(f"[ERROR /api/market tf={tf}] {e}\n{tb}", flush=True)
+        return jsonify({"ok": False, "error": str(e), "trace": tb}), 500
+
+
+@app.route("/api/debug-market")
+def api_debug_market():
+    """Debug endpoint — ทดสอบทีละ step เพื่อหา root cause ของ /api/market 500"""
+    steps = {}
+    try:
+        steps["td_interval_map"] = "ok"
+        interval = "4h"
+        td_int   = agent._TD_INTERVAL_MAP.get(interval, "4h")
+        steps["td_int"] = td_int
+
+        steps["fetch_indicators"] = "calling..."
+        ind = agent.fetch_indicators(interval)
+        steps["fetch_indicators"] = {k: str(v)[:40] for k, v in ind.items()}
+
+        steps["td_ohlcv"] = "calling..."
+        ohlcv = agent._td_ohlcv(td_int, outputsize=5)
+        steps["td_ohlcv"] = f"rows={len(ohlcv)}, cols={list(ohlcv.columns)}"
+
+        steps["macro"] = "calling..."
+        macro = agent.fetch_macro_data()
+        steps["macro"] = {k: str(v)[:20] for k, v in macro.items()}
+
+        steps["hsh"] = "calling..."
+        hsh = agent.fetch_current_gold_price()
+        steps["hsh"] = hsh
+
+        return jsonify({"ok": True, "steps": steps})
+    except Exception as e:
+        tb = traceback.format_exc()
+        print(f"[DEBUG-MARKET ERROR at {list(steps.keys())[-1]}] {e}\n{tb}", flush=True)
+        return jsonify({"ok": False, "failed_at": list(steps.keys())[-1],
+                        "error": str(e), "steps": steps, "trace": tb}), 500
 
 
 @app.route("/api/macro-sparklines")
