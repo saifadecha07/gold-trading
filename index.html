@@ -106,7 +106,6 @@
   .chart-legend { display:flex; gap:18px; font-size:12px; margin-bottom:10px; }
   .legend-item  { display:flex; align-items:center; gap:6px; }
   .legend-box   { width:28px; height:3px; border-radius:2px; }
-  canvas#mainChart { width:100% !important; height:600px !important; }
 
   /* ── Section title ───────────────────────────────────── */
   .section-title { font-size:16px; font-weight:700; border-left:3px solid #c8a84b; padding-left:10px; margin-bottom:16px; }
@@ -261,6 +260,24 @@
   .txn-delete { background:none; border:none; color:#ef4444; cursor:pointer; font-size:12px; font-weight:600; padding:0; }
   .txn-delete:hover { text-decoration:underline; }
   @media(max-width:1024px) { .pf-summary-grid { grid-template-columns:repeat(2,1fr); } }
+
+  /* ── Gold Chart Tab ────────────────────────────────── */
+  .tv-wrapper { background:#fff; border-radius:14px; padding:20px; box-shadow:0 1px 4px rgba(0,0,0,.06); margin-bottom:24px; }
+  .tv-container { height:560px; border-radius:10px; overflow:hidden; }
+  .pred-stats-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-bottom:24px; }
+  .pred-stat-card { background:#fff; border-radius:12px; padding:18px 20px; box-shadow:0 1px 4px rgba(0,0,0,.06); text-align:center; }
+  .pred-stat-big { font-size:32px; font-weight:800; margin-bottom:4px; }
+  .pred-stat-label { font-size:11px; color:#aaa; font-weight:600; letter-spacing:.7px; text-transform:uppercase; }
+  .pred-table-card { background:#fff; border-radius:14px; padding:22px; box-shadow:0 1px 4px rgba(0,0,0,.06); margin-bottom:24px; }
+  .pred-table { width:100%; border-collapse:collapse; font-size:13px; }
+  .pred-table th { text-align:left; padding:8px 10px; color:#aaa; font-weight:600; font-size:11px; border-bottom:1px solid #f0f0f0; }
+  .pred-table td { padding:9px 10px; border-bottom:1px solid #f5f5f5; vertical-align:middle; }
+  .correct-yes { color:#16a34a; font-weight:700; }
+  .correct-no  { color:#dc2626; font-weight:700; }
+  .correct-na  { color:#aaa; font-weight:600; }
+  .pred-bar-card { background:#fff; border-radius:14px; padding:22px; box-shadow:0 1px 4px rgba(0,0,0,.06); margin-bottom:24px; }
+  .pred-chart-wrap { height:220px; }
+  @media(max-width:1024px) { .pred-stats-grid { grid-template-columns:repeat(2,1fr); } }
 </style>
 </head>
 <body>
@@ -291,6 +308,7 @@
     <button class="tab-btn active" id="tabBtnDashboard" onclick="switchTab('Dashboard', this)">Dashboard</button>
     <button class="tab-btn" id="tabBtnPortfolio" onclick="switchTab('Portfolio', this)">Portfolio</button>
     <button class="tab-btn" id="tabBtnTransaction" onclick="switchTab('Transaction', this)">Transaction</button>
+    <button class="tab-btn" id="tabBtnGoldChart" onclick="switchTab('GoldChart', this)">กราฟทอง & ทำนาย</button>
   </div>
 
   <!-- ── Tab: Dashboard ─────────────────────────────── -->
@@ -336,10 +354,13 @@
     </div>
   </div>
 
-  <!-- Main chart -->
+  <!-- Main chart — TradingView -->
   <div class="chart-card">
     <div class="chart-header">
-      <div class="chart-title">XAUUSD Price with EMA 14/30</div>
+      <div>
+        <div class="chart-title">XAUUSD · ราคาทองโลก (TradingView)</div>
+        <div style="font-size:11px;color:#aaa;margin-top:4px;">เลือก Timeframe เพื่ออัปเดต Indicators ด้านล่าง</div>
+      </div>
       <div class="tf-btns">
         <button class="tf-btn" data-tf="30M">30M</button>
         <button class="tf-btn" data-tf="1H">1H</button>
@@ -348,14 +369,7 @@
         <button class="tf-btn" data-tf="W1">W1</button>
       </div>
     </div>
-    <div style="display:flex; justify-content:flex-end;">
-      <div class="chart-legend">
-        <div class="legend-item"><div class="legend-box" style="background:#c8a84b;height:3px;"></div> XAU/USD</div>
-        <div class="legend-item"><div class="legend-box" style="background:#22c55e; border-top:2px dashed #22c55e; height:0;width:28px;"></div> EMA 14</div>
-        <div class="legend-item"><div class="legend-box" style="border-top:2px dashed #ef4444; height:0;width:28px;"></div> EMA 30</div>
-      </div>
-    </div>
-    <canvas id="mainChart"></canvas>
+    <div id="dashTvContainer" style="height:560px; margin-top:8px; border-radius:10px; overflow:hidden;"></div>
   </div>
 
   <!-- Technical Indicators -->
@@ -521,7 +535,7 @@
   <!-- News -->
   <div class="news-section">
     <div class="section-title">ข่าวและ Sentiment</div>
-    <div class="news-grid">
+    <div style="display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-top:16px;">
       <div>
         <div class="news-col-title">Finnhub — Macro / Geopolitics</div>
         <div id="newsFinnhub"><div style="color:#ccc;font-size:13px;">กำลังโหลด...</div></div>
@@ -529,10 +543,6 @@
       <div>
         <div class="news-col-title">Yahoo Finance — Gold Specific</div>
         <div id="newsYahoo"><div style="color:#ccc;font-size:13px;">กำลังโหลด...</div></div>
-      </div>
-      <div>
-        <div class="news-col-title">Alpha Vantage — AI Sentiment (GLD)</div>
-        <div id="newsAlpha"><div style="color:#ccc;font-size:13px;">กำลังโหลด...</div></div>
       </div>
     </div>
   </div>
@@ -700,6 +710,78 @@
     </div>
   </div><!-- end tabTransaction -->
 
+  <!-- ── Tab: กราฟทอง & ทำนาย ──────────────────────── -->
+  <div id="tabGoldChart" class="tab-panel">
+
+    <!-- Thai gold price stats row -->
+    <div class="pred-stats-grid">
+      <div class="pred-stat-card">
+        <div class="pred-stat-label">ราคาทองไทย 96.5% (ซื้อ)</div>
+        <div class="pred-stat-big" id="gcGoldBuy" style="color:#c8a84b;">—</div>
+        <div style="font-size:12px;color:#aaa;">บาท / บาทน้ำหนัก</div>
+      </div>
+      <div class="pred-stat-card">
+        <div class="pred-stat-label">ราคารับซื้อคืน</div>
+        <div class="pred-stat-big" id="gcGoldSell" style="color:#64748b;">—</div>
+        <div style="font-size:12px;color:#aaa;">บาท / บาทน้ำหนัก</div>
+      </div>
+      <div class="pred-stat-card">
+        <div class="pred-stat-label">ความแม่นยำรวม (BUY/SELL)</div>
+        <div class="pred-stat-big" id="gcAccuracy" style="color:#3b82f6;">—</div>
+        <div style="font-size:12px;color:#aaa;" id="gcAccSub">จากการทำนาย — รายการ</div>
+      </div>
+      <div class="pred-stat-card">
+        <div class="pred-stat-label">ผลการทำนายล่าสุด</div>
+        <div class="pred-stat-big" id="gcLastResult" style="color:#888;">—</div>
+        <div style="font-size:12px;color:#aaa;" id="gcLastAction">รอข้อมูล</div>
+      </div>
+    </div>
+
+    <!-- TradingView Chart -->
+    <div class="tv-wrapper">
+      <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:14px;">
+        <div class="chart-title">กราฟ XAU/USD — TradingView (อ้างอิงราคาทองโลก)</div>
+        <div style="font-size:12px; color:#aaa;">เชื่อมต่อ TradingView · เปลี่ยน Symbol ได้ในกราฟ</div>
+      </div>
+      <div class="tv-container" id="tvWidgetContainer"></div>
+    </div>
+
+    <!-- Prediction vs Actual chart -->
+    <div class="pred-bar-card">
+      <div class="section-title" style="margin-bottom:16px;">การทำนายราคาทอง vs ราคาจริง (รายวัน)</div>
+      <div class="pred-chart-wrap">
+        <canvas id="predChart"></canvas>
+      </div>
+    </div>
+
+    <!-- Prediction accuracy table -->
+    <div class="pred-table-card">
+      <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:16px;">
+        <div class="section-title" style="margin:0;">ประวัติการทำนายและผลจริง</div>
+        <button class="run-btn" style="font-size:12px;padding:8px 18px;" onclick="loadPredictionAccuracy()">↺ Refresh</button>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="pred-table">
+          <thead>
+            <tr>
+              <th>เวลา (ไทย)</th>
+              <th>สัญญาณ</th>
+              <th>Confidence</th>
+              <th>ราคา ณ เวลานั้น (USD)</th>
+              <th>ราคาวันถัดไป (USD)</th>
+              <th>เปลี่ยนแปลง</th>
+              <th>ผล</th>
+            </tr>
+          </thead>
+          <tbody id="predTableBody">
+            <tr><td colspan="7" style="color:#ccc;text-align:center;padding:20px;">กำลังโหลด...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+  </div><!-- end tabGoldChart -->
+
 </main>
 
 <!-- ══ Decision Modal ══════════════════════════════════════════════════════ -->
@@ -719,9 +801,41 @@
 // ── Config ──────────────────────────────────────────────────────────────────
 const API = "";          // same origin
 let currentTF  = "4H";
-let mainChart  = null;
 let sparklines = {};
 let marketData = null;
+
+const TF_TV_MAP = { "30M": "30", "1H": "60", "4H": "240", "D1": "D", "W1": "W" };
+
+// ── Dashboard TradingView chart ──────────────────────────────────────────────
+function initDashTvChart(tvInterval) {
+  const wrap = document.getElementById("dashTvContainer");
+  if (!wrap) return;
+  wrap.innerHTML = `
+    <div class="tradingview-widget-container" style="height:100%">
+      <div class="tradingview-widget-container__widget" style="height:calc(100% - 26px);width:100%"></div>
+      <div style="font-size:11px;color:#aaa;padding-top:4px;text-align:right;">
+        <a href="https://www.tradingview.com/" rel="noopener" target="_blank" style="color:#aaa;">TradingView</a>
+      </div>
+    </div>`;
+  const s = document.createElement("script");
+  s.type     = "text/javascript";
+  s.src      = "https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js";
+  s.async    = true;
+  s.textContent = JSON.stringify({
+    autosize: true,
+    symbol: "OANDA:XAUUSD",
+    interval: tvInterval || "240",
+    timezone: "Asia/Bangkok",
+    theme: "light",
+    style: "1",
+    locale: "th",
+    allow_symbol_change: false,
+    hide_side_toolbar: false,
+    studies: ["RSI@tv-basicstudies", "MAExp@tv-basicstudies"],
+    support_host: "https://www.tradingview.com"
+  });
+  wrap.querySelector(".tradingview-widget-container").appendChild(s);
+}
 
 // ── Sparkline helper ─────────────────────────────────────────────────────────
 function makeSparkline(id, values, color, fill = false) {
@@ -745,87 +859,6 @@ function makeSparkline(id, values, color, fill = false) {
       responsive: true, maintainAspectRatio: false,
       plugins: { legend: { display: false }, tooltip: { enabled: false } },
       scales: { x: { display: false }, y: { display: false } },
-      animation: false,
-    }
-  });
-}
-
-// ── Main chart ───────────────────────────────────────────────────────────────
-function renderMainChart(chart) {
-  const ctx = document.getElementById("mainChart").getContext("2d");
-  if (mainChart) mainChart.destroy();
-
-  // gradient fill
-  const gradient = ctx.createLinearGradient(0, 0, 0, 480);
-  gradient.addColorStop(0,   "rgba(200,168,75,0.35)");
-  gradient.addColorStop(1,   "rgba(200,168,75,0.00)");
-
-  // y-axis zoom to data range
-  const vals = chart.close.filter(v => v != null);
-  const minV = Math.min(...vals);
-  const maxV = Math.max(...vals);
-  const pad  = (maxV - minV) * 0.15;
-
-  mainChart = new Chart(ctx, {
-    type: "line",
-    data: {
-      labels: chart.timestamps,
-      datasets: [
-        {
-          label: "XAU/USD",
-          data: chart.close,
-          borderColor: "#c8a84b", borderWidth: 3,
-          pointRadius: 0, tension: 0.25, fill: true,
-          backgroundColor: gradient,
-          order: 1,
-        },
-        {
-          label: "EMA 14",
-          data: chart.ema14,
-          borderColor: "#22c55e", borderWidth: 2, borderDash: [6,4],
-          pointRadius: 0, tension: 0.25, fill: false,
-          order: 2,
-        },
-        {
-          label: "EMA 30",
-          data: chart.ema30,
-          borderColor: "#ef4444", borderWidth: 2, borderDash: [6,4],
-          pointRadius: 0, tension: 0.25, fill: false,
-          order: 3,
-        },
-      ]
-    },
-    options: {
-      responsive: true, maintainAspectRatio: false,
-      interaction: { mode: "index", intersect: false },
-      plugins: {
-        legend: { display: false },
-        tooltip: {
-          backgroundColor: "rgba(30,30,30,0.85)",
-          titleColor: "#c8a84b",
-          bodyColor: "#fff",
-          padding: 10,
-          callbacks: {
-            label: ctx => `${ctx.dataset.label}: ${ctx.parsed.y?.toFixed(2)}`,
-          }
-        }
-      },
-      scales: {
-        x: {
-          ticks: { maxTicksLimit: 8, font: { size: 11 }, maxRotation: 0, color: "#999" },
-          grid: { color: "rgba(0,0,0,0.04)" },
-          border: { display: false },
-        },
-        y: {
-          min: minV - pad,
-          max: maxV + pad,
-          ticks: { font: { size: 11 }, color: "#999",
-            callback: v => v.toFixed(0)
-          },
-          grid: { color: "rgba(0,0,0,0.04)" },
-          border: { display: false },
-        }
-      },
       animation: false,
     }
   });
@@ -939,9 +972,6 @@ function applyMarket(d) {
   makeSparkline("sparkMACD", closeVals, "rgb(59,130,246)", false);
   makeSparkline("sparkATR",  closeVals, "rgb(139,92,246)", true);
   makeSparkline("sparkROC",  closeVals, "rgb(168,85,247)", false);
-
-  // Main chart
-  renderMainChart(d.chart);
 }
 
 // ── Fetch market data ────────────────────────────────────────────────────────
@@ -996,9 +1026,8 @@ async function loadNews() {
     const res  = await fetch(`${API}/api/news`);
     const json = await res.json();
     if (!json.ok) return;
-    renderNewsItems(json.data.finnhub,    "newsFinnhub");
-    renderNewsItems(json.data.yahoo,      "newsYahoo");
-    renderNewsItems(json.data.alphavantage, "newsAlpha");
+    renderNewsItems(json.data.finnhub, "newsFinnhub");
+    renderNewsItems(json.data.yahoo,   "newsYahoo");
   } catch(e) { console.error("News error", e); }
 }
 
@@ -1179,6 +1208,7 @@ document.querySelectorAll(".tf-btn").forEach(btn => {
     btn.classList.add("active");
     currentTF = btn.dataset.tf;
     loadMarket();
+    initDashTvChart(TF_TV_MAP[currentTF] || "240");
   });
 });
 
@@ -1189,6 +1219,7 @@ document.getElementById("decisionOverlay").addEventListener("click", function(e)
 
 // ── Init ──────────────────────────────────────────────────────────────────────
 (async function init() {
+  initDashTvChart("240");   // โหลด TradingView กราฟหลักก่อนเลย
   await loadMarket();
   loadMacroSparklines();
   loadNews();
@@ -1205,8 +1236,9 @@ function switchTab(name, btn) {
   document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
   document.getElementById("tab" + name).classList.add("active");
   btn.classList.add("active");
-  if (name === "Portfolio")    loadPortfolio();
-  if (name === "Transaction")  { setDefaultTxnTime(); autoFillPrice(); loadTransactions(); }
+  if (name === "Portfolio")   loadPortfolio();
+  if (name === "Transaction") { setDefaultTxnTime(); autoFillPrice(); loadTransactions(); }
+  if (name === "GoldChart")   { initTvChart(); loadPredictionAccuracy(); }
 }
 
 // ── Portfolio cash ────────────────────────────────────────────────────────────
@@ -1398,6 +1430,166 @@ async function deleteTransaction(id) {
     const json = await res.json();
     if (json.ok) { loadTransactions(); loadPortfolio(); }
   } catch(e) { console.error("Delete error", e); }
+}
+
+// ── TradingView chart (init once) ────────────────────────────────────────────
+let _tvLoaded = false;
+function initTvChart() {
+  if (_tvLoaded) return;
+  _tvLoaded = true;
+  const wrap = document.getElementById("tvWidgetContainer");
+  wrap.innerHTML = `
+    <div class="tradingview-widget-container" style="height:100%">
+      <div class="tradingview-widget-container__widget" style="height:calc(100% - 30px);width:100%"></div>
+      <div class="tradingview-widget-copyright" style="font-size:11px;color:#aaa;padding-top:4px;">
+        <a href="https://www.tradingview.com/" rel="noopener" target="_blank">TradingView</a>
+      </div>
+    </div>`;
+  const s = document.createElement("script");
+  s.type  = "text/javascript";
+  s.src   = "https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js";
+  s.async = true;
+  s.textContent = JSON.stringify({
+    autosize: true,
+    symbol: "OANDA:XAUUSD",
+    interval: "240",
+    timezone: "Asia/Bangkok",
+    theme: "light",
+    style: "1",
+    locale: "th",
+    allow_symbol_change: true,
+    hide_side_toolbar: false,
+    studies: ["RSI@tv-basicstudies", "MAExp@tv-basicstudies"],
+    support_host: "https://www.tradingview.com"
+  });
+  wrap.querySelector(".tradingview-widget-container").appendChild(s);
+}
+
+// ── Prediction accuracy ───────────────────────────────────────────────────────
+let _predChart = null;
+
+async function loadPredictionAccuracy() {
+  // sync Thai gold price from market data (already loaded)
+  if (marketData) {
+    const p = marketData.prices;
+    const gcBuy  = document.getElementById("gcGoldBuy");
+    const gcSell = document.getElementById("gcGoldSell");
+    if (gcBuy  && p.gold_now_thb)  gcBuy.textContent  = p.gold_now_thb.toLocaleString("th-TH") + " บาท";
+    if (gcSell && p.buy_back_thb)  gcSell.textContent = p.buy_back_thb.toLocaleString("th-TH") + " บาท";
+  }
+
+  try {
+    const res  = await fetch(`${API}/api/prediction-accuracy`);
+    const json = await res.json();
+    if (!json.ok) return;
+    const { trades, summary } = json.data;
+
+    // Stats cards
+    const accEl  = document.getElementById("gcAccuracy");
+    const accSub = document.getElementById("gcAccSub");
+    if (summary.accuracy_pct != null) {
+      accEl.textContent  = summary.accuracy_pct + "%";
+      accEl.style.color  = summary.accuracy_pct >= 60 ? "#16a34a" : summary.accuracy_pct >= 40 ? "#f59e0b" : "#dc2626";
+      accSub.textContent = `จาก ${summary.correct}/${summary.actionable} รายการ (BUY/SELL)`;
+    } else {
+      accEl.textContent  = "N/A";
+      accSub.textContent = "ยังไม่มีข้อมูลเพียงพอ";
+    }
+
+    // Last result card
+    const lastEl  = document.getElementById("gcLastResult");
+    const lastAct = document.getElementById("gcLastAction");
+    const last = trades.find(t => t.action !== "HOLD" && t.is_correct !== null);
+    if (last) {
+      lastEl.textContent  = last.is_correct ? "✓ ถูก" : "✗ ผิด";
+      lastEl.style.color  = last.is_correct ? "#16a34a" : "#dc2626";
+      lastAct.textContent = `${last.action} · ${_toThaiTime(last.timestamp).slice(0,10)}`;
+    }
+
+    // Table
+    const tbody = document.getElementById("predTableBody");
+    if (!trades.length) {
+      tbody.innerHTML = '<tr><td colspan="7" style="color:#ccc;text-align:center;padding:20px;">ยังไม่มีข้อมูล</td></tr>';
+    } else {
+      tbody.innerHTML = trades.slice(0, 20).map(t => {
+        const acCls  = t.action === "BUY" ? "action-buy" : t.action === "SELL" ? "action-sell" : "action-hold";
+        const pct    = t.pct_change != null ? (t.pct_change >= 0 ? "+" : "") + t.pct_change.toFixed(3) + "%" : "—";
+        const pctClr = t.pct_change > 0 ? "#16a34a" : t.pct_change < 0 ? "#dc2626" : "#888";
+        let resultHtml = '<span class="correct-na">—</span>';
+        if (t.is_correct === true)       resultHtml = '<span class="correct-yes">✓ ถูก</span>';
+        else if (t.is_correct === false) resultHtml = '<span class="correct-no">✗ ผิด</span>';
+        const conf = t.confidence != null ? (t.confidence * 100).toFixed(0) + "%" : "—";
+        return `<tr>
+          <td>${_toThaiTime(t.timestamp)}</td>
+          <td><span class="${acCls}">${t.action}</span></td>
+          <td>${conf}</td>
+          <td>${t.price_at ?? "—"}</td>
+          <td>${t.price_next ?? "—"}</td>
+          <td style="color:${pctClr};font-weight:600;">${pct}</td>
+          <td>${resultHtml}</td>
+        </tr>`;
+      }).join("");
+    }
+
+    // Prediction vs Actual chart (price at decision vs next day)
+    const actionable = trades.filter(t => t.action !== "HOLD" && t.price_at != null);
+    if (actionable.length > 0) {
+      const labels   = actionable.map(t => _toThaiTime(t.timestamp).slice(0, 10));
+      const priceAt  = actionable.map(t => t.price_at);
+      const priceNxt = actionable.map(t => t.price_next);
+      const colors   = actionable.map(t =>
+        t.is_correct === true  ? "rgba(22,163,74,0.7)"  :
+        t.is_correct === false ? "rgba(220,38,38,0.7)"  : "rgba(200,168,75,0.6)"
+      );
+
+      const ctx = document.getElementById("predChart").getContext("2d");
+      if (_predChart) _predChart.destroy();
+      _predChart = new Chart(ctx, {
+        type: "bar",
+        data: {
+          labels,
+          datasets: [
+            {
+              label: "ราคา ณ เวลาทำนาย (USD)",
+              data: priceAt,
+              backgroundColor: "rgba(200,168,75,0.35)",
+              borderColor: "#c8a84b", borderWidth: 1.5, borderRadius: 4,
+              order: 2,
+            },
+            {
+              label: "ราคาวันถัดไป (USD)",
+              data: priceNxt,
+              backgroundColor: colors,
+              borderColor: colors.map(c => c.replace("0.7", "1").replace("0.6","1")),
+              borderWidth: 1.5, borderRadius: 4,
+              order: 1,
+            },
+          ]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          plugins: {
+            legend: { labels: { font: { size: 12 }, color: "#555" } },
+            tooltip: {
+              callbacks: {
+                afterLabel: (ctx) => {
+                  const t = actionable[ctx.dataIndex];
+                  if (!t) return "";
+                  return t.action + (t.is_correct === true ? " ✓" : t.is_correct === false ? " ✗" : "");
+                }
+              }
+            }
+          },
+          scales: {
+            x: { ticks: { font: { size: 10 }, maxRotation: 45, color: "#999" }, grid: { display: false } },
+            y: { ticks: { font: { size: 11 }, color: "#999", callback: v => "$" + v.toFixed(0) }, grid: { color: "rgba(0,0,0,0.04)" } },
+          },
+          animation: false,
+        }
+      });
+    }
+  } catch(e) { console.error("Prediction accuracy error", e); }
 }
 </script>
 </body>
