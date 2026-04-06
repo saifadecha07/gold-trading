@@ -979,7 +979,12 @@ async function loadMarket() {
   try {
     const res  = await fetch(`${API}/api/market?tf=${currentTF}`);
     const json = await res.json();
-    if (json.ok) applyMarket(json.data);
+    if (json.ok) {
+      applyMarket(json.data);
+    } else {
+      console.error("[/api/market ERROR]", json.error);
+      console.error("[/api/market TRACE]", json.trace);
+    }
   } catch(e) {
     console.error("Market fetch error", e);
   }
