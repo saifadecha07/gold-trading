@@ -60,12 +60,14 @@ if _job and _job.next_run_time:
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
 
+# interval ใน yfinance-style (ใช้กับ fetch_indicators)
+# Twelve Data ไม่รองรับ weekly บน free plan → W1 fallback → daily
 TIMEFRAME_MAP = {
-    "30M": ("30d", "30m"),
-    "1H":  ("30d", "1h"),
-    "4H":  ("60d", "4h"),
-    "D1":  ("1y",  "1d"),
-    "W1":  ("5y",  "1wk"),
+    "30M": "30m",
+    "1H":  "1h",
+    "4H":  "4h",
+    "D1":  "1d",
+    "W1":  "1d",
 }
 
 MACRO_SYMBOLS = {
@@ -96,28 +98,37 @@ def _get_cached(store, key, ttl_sec, build_fn):
 
 
 def _build_market_snapshot(tf="4H"):
-    period, interval = TIMEFRAME_MAP.get(tf, ("60d", "4h"))
-    df    = agent.fetch_gold_data(period=period, interval=interval)
+    # interval ใน yfinance-style → แปลงเป็น Twelve Data format สำหรับ _td_ohlcv
+    interval = TIMEFRAME_MAP.get(tf, "4h")
+    td_int   = agent._TD_INTERVAL_MAP.get(interval, "4h")
+
+    # 1. Indicators จาก Twelve Data (RSI, EMA, MACD, BB, ATR, ROC, Fibo, Spread)
+    ind   = agent.fetch_indicators(interval)
+
+    # 2. OHLCV ย้อนหลัง 60 candles สำหรับ sparklines + prev_close
+    ohlcv = agent._td_ohlcv(td_int, outputsize=60)
+
+    # 3. Macro (DXY, VIX, US10Y, USD/THB) จาก yfinance
     macro = agent.fetch_macro_data()
-    df    = agent.calculate_indicators(df)
-    row   = df.iloc[-1]
 
-    # Chart (last 200 candles)
-    cdf = df.tail(200)
-    chart = {
-        "timestamps": [str(t)[:16] for t in cdf.index],
-        "close":      [_safe(v) for v in cdf["Close"]],
-        "ema14":      [_safe(v) for v in cdf["EMA_14"]],
-        "ema30":      [_safe(v) for v in cdf["EMA_30"]],
-        "bb_upper":   [_safe(v) for v in cdf["BB_Upper"]],
-        "bb_lower":   [_safe(v) for v in cdf["BB_Lower"]],
-        "bb_mid":     [_safe(v) for v in cdf["BB_Mid"]],
-    }
+    # 4. ราคาทองไทย 96.5% จาก Hua Seng Heng (ตรงที่สุด) — fallback คำนวณจากสูตร
+    try:
+        hsh          = agent.fetch_current_gold_price()
+        gold_now_thb = hsh["buy"]    # ราคาที่ร้านขายให้คุณ
+        buy_back_thb = hsh["sell"]   # ราคาที่ร้านรับซื้อคืน
+    except Exception as e:
+        print(f"[WARN] HSH price: {e}")
+        try:
+            usd_thb      = float(macro.get("USD_THB", 33.0))
+            gold_now_thb = round(float(ind["Close"]) * usd_thb / 31.1035 * 15.244 * 0.965 / 100) * 100
+            buy_back_thb = gold_now_thb - 100
+        except Exception:
+            gold_now_thb = buy_back_thb = None
 
-    price    = _safe(row["Close"])
-    bb_upper = _safe(row["BB_Upper"])
-    bb_lower = _safe(row["BB_Lower"])
-    bb_mid   = _safe(row["BB_Mid"])
+    price    = float(ind["Close"])
+    bb_upper = float(ind["BB_Upper"])
+    bb_lower = float(ind["BB_Lower"])
+    bb_mid   = float(ind["BB_Mid"])
 
     if price >= bb_upper:
         bb_status = "Upper Band"
@@ -126,52 +137,47 @@ def _build_market_snapshot(tf="4H"):
     else:
         bb_status = "กลาง Band"
 
-    ma_signal = "Golden Cross" if float(row["MA_Signal"]) == 1 else "Death Cross"
+    ma_signal = "Golden Cross" if ind["MA_Signal"] == 1 else "Death Cross"
 
-    hi  = float(df["High"].rolling(50).max().iloc[-1])
-    lo  = float(df["Low"].rolling(50).min().iloc[-1])
+    hi  = float(ohlcv["High"].max()) if not ohlcv.empty else price
+    lo  = float(ohlcv["Low"].min())  if not ohlcv.empty else price
     fibo_pct = round(((hi - price) / (hi - lo)) * 100, 1) if (hi - lo) > 0 else 0
 
-    usd_thb = macro.get("USD_THB", 33.0)
-    try:
-        gold_now_thb = round(price * float(usd_thb) / 31.1035 * 15.244 * 0.965 / 100) * 100
-        buy_back_thb = gold_now_thb - 100
-    except Exception:
-        gold_now_thb = None
-        buy_back_thb = None
+    prev_close = float(ohlcv["Close"].iloc[-2]) if len(ohlcv) >= 2 else price
 
-    prev_close = _safe(df["Close"].iloc[-2])
+    close_vals = [_safe(v) for v in ohlcv["Close"]] if not ohlcv.empty else []
+    timestamps = [str(t)[:16] for t in ohlcv.index] if not ohlcv.empty else []
 
     return {
         "updated_at": datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=7))).strftime("%H:%M:%S"),
         "timeframe":  tf,
         "prices": {
-            "xauusd":        price,
-            "xauusd_change": round(price - prev_close, 3) if prev_close else 0,
+            "xauusd":        _safe(price),
+            "xauusd_change": round(price - prev_close, 3),
             "gold_now_thb":  gold_now_thb,
             "buy_back_thb":  buy_back_thb,
         },
         "indicators": {
-            "rsi":              _safe(row["RSI"], 1),
-            "ema14":            _safe(row["EMA_14"], 1),
-            "ema30":            _safe(row["EMA_30"], 1),
+            "rsi":              _safe(ind.get("RSI"), 1),
+            "ema14":            _safe(ind.get("EMA_14"), 1),
+            "ema30":            _safe(ind.get("EMA_30"), 1),
             "ma_signal":        ma_signal,
-            "macd_histogram":   _safe(row["MACD_Histogram"], 2),
-            "macd_line":        _safe(row["MACD_Line"], 2),
-            "macd_signal_line": _safe(row["MACD_Signal"], 2),
-            "bb_upper":         bb_upper,
-            "bb_lower":         bb_lower,
-            "bb_mid":           bb_mid,
+            "macd_histogram":   _safe(ind.get("MACD_Histogram"), 2),
+            "macd_line":        _safe(ind.get("MACD_Line"), 2),
+            "macd_signal_line": _safe(ind.get("MACD_Signal"), 2),
+            "bb_upper":         _safe(bb_upper),
+            "bb_lower":         _safe(bb_lower),
+            "bb_mid":           _safe(bb_mid),
             "bb_status":        bb_status,
-            "atr":              _safe(row["ATR_14"], 1),
-            "fibo_50":          _safe(row["Fibo_50"], 1),
-            "fibo_61_8":        _safe(row["Fibo_61_8"], 1),
+            "atr":              _safe(ind.get("ATR_14"), 1),
+            "fibo_50":          _safe(ind.get("Fibo_50"), 1),
+            "fibo_61_8":        _safe(ind.get("Fibo_61_8"), 1),
             "fibo_high":        round(hi, 1),
             "fibo_low":         round(lo, 1),
             "fibo_pct":         fibo_pct,
-            "spread":           _safe(row["Spread"], 2),
-            "avg_spread":       _safe(row["Avg_Spread"], 2),
-            "roc14":            _safe(row["ROC_14"], 2),
+            "spread":           _safe(ind.get("Spread"), 2),
+            "avg_spread":       _safe(ind.get("Avg_Spread"), 2),
+            "roc14":            _safe(ind.get("ROC_14"), 2),
         },
         "macro": {
             "dxy":         macro.get("DXY", "N/A"),
@@ -180,7 +186,15 @@ def _build_market_snapshot(tf="4H"):
             "usd_thb":     macro.get("USD_THB", "N/A"),
             "roc_usd_thb": macro.get("ROC_USD_THB", "N/A"),
         },
-        "chart": chart,
+        "chart": {
+            "timestamps": timestamps,
+            "close":      close_vals,
+            "ema14":      [None] * len(close_vals),
+            "ema30":      [None] * len(close_vals),
+            "bb_upper":   [None] * len(close_vals),
+            "bb_lower":   [None] * len(close_vals),
+            "bb_mid":     [None] * len(close_vals),
+        },
     }
 
 
@@ -393,11 +407,8 @@ def api_portfolio():
         current_value_thb = None
         if portfolio["total_gold"] > 0:
             try:
-                macro    = agent.fetch_macro_data()
-                df       = agent.fetch_gold_data(period="5d", interval="1d")
-                price    = float(df["Close"].iloc[-1])
-                usd_thb  = macro.get("USD_THB", 33.0)
-                current_gold_thb  = round(price * float(usd_thb) / 31.1035 * 15.244 * 0.965 / 100) * 100
+                hsh              = agent.fetch_current_gold_price()
+                current_gold_thb = hsh["buy"]    # ราคาซื้อ ณ ปัจจุบันจาก Hua Seng Heng
                 current_value_thb = round(portfolio["total_gold"] * current_gold_thb)
                 cost_value        = portfolio["total_gold"] * portfolio["avg_cost"]
                 pnl_thb  = round(current_value_thb - cost_value)
@@ -426,8 +437,16 @@ def api_prediction_accuracy():
                 "total": 0, "actionable": 0, "correct": 0, "accuracy_pct": None
             }}})
 
-        df = agent.fetch_gold_data(period="1y", interval="1d")
-        df.index = pd.to_datetime(df.index, utc=True)
+        df = agent._td_ohlcv("1day", outputsize=200)
+        if df.empty:
+            return jsonify({"ok": True, "data": {"trades": [], "summary": {
+                "total": 0, "actionable": 0, "correct": 0, "accuracy_pct": None
+            }}})
+        # ทำให้ index เป็น UTC-aware
+        if df.index.tz is None:
+            df.index = df.index.tz_localize("UTC")
+        else:
+            df.index = df.index.tz_convert("UTC")
 
         results = []
         correct = 0
