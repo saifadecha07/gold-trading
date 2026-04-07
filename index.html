@@ -385,14 +385,8 @@
       <div class="sparkline-wrap"><canvas id="sparkMA"></canvas></div>
     </div>
 
-    <!-- RSI -->
-    <div class="ind-card">
-      <div class="ind-border border-orange"></div>
-      <div class="ind-label">RSI (14)</div>
-      <div class="ind-value" id="rsiVal" style="color:#f59e0b;">—</div>
-      <div class="ind-sub" id="rsiLabel">เป็นกลาง</div>
-      <div class="sparkline-wrap"><canvas id="sparkRSI"></canvas></div>
-    </div>
+    <!-- RSI — TradingView Technical Analysis -->
+    <div class="ind-card" id="tvTechCard" style="padding:0; overflow:hidden; min-height:180px;"></div>
 
     <!-- MACD -->
     <div class="ind-card">
@@ -837,6 +831,30 @@ function initDashTvChart(tvInterval) {
   wrap.querySelector(".tradingview-widget-container").appendChild(s);
 }
 
+// ── TradingView Technical Analysis widget (RSI card) ─────────────────────────
+const TF_TA_MAP = { "30M": "30m", "1H": "1h", "4H": "4h", "D1": "1D", "W1": "1W" };
+function initTvTechWidget(tf) {
+  const card = document.getElementById("tvTechCard");
+  if (!card) return;
+  card.innerHTML = `<div class="tradingview-widget-container" style="height:100%;"><div class="tradingview-widget-container__widget"></div></div>`;
+  const s = document.createElement("script");
+  s.type = "text/javascript";
+  s.src  = "https://s3.tradingview.com/external-embedding/embed-widget-technical-analysis.js";
+  s.async = true;
+  s.textContent = JSON.stringify({
+    interval:        TF_TA_MAP[tf] || "4h",
+    width:           "100%",
+    height:          180,
+    symbol:          "OANDA:XAUUSD",
+    showIntervalTabs: false,
+    displayMode:     "single",
+    locale:          "en",
+    colorTheme:      "light",
+    isTransparent:   true,
+  });
+  card.querySelector(".tradingview-widget-container").appendChild(s);
+}
+
 // ── Sparkline helper ─────────────────────────────────────────────────────────
 function makeSparkline(id, values, color, fill = false) {
   const el = document.getElementById(id);
@@ -909,10 +927,8 @@ function applyMarket(d) {
   document.getElementById("maBorder").className = "ind-border " + (isGolden ? "border-green" : "border-red");
   document.getElementById("maDetail").textContent = `EMA14 (${ind.ema14}) ${isGolden ? ">" : "<"} EMA30 (${ind.ema30})`;
 
-  // RSI
+  // RSI — now shown via TradingView Technical Analysis widget
   const rsi = ind.rsi;
-  document.getElementById("rsiVal").textContent = rsi ?? "—";
-  document.getElementById("rsiLabel").textContent = rsi >= 70 ? "ซื้อมากเกิน (Overbought)" : rsi <= 30 ? "ขายมากเกิน (Oversold)" : "เป็นกลาง";
 
   // MACD
   const macdH = ind.macd_histogram;
@@ -968,7 +984,6 @@ function applyMarket(d) {
   // Sparklines from chart data (use close prices for MA sparkline)
   const closeVals = d.chart?.close ?? [];
   makeSparkline("sparkMA",   closeVals, "rgb(239,68,68)", true);
-  makeSparkline("sparkRSI",  closeVals.map(() => rsi), "rgb(245,158,11)", true);
   makeSparkline("sparkMACD", closeVals, "rgb(59,130,246)", false);
   makeSparkline("sparkATR",  closeVals, "rgb(139,92,246)", true);
   makeSparkline("sparkROC",  closeVals, "rgb(168,85,247)", false);
@@ -1214,6 +1229,7 @@ document.querySelectorAll(".tf-btn").forEach(btn => {
     currentTF = btn.dataset.tf;
     loadMarket();
     initDashTvChart(TF_TV_MAP[currentTF] || "240");
+    initTvTechWidget(currentTF);
   });
 });
 
@@ -1225,6 +1241,7 @@ document.getElementById("decisionOverlay").addEventListener("click", function(e)
 // ── Init ──────────────────────────────────────────────────────────────────────
 (async function init() {
   initDashTvChart("240");   // โหลด TradingView กราฟหลักก่อนเลย
+  initTvTechWidget("4H");   // โหลด Technical Analysis widget (RSI)
   await loadMarket();
   loadMacroSparklines();
   loadNews();
