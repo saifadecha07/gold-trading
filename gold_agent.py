@@ -39,6 +39,7 @@ if _missing:
     raise EnvironmentError(f"Missing required environment variables: {', '.join(_missing)}")
 
 LLM_MAX_RETRIES        = max(1, int(os.getenv("LLM_MAX_RETRIES", "3")))
+TD_MAX_WAIT_SEC        = int(os.getenv("TD_MAX_WAIT_SEC", "120"))  # max sleep ใน rate guard (ป้องกัน hang)
 GEMINI_SENTIMENT_MODEL = os.getenv("GEMINI_SENTIMENT_MODEL", "gemini-2.5-flash")          # model สำหรับวิเคราะห์ sentiment ข่าว
 GEMINI_TRADING_MODEL   = os.getenv("GEMINI_TRADING_MODEL",   "gemini-3.1-pro-preview")    # model หลักสำหรับ trading decision
 GEMINI_FALLBACK_MODEL  = os.getenv("GEMINI_FALLBACK_MODEL",  "gemini-3-flash-preview")  # model สำรอง ใช้เมื่อ model หลักล้มเหลว 2 ครั้ง
@@ -55,6 +56,11 @@ if _DB_IS_POSTGRES:
     import psycopg2
     import psycopg2.extras
 
+
+# ข้อมูลล่าสุดที่ run_agent() ดึงมา — app.py อ่านจากตรงนี้แทนการเรียก API ซ้ำ
+# ใช้ Lock ป้องกัน partial-read ระหว่าง scheduler thread และ HTTP request thread
+_last_run_data: dict = {}
+_last_run_data_lock = threading.Lock()
 
 # ==========================================
 # 1. DATABASE
@@ -166,51 +172,71 @@ def fetch_current_gold_price() -> dict: ### Checked
     ดึงราคาทอง 96.5% (บาททอง) ปัจจุบันจาก API ฮั่วเซ่งเฮง
     ใช้ราคานี้แสดงผลและคำนวณมูลค่า portfolio ในสกุลบาท
     คืน dict: { buy, sell, diff, updated }
+    Retry สูงสุด 3 ครั้ง ด้วย exponential backoff (2s, 4s)
     """
-    resp  = requests.get(
-        "https://apicheckpricev3.huasengheng.com/api/values/getprice/", timeout=10
-    )
-    resp.raise_for_status()
-    data  = resp.json()
-    items = data if isinstance(data, list) else data.get("result", [])
-    if not items:
-        raise ValueError("Hua Seng Heng API returned empty data")
-    # เลือกเฉพาะทอง 96.5% ซึ่งเป็นราคาอ้างอิงของตลาดทองไทย
-    gold = next((i for i in items if "96" in str(i.get("name", ""))), items[0])
-    buy  = gold.get("buy")
-    sell = gold.get("sell")
-    if buy is None or sell is None:
-        raise ValueError(f"Hua Seng Heng API: missing buy/sell fields in response: {gold}")
-    buy_f, sell_f = float(buy), float(sell)
-    if buy_f <= 0 or sell_f <= 0:
-        raise ValueError(f"Hua Seng Heng API: invalid price buy={buy_f} sell={sell_f}")
-    return {
-        "buy":     buy_f,
-        "sell":    sell_f,
-        "diff":    float(gold.get("diff", 0)),
-        "updated": gold.get("date", ""),
-    }
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            resp  = requests.get(
+                "https://apicheckpricev3.huasengheng.com/api/values/getprice/", timeout=10
+            )
+            resp.raise_for_status()
+            data  = resp.json()
+            items = data if isinstance(data, list) else data.get("result", [])
+            if not items:
+                raise ValueError("Hua Seng Heng API returned empty data")
+            # เลือกเฉพาะทอง 96.5% ซึ่งเป็นราคาอ้างอิงของตลาดทองไทย
+            gold = next((i for i in items if "96" in str(i.get("name", ""))), items[0])
+            buy  = gold.get("buy")
+            sell = gold.get("sell")
+            if buy is None or sell is None:
+                raise ValueError(f"Hua Seng Heng API: missing buy/sell fields in response: {gold}")
+            buy_f, sell_f = float(buy), float(sell)
+            if buy_f <= 0 or sell_f <= 0:
+                raise ValueError(f"Hua Seng Heng API: invalid price buy={buy_f} sell={sell_f}")
+            return {
+                "buy":     buy_f,
+                "sell":    sell_f,
+                "diff":    float(gold.get("diff", 0)),
+                "updated": gold.get("date", ""),
+            }
+        except Exception as e:
+            last_err = e
+            if attempt < 3:
+                wait = 2 * attempt
+                print(f"[WARN] Hua Seng Heng attempt {attempt} failed: {e} — retry in {wait}s")
+                time.sleep(wait)
+    raise last_err
 
 
 # --- 2B. Twelve Data helpers (XAU/USD Gold Spot) ---
 
 # Rate limiter: ไม่เกิน 8 API calls ต่อนาที (Twelve Data free plan limit)
+import threading
 _td_call_times: list = []
+_td_lock = threading.Lock()
 
 def _td_rate_guard() -> None:
     """
     เรียกก่อนทุก Twelve Data request
     ถ้าใน 60 วินาทีที่ผ่านมามี call ครบ 8 แล้ว → sleep จนครบ 1 นาที แล้วค่อยดำเนินการต่อ
+    ใช้ Lock เพื่อป้องกัน race condition ระหว่าง scheduler thread และ HTTP request thread
     """
-    now_ts = time.time()
-    # ลบ call ที่เก่ากว่า 60 วินาทีออก
-    _td_call_times[:] = [t for t in _td_call_times if now_ts - t < 60]
-    if len(_td_call_times) >= 8:
-        wait = 60 - (now_ts - _td_call_times[0]) + 0.2
-        print(f"[RATE LIMIT] Twelve Data 8/min reached — waiting {wait:.1f}s ...")
-        time.sleep(wait)
-        _td_call_times.clear()
-    _td_call_times.append(time.time())
+    with _td_lock:
+        now_ts = time.time()
+        # ลบ call ที่เก่ากว่า 60 วินาทีออก
+        _td_call_times[:] = [t for t in _td_call_times if now_ts - t < 60]
+        if len(_td_call_times) >= 8:
+            wait = 60 - (now_ts - _td_call_times[0]) + 0.2
+            if wait > TD_MAX_WAIT_SEC:
+                raise RuntimeError(
+                    f"[RATE LIMIT] Twelve Data wait {wait:.0f}s > TD_MAX_WAIT_SEC={TD_MAX_WAIT_SEC}s "
+                    "— API อาจ down หรือ quota หมด"
+                )
+            print(f"[RATE LIMIT] Twelve Data 8/min reached — waiting {wait:.1f}s ...")
+            time.sleep(wait)
+            _td_call_times.clear()
+        _td_call_times.append(time.time())
 
 
 def _td_indicator(endpoint: str, interval: str, **params) -> dict: ### Checked
@@ -234,7 +260,10 @@ def _td_indicator(endpoint: str, interval: str, **params) -> dict: ### Checked
     resp.raise_for_status()
     data = resp.json()
     if data.get("status") == "error":
-        raise ValueError(f"Twelve Data [{endpoint}]: {data.get('message')}")
+        msg = data.get("message", "")
+        if any(k in msg.lower() for k in ("api key", "invalid key", "unauthorized", "forbidden", "access denied")):
+            raise RuntimeError(f"Twelve Data API key error (permanent): {msg}")
+        raise ValueError(f"Twelve Data [{endpoint}]: {msg}")
     values = data.get("values")
     if not values:
         raise ValueError(f"Twelve Data [{endpoint}]: empty values in response")
@@ -259,7 +288,10 @@ def _td_ohlcv(interval: str, outputsize: int = 50) -> pd.DataFrame: ### Checked
     resp.raise_for_status()
     data = resp.json()
     if data.get("status") == "error":
-        raise ValueError(f"Twelve Data time_series: {data.get('message')}")
+        msg = data.get("message", "")
+        if any(k in msg.lower() for k in ("api key", "invalid key", "unauthorized", "forbidden", "access denied")):
+            raise RuntimeError(f"Twelve Data API key error (permanent): {msg}")
+        raise ValueError(f"Twelve Data time_series: {msg}")
     values = data.get("values", [])
     if not values:
         return pd.DataFrame()
@@ -274,13 +306,13 @@ def _td_ohlcv(interval: str, outputsize: int = 50) -> pd.DataFrame: ### Checked
     return df
 
 
-def fetch_indicators(interval: str = "1d") -> dict: ### Checked
+def fetch_indicators(interval: str = "1d", outputsize: int = 60) -> tuple: ### Checked
     """
     ดึง indicator ทั้งหมดของ XAU/USD (Gold Spot) จาก Twelve Data สำหรับ 1 timeframe
     indicator ทุกตัวคำนวณโดย server Twelve Data — ไม่คำนวณเองในโปรแกรม
-    ยกเว้น Fibonacci และ Spread ที่ต้องดึง OHLCV 50 candles มาคำนวณ
+    ยกเว้น Fibonacci และ Spread ที่ต้องดึง OHLCV มาคำนวณ
     เนื่องจาก Twelve Data ไม่มี endpoint สำหรับสองตัวนี้
-    คืน dict ที่ใช้แทน DataFrame row ได้ตลอดทั้ง code
+    คืน (ind_dict, ohlcv_df) — ผู้เรียกใช้ df ต่อได้โดยไม่ต้องเรียก _td_ohlcv() ซ้ำ
     """
     td_int = _TD_INTERVAL_MAP.get(interval, "1day")
     ind    = {}
@@ -316,8 +348,8 @@ def fetch_indicators(interval: str = "1d") -> dict: ### Checked
     v = _td_indicator("roc", td_int, time_period=14)
     ind["ROC_14"] = float(v["roc"])
 
-    # OHLCV 50 candles — สำหรับ Fibonacci และ Spread (ไม่มีใน Twelve Data endpoint)
-    df = _td_ohlcv(td_int, outputsize=50)
+    # OHLCV — สำหรับ Fibonacci, Spread และ chart sparklines (ไม่มีใน Twelve Data endpoint)
+    df = _td_ohlcv(td_int, outputsize=outputsize)
     if df.empty:
         raise ValueError(f"fetch_indicators: ไม่มีข้อมูล OHLCV สำหรับ interval={td_int}")
     ind["Close"] = float(df["Close"].iloc[-1])
@@ -325,7 +357,7 @@ def fetch_indicators(interval: str = "1d") -> dict: ### Checked
     ind["High"]  = float(df["High"].iloc[-1])
     ind["Low"]   = float(df["Low"].iloc[-1])
 
-    # Fibonacci (50-period swing) — หา support/resistance จาก swing high/low 50 แท่ง
+    # Fibonacci (swing high/low จาก outputsize แท่ง) — หา support/resistance
     hi   = float(df["High"].max())
     lo   = float(df["Low"].min())
     diff = hi - lo
@@ -337,7 +369,7 @@ def fetch_indicators(interval: str = "1d") -> dict: ### Checked
     ind["Spread"]     = float(spreads.iloc[-1])
     ind["Avg_Spread"] = float(spreads.rolling(14).mean().iloc[-1])
 
-    return ind
+    return ind, df
 
 
 def fetch_indicators_scalping(interval: str = "5m") -> dict:
@@ -412,6 +444,7 @@ def fetch_macro_data(): ### Checked
 # 3. NEWS FETCHING (3 Sources) — with cache
 # ==========================================
 _news_cache: dict = {}
+_news_cache_lock  = threading.Lock()
 
 
 def _db_save_news(key: str, data: list, expires: datetime):
@@ -432,11 +465,26 @@ def _db_save_news(key: str, data: list, expires: datetime):
         else:
             conn.execute(sql, params)
         conn.commit()
+        # ลบ rows ที่หมดอายุเพื่อไม่ให้ table โตไม่มีที่สิ้นสุด
+        _db_cleanup_news(conn)
     except Exception as e:
         print(f"[WARN] news_cache save error: {e}")
     finally:
         if conn:
             conn.close()
+
+
+def _db_cleanup_news(conn):
+    """ลบ rows ที่ expires < now ออกจาก news_cache table"""
+    try:
+        now_iso = now_thai().isoformat()
+        if _DB_IS_POSTGRES:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM news_cache WHERE expires < %s", (now_iso,))
+        else:
+            conn.execute("DELETE FROM news_cache WHERE expires < ?", (now_iso,))
+    except Exception as e:
+        print(f"[WARN] news_cache cleanup error: {e}")
 
 
 def _db_load_news(key: str):
@@ -462,17 +510,19 @@ def _db_load_news(key: str):
 
 
 def _cached(key: str, ttl_minutes: int, fetch_fn):
-    # 1. in-memory
-    entry = _news_cache.get(key)
-    if entry and now_thai() < entry["expires"]:
-        print(f"[CACHE] {key} — memory hit")
-        return entry["data"]
+    with _news_cache_lock:
+        # 1. in-memory
+        entry = _news_cache.get(key)
+        if entry and now_thai() < entry["expires"]:
+            print(f"[CACHE] {key} — memory hit")
+            return entry["data"]
 
-    # 2. DB (survives restarts)
+    # 2. DB (survives restarts) — อ่าน DB นอก lock เพราะ I/O อาจช้า
     db_data, db_expires = _db_load_news(key)
     if db_data is not None and now_thai() < db_expires:
         print(f"[CACHE] {key} — DB hit (expires {db_expires.strftime('%H:%M')})")
-        _news_cache[key] = {"data": db_data, "expires": db_expires}
+        with _news_cache_lock:
+            _news_cache[key] = {"data": db_data, "expires": db_expires}
         return db_data
 
     # 3. fetch fresh
@@ -480,7 +530,8 @@ def _cached(key: str, ttl_minutes: int, fetch_fn):
         data = fetch_fn()
         if data:
             expires = now_thai() + timedelta(minutes=ttl_minutes)
-            _news_cache[key] = {"data": data, "expires": expires}
+            with _news_cache_lock:
+                _news_cache[key] = {"data": data, "expires": expires}
             _db_save_news(key, data, expires)
             return data
     except Exception as e:
@@ -903,7 +954,7 @@ No explanation, no markdown."""
     return results
 
 
-def fetch_news_with_sentiment(limit_each=3) -> dict:
+def fetch_news_with_sentiment(limit_each=4) -> dict:
     """
     ดึงข่าวจาก Yahoo/Finnhub (ผ่าน cache ของ Section 3)
     วิเคราะห์ sentiment ด้วย Gemini (GEMINI_SENTIMENT_MODEL) แล้วคืน structured dict
@@ -1342,8 +1393,8 @@ def fetch_portfolio() -> dict:
             total_cost -= weight * avg
             total_gold -= weight
 
-    # safety clamp — ไม่ควรเกิดแต่ป้องกันไว้
-    if total_gold < 0 or total_cost < 0:
+    # safety clamp — รวม floating-point near-zero (เช่น 1e-14 หลังขายหมด)
+    if total_gold < 1e-9 or total_cost < 0:
         total_gold = 0.0
         total_cost = 0.0
 
@@ -1512,6 +1563,10 @@ def call_llm_with_retry(
             last_error = e
             print(f"[LLM] Attempt {attempt} failed: {e}")
         except Exception as e:
+            # Error ถาวร (auth/quota) — ไม่ retry
+            msg_lower = str(e).lower()
+            if any(k in msg_lower for k in ("api key", "invalid key", "permission denied", "quota exceeded", "billing")):
+                raise RuntimeError(f"LLM permanent error (ไม่ retry): {e}")
             last_error = e
             print(f"[LLM] Attempt {attempt} failed: {e}")
 
@@ -1781,15 +1836,15 @@ def run_agent() -> dict:
             "reasoning": f"ขาดทุนสะสมวันนี้ {daily_pnl:+,.0f} บาท เกินขีดจำกัด {MAX_DAILY_LOSS_THB:,} บาท — ระงับการเทรดทั้งวัน",
         }
         save_trade(decision)
-        return json.dumps(decision, ensure_ascii=False)
+        return decision
     print(f"[RISK] Daily P&L: {daily_pnl:+,.0f} บาท (limit: -{MAX_DAILY_LOSS_THB:,} บาท)")
 
     # --- 1. Indicators ---
     # Phase 2 (quota filler) ใช้ 5m เพิ่มเติมสำหรับ scalping context
     print("[1/5] Fetching indicators from Twelve Data (XAU/USD 30m)...")
     try:
-        row   = fetch_indicators("30m")
-        price = float(row["Close"])
+        row, _ohlcv = fetch_indicators("30m")
+        price       = float(row["Close"])
     except Exception as e:
         print(f"[FATAL] ดึง indicator ล้มเหลว — หยุดทำงาน: {e}")
         send_telegram_error(f"FETCH INDICATORS FATAL: {e}")
@@ -1817,9 +1872,23 @@ def run_agent() -> dict:
     print("[3/5] Fetching macro data...")
     macro = fetch_macro_data()
 
+    # เก็บข้อมูลตลาดทันทีหลัง step 1-3 — ถ้า LLM fail ข้อมูลตลาดยังอัปเดตได้
+    global _last_run_data
+    with _last_run_data_lock:
+        _last_run_data = {
+            "row":        row,
+            "ohlcv":      _ohlcv,
+            "macro":      macro,
+            "gold_thb":   gold_thb,
+            "news":       _last_run_data.get("news"),   # ยังใช้ข่าวเก่าไปก่อน จนกว่า step 4 จะเสร็จ
+            "fetched_at": now_thai(),
+        }
+
     # --- 4. News + sentiment ---
     print("[4/5] Fetching news + Gemini sentiment...")
     news = fetch_news_with_sentiment()
+    with _last_run_data_lock:
+        _last_run_data = {**_last_run_data, "news": news}  # atomic replacement
 
     # --- 5. Build prompt & call LLM ---
     print("[5/5] Assembling prompt and calling Gemini...")
@@ -1878,7 +1947,8 @@ def run_agent() -> dict:
     send_telegram_notification(decision, gold_thb, session)
     if decision.get("action") in ("BUY", "SELL"):
         execute_trade(decision, gold_thb, portfolio)
-    return json.dumps(decision, ensure_ascii=False)
+    decision.pop("_warnings", None)
+    return decision
 
 
 # ==========================================

@@ -6,6 +6,7 @@ Deps: pip install flask flask-cors APScheduler
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 import traceback
+import threading
 from datetime import datetime, timezone, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -27,25 +28,31 @@ CORS(app)
 
 _next_run_at: datetime = None
 _agent_status = {"state": "idle", "error": None}  # idle | running | success | error
+_scheduler_lock  = threading.Lock()   # ป้องกัน race บน _next_run_at / _agent_status
+_portfolio_lock  = threading.Lock()   # serialize concurrent BUY/SELL transaction writes
 
 
 def _scheduled_run():
     """Run agent every 30 minutes to generate trading signal."""
     global _next_run_at, _agent_status
-    _agent_status = {"state": "running", "error": None}
+    with _scheduler_lock:
+        _agent_status = {"state": "running", "error": None}
     try:
         print(f"[SCHEDULER] Running signal agent...", flush=True)
         agent.run_agent()
-        _agent_status = {"state": "success", "error": None}
+        with _scheduler_lock:
+            _agent_status = {"state": "success", "error": None}
+        _market_cache.clear()  # flush stale market data so next /api/market request fetches fresh
+        print(f"[SCHEDULER] Market cache cleared.", flush=True)
     except Exception as e:
-        _agent_status = {"state": "error", "error": str(e)}
+        with _scheduler_lock:
+            _agent_status = {"state": "error", "error": str(e)}
         print(f"[SCHEDULER ERROR] {e}", flush=True)
     finally:
         job = scheduler.get_job("signal_agent")
-        if job and job.next_run_time:
-            _next_run_at = job.next_run_time
-        else:
-            _next_run_at = datetime.now(timezone.utc) + timedelta(minutes=30)
+        next_t = job.next_run_time if (job and job.next_run_time) else datetime.now(timezone.utc) + timedelta(minutes=30)
+        with _scheduler_lock:
+            _next_run_at = next_t
 
 
 scheduler = BackgroundScheduler(timezone="UTC")
@@ -59,16 +66,6 @@ if _job and _job.next_run_time:
     _next_run_at = _job.next_run_time
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
-
-# interval ใน yfinance-style (ใช้กับ fetch_indicators)
-# Twelve Data ไม่รองรับ weekly บน free plan → W1 fallback → daily
-TIMEFRAME_MAP = {
-    "30M": "30m",
-    "1H":  "1h",
-    "4H":  "4h",
-    "D1":  "1d",
-    "W1":  "1d",
-}
 
 MACRO_SYMBOLS = {
     "dxy":   "DX-Y.NYB",
@@ -87,6 +84,7 @@ def _safe(v, digits=3):
 
 _market_cache: dict = {}   # { tf: {"data": ..., "expires": datetime} }
 _sparkline_cache: dict = {}
+_accuracy_cache: dict = {}
 
 def _get_cached(store, key, ttl_sec, build_fn):
     entry = store.get(key)
@@ -97,33 +95,20 @@ def _get_cached(store, key, ttl_sec, build_fn):
     return data
 
 
-def _build_market_snapshot(tf="4H"):
-    # interval ใน yfinance-style → แปลงเป็น Twelve Data format สำหรับ _td_ohlcv
-    interval = TIMEFRAME_MAP.get(tf, "4h")
-    td_int   = agent._TD_INTERVAL_MAP.get(interval, "4h")
+def _build_market_snapshot():
+    last = agent._last_run_data
+    if not last:
+        raise RuntimeError("ยังไม่มีข้อมูล — รอให้ Agent รันก่อน (ประมาณ 1 นาทีหลัง server start)")
 
-    # 1. Indicators จาก Twelve Data (RSI, EMA, MACD, BB, ATR, ROC, Fibo, Spread)
-    ind   = agent.fetch_indicators(interval)
+    ind   = last["row"]
+    ohlcv = last["ohlcv"]
+    macro = last["macro"]
 
-    # 2. OHLCV ย้อนหลัง 60 candles สำหรับ sparklines + prev_close
-    ohlcv = agent._td_ohlcv(td_int, outputsize=60)
-
-    # 3. Macro (DXY, VIX, US10Y, USD/THB) จาก yfinance
-    macro = agent.fetch_macro_data()
-
-    # 4. ราคาทองไทย 96.5% จาก Hua Seng Heng (ตรงที่สุด) — fallback คำนวณจากสูตร
-    try:
-        hsh          = agent.fetch_current_gold_price()
-        gold_now_thb = hsh["buy"]    # ราคาที่ร้านขายให้คุณ
-        buy_back_thb = hsh["sell"]   # ราคาที่ร้านรับซื้อคืน
-    except Exception as e:
-        print(f"[WARN] HSH price: {e}")
-        try:
-            usd_thb      = float(macro.get("USD_THB", 33.0))
-            gold_now_thb = round(float(ind["Close"]) * usd_thb / 31.1035 * 15.244 * 0.965 / 100) * 100
-            buy_back_thb = gold_now_thb - 100
-        except Exception:
-            gold_now_thb = buy_back_thb = None
+    gold_now_thb = buy_back_thb = None
+    gold_thb = last.get("gold_thb")
+    if gold_thb:
+        gold_now_thb = gold_thb.get("buy")
+        buy_back_thb = gold_thb.get("sell")
 
     price    = float(ind["Close"])
     bb_upper = float(ind["BB_Upper"])
@@ -139,8 +124,12 @@ def _build_market_snapshot(tf="4H"):
 
     ma_signal = "Golden Cross" if ind["MA_Signal"] == 1 else "Death Cross"
 
+    import math
     hi  = float(ohlcv["High"].max()) if not ohlcv.empty else price
     lo  = float(ohlcv["Low"].min())  if not ohlcv.empty else price
+    # Guard: max/min บน DataFrame ที่มีแต่ NaN คืน inf/-inf
+    if not math.isfinite(hi) or not math.isfinite(lo):
+        hi = lo = price
     fibo_pct = round(((hi - price) / (hi - lo)) * 100, 1) if (hi - lo) > 0 else 0
 
     prev_close = float(ohlcv["Close"].iloc[-2]) if len(ohlcv) >= 2 else price
@@ -150,7 +139,7 @@ def _build_market_snapshot(tf="4H"):
 
     return {
         "updated_at": datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=7))).strftime("%H:%M:%S"),
-        "timeframe":  tf,
+        "timeframe":  "30M",   # ข้อมูลจาก run_agent() ซึ่งใช้ 30m เสมอ
         "prices": {
             "xauusd":        _safe(price),
             "xauusd_change": round(price - prev_close, 3),
@@ -220,49 +209,34 @@ def index():
 
 @app.route("/api/market")
 def api_market():
-    """Price + indicators + macro + chart. Optional ?tf=1H|4H|D1|W1"""
-    tf = request.args.get("tf", "4H").upper()
+    """Price + indicators + macro + chart (30M data from last run_agent)."""
     try:
-        data = _get_cached(_market_cache, tf, 1200, lambda: _build_market_snapshot(tf))
+        data = _get_cached(_market_cache, "30M", 1200, _build_market_snapshot)
         return jsonify({"ok": True, "data": data})
     except Exception as e:
         tb = traceback.format_exc()
-        print(f"[ERROR /api/market tf={tf}] {e}\n{tb}", flush=True)
+        print(f"[ERROR /api/market] {e}\n{tb}", flush=True)
         return jsonify({"ok": False, "error": str(e), "trace": tb}), 500
 
 
 @app.route("/api/debug-market")
 def api_debug_market():
-    """Debug endpoint — ทดสอบทีละ step เพื่อหา root cause ของ /api/market 500"""
-    steps = {}
+    """Debug endpoint — แสดงข้อมูลจาก _last_run_data ของ run_agent()"""
+    last = agent._last_run_data
+    if not last:
+        return jsonify({"ok": False, "error": "ยังไม่มีข้อมูล — รอให้ Agent รันก่อน"}), 503
     try:
-        steps["td_interval_map"] = "ok"
-        interval = "4h"
-        td_int   = agent._TD_INTERVAL_MAP.get(interval, "4h")
-        steps["td_int"] = td_int
-
-        steps["fetch_indicators"] = "calling..."
-        ind = agent.fetch_indicators(interval)
-        steps["fetch_indicators"] = {k: str(v)[:40] for k, v in ind.items()}
-
-        steps["td_ohlcv"] = "calling..."
-        ohlcv = agent._td_ohlcv(td_int, outputsize=5)
-        steps["td_ohlcv"] = f"rows={len(ohlcv)}, cols={list(ohlcv.columns)}"
-
-        steps["macro"] = "calling..."
-        macro = agent.fetch_macro_data()
-        steps["macro"] = {k: str(v)[:20] for k, v in macro.items()}
-
-        steps["hsh"] = "calling..."
-        hsh = agent.fetch_current_gold_price()
-        steps["hsh"] = hsh
-
-        return jsonify({"ok": True, "steps": steps})
+        ohlcv = last["ohlcv"]
+        return jsonify({"ok": True, "steps": {
+            "fetched_at":      str(last.get("fetched_at")),
+            "fetch_indicators": {k: str(v)[:40] for k, v in last["row"].items()},
+            "td_ohlcv":        f"rows={len(ohlcv)}, cols={list(ohlcv.columns)}",
+            "macro":           {k: str(v)[:20] for k, v in last["macro"].items()},
+            "hsh":             last.get("gold_thb"),
+        }})
     except Exception as e:
         tb = traceback.format_exc()
-        print(f"[DEBUG-MARKET ERROR at {list(steps.keys())[-1]}] {e}\n{tb}", flush=True)
-        return jsonify({"ok": False, "failed_at": list(steps.keys())[-1],
-                        "error": str(e), "steps": steps, "trace": tb}), 500
+        return jsonify({"ok": False, "error": str(e), "trace": tb}), 500
 
 
 @app.route("/api/macro-sparklines")
@@ -277,11 +251,16 @@ def api_macro_sparklines():
 
 @app.route("/api/news")
 def api_news():
-    """Latest news from Yahoo and Finnhub — served from cache, fetches only when expired."""
+    """Latest news from Yahoo and Finnhub with sentiment — read from last run_agent() data."""
     try:
-        yahoo   = agent._cached("yahoo",   30, lambda: agent.get_yahoo_gold_news(limit=4))
-        finnhub = agent._cached("finnhub", 60, lambda: agent.get_finnhub_market_news(limit=4))
-        return jsonify({"ok": True, "data": {"yahoo": yahoo, "finnhub": finnhub}})
+        last = agent._last_run_data
+        if not last or "news" not in last:
+            return jsonify({"ok": False, "error": "ยังไม่มีข้อมูลข่าว — รอให้ Agent รันก่อน"}), 503
+        news = last["news"]
+        return jsonify({"ok": True, "data": {
+            "yahoo":   news.get("Yahoo_Gold", []),
+            "finnhub": news.get("Finnhub_Macro", []),
+        }})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
@@ -303,8 +282,10 @@ def api_latest_decision():
         history = agent.load_history()
         trades  = history.get("trades", [])
         latest  = trades[0] if trades else None
-        next_run = _next_run_at.isoformat() if _next_run_at else None
-        return jsonify({"ok": True, "data": {"decision": latest, "next_run_at": next_run, "agent_status": _agent_status}})
+        with _scheduler_lock:
+            next_run     = _next_run_at.isoformat() if _next_run_at else None
+            agent_status = dict(_agent_status)
+        return jsonify({"ok": True, "data": {"decision": latest, "next_run_at": next_run, "agent_status": agent_status}})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
@@ -350,35 +331,36 @@ def api_post_transaction():
         txn_type       = str(body.get("type", "BUY")).upper()
         gold_weight    = float(body.get("gold_weight", 0))
         price_per_unit = float(body.get("price_per_unit", 0))
-        note           = str(body.get("note", ""))
+        note           = str(body.get("note", ""))[:500]   # จำกัด 500 chars ป้องกัน input ยาวผิดปกติ
         if txn_type not in ("BUY", "SELL"):
             return jsonify({"ok": False, "error": "type ต้องเป็น BUY หรือ SELL"}), 400
         if gold_weight <= 0 or price_per_unit <= 0:
             return jsonify({"ok": False, "error": "gold_weight และ price_per_unit ต้องมากกว่า 0"}), 400
 
-        txn_value = gold_weight * price_per_unit
+        txn_value  = gold_weight * price_per_unit
+        cash_delta = -txn_value if txn_type == "BUY" else txn_value
 
-        conn = agent._get_db()
-        ph   = "%s" if agent._DB_IS_POSTGRES else "?"
-        sql  = f"INSERT INTO transactions (timestamp, type, gold_weight, price_per_unit, note) VALUES ({ph},{ph},{ph},{ph},{ph})"
-        try:
-            if agent._DB_IS_POSTGRES:
-                with conn.cursor() as cur:
-                    cur.execute(sql, (ts, txn_type, gold_weight, price_per_unit, note))
-            else:
-                conn.execute(sql, (ts, txn_type, gold_weight, price_per_unit, note))
-            conn.commit()
-        finally:
-            conn.close()
-
-        # Auto-adjust cash balance
-        pf = agent.fetch_portfolio()
-        current_cash = pf["cash_balance"]
-        if txn_type == "BUY":
-            new_cash = max(0.0, current_cash - txn_value)
-        else:
-            new_cash = current_cash + txn_value
-        agent.save_cash_balance(round(new_cash, 2))
+        with _portfolio_lock:   # serialize concurrent writes เพื่อป้องกัน cash_balance ติดลบ
+            conn = agent._get_db()
+            ph   = "%s" if agent._DB_IS_POSTGRES else "?"
+            ins  = f"INSERT INTO transactions (timestamp, type, gold_weight, price_per_unit, note) VALUES ({ph},{ph},{ph},{ph},{ph})"
+            try:
+                if agent._DB_IS_POSTGRES:
+                    with conn.cursor() as cur:
+                        cur.execute(ins, (ts, txn_type, gold_weight, price_per_unit, note))
+                        cur.execute(
+                            f"UPDATE portfolio_config SET cash_balance = GREATEST(0, cash_balance + {ph}) WHERE id = 1",
+                            (cash_delta,)
+                        )
+                else:
+                    conn.execute(ins, (ts, txn_type, gold_weight, price_per_unit, note))
+                    conn.execute(
+                        f"UPDATE portfolio_config SET cash_balance = MAX(0, cash_balance + {ph}) WHERE id = 1",
+                        (cash_delta,)
+                    )
+                conn.commit()
+            finally:
+                conn.close()
 
         return jsonify({"ok": True})
     except Exception as e:
@@ -389,43 +371,45 @@ def api_post_transaction():
 def api_delete_transaction(txn_id):
     """Delete a transaction and reverse its cash effect."""
     try:
-        conn = agent._get_db()
-        ph   = "%s" if agent._DB_IS_POSTGRES else "?"
-        try:
-            # Fetch transaction before deleting to reverse cash
-            if agent._DB_IS_POSTGRES:
-                import psycopg2.extras as _pge
-                with conn.cursor(cursor_factory=_pge.RealDictCursor) as cur:
-                    cur.execute(f"SELECT type, gold_weight, price_per_unit FROM transactions WHERE id={ph}", (txn_id,))
-                    row = cur.fetchone()
+        with _portfolio_lock:   # serialize กับ POST transaction
+            conn = agent._get_db()
+            ph   = "%s" if agent._DB_IS_POSTGRES else "?"
+            try:
+                # Fetch transaction before deleting to reverse cash
+                if agent._DB_IS_POSTGRES:
+                    import psycopg2.extras as _pge
+                    with conn.cursor(cursor_factory=_pge.RealDictCursor) as cur:
+                        cur.execute(f"SELECT type, gold_weight, price_per_unit FROM transactions WHERE id={ph}", (txn_id,))
+                        row = cur.fetchone()
+                        row = dict(row) if row else None
+                else:
+                    row = conn.execute(
+                        f"SELECT type, gold_weight, price_per_unit FROM transactions WHERE id={ph}", (txn_id,)
+                    ).fetchone()
                     row = dict(row) if row else None
-            else:
-                row = conn.execute(
-                    f"SELECT type, gold_weight, price_per_unit FROM transactions WHERE id={ph}", (txn_id,)
-                ).fetchone()
-                row = dict(row) if row else None
 
-            if not row:
-                return jsonify({"ok": False, "error": "ไม่พบรายการ"}), 404
+                if not row:
+                    return jsonify({"ok": False, "error": "ไม่พบรายการ"}), 404
 
-            if agent._DB_IS_POSTGRES:
-                with conn.cursor() as cur:
-                    cur.execute(f"DELETE FROM transactions WHERE id={ph}", (txn_id,))
-            else:
-                conn.execute(f"DELETE FROM transactions WHERE id={ph}", (txn_id,))
-            conn.commit()
-        finally:
-            conn.close()
+                txn_value  = float(row["gold_weight"]) * float(row["price_per_unit"])
+                cash_delta = txn_value if row["type"] == "BUY" else -txn_value  # reverse effect
 
-        # Reverse cash effect
-        txn_value = float(row["gold_weight"]) * float(row["price_per_unit"])
-        pf = agent.fetch_portfolio()
-        current_cash = pf["cash_balance"]
-        if row["type"] == "BUY":
-            new_cash = current_cash + txn_value   # add back
-        else:
-            new_cash = max(0.0, current_cash - txn_value)  # deduct back
-        agent.save_cash_balance(round(new_cash, 2))
+                if agent._DB_IS_POSTGRES:
+                    with conn.cursor() as cur:
+                        cur.execute(f"DELETE FROM transactions WHERE id={ph}", (txn_id,))
+                        cur.execute(
+                            f"UPDATE portfolio_config SET cash_balance = GREATEST(0, cash_balance + {ph}) WHERE id = 1",
+                            (cash_delta,)
+                        )
+                else:
+                    conn.execute(f"DELETE FROM transactions WHERE id={ph}", (txn_id,))
+                    conn.execute(
+                        f"UPDATE portfolio_config SET cash_balance = MAX(0, cash_balance + {ph}) WHERE id = 1",
+                        (cash_delta,)
+                    )
+                conn.commit()
+            finally:
+                conn.close()
 
         return jsonify({"ok": True})
     except Exception as e:
@@ -443,12 +427,13 @@ def api_portfolio():
         current_value_thb = None
         if portfolio["total_gold"] > 0:
             try:
-                hsh              = agent.fetch_current_gold_price()
-                current_gold_thb = hsh["buy"]    # ราคาซื้อ ณ ปัจจุบันจาก Hua Seng Heng
-                current_value_thb = round(portfolio["total_gold"] * current_gold_thb)
-                cost_value        = portfolio["total_gold"] * portfolio["avg_cost"]
-                pnl_thb  = round(current_value_thb - cost_value)
-                pnl_pct  = round((pnl_thb / cost_value) * 100, 2) if cost_value > 0 else 0
+                gold_thb = agent._last_run_data.get("gold_thb") if agent._last_run_data else None
+                if gold_thb:
+                    current_gold_thb  = gold_thb.get("buy")
+                    current_value_thb = round(portfolio["total_gold"] * current_gold_thb)
+                    cost_value        = portfolio["total_gold"] * portfolio["avg_cost"]
+                    pnl_thb  = round(current_value_thb - cost_value)
+                    pnl_pct  = round((pnl_thb / cost_value) * 100, 2) if cost_value > 0 else 0
             except Exception as ex:
                 print(f"[WARN] portfolio price calc: {ex}")
         return jsonify({"ok": True, "data": {
@@ -465,20 +450,17 @@ def api_portfolio():
 @app.route("/api/prediction-accuracy")
 def api_prediction_accuracy():
     """Compare AI decisions against actual next-day price movement."""
-    try:
+    def _build():
         history = agent.load_history()
         trades  = history.get("trades", [])
+        empty   = {"trades": [], "summary": {"total": 0, "actionable": 0, "correct": 0, "accuracy_pct": None}}
         if not trades:
-            return jsonify({"ok": True, "data": {"trades": [], "summary": {
-                "total": 0, "actionable": 0, "correct": 0, "accuracy_pct": None
-            }}})
+            return empty
 
         df = agent._td_ohlcv("1day", outputsize=200)
         if df.empty:
-            return jsonify({"ok": True, "data": {"trades": [], "summary": {
-                "total": 0, "actionable": 0, "correct": 0, "accuracy_pct": None
-            }}})
-        # ทำให้ index เป็น UTC-aware
+            return empty
+
         if df.index.tz is None:
             df.index = df.index.tz_localize("UTC")
         else:
@@ -503,40 +485,45 @@ def api_prediction_accuracy():
                 "is_correct": None,
             }
             try:
-                ts = pd.to_datetime(ts_str, utc=True)
+                # timestamp บันทึกเป็นเวลาไทย (UTC+7) แบบ naive → ต้อง localize ก่อน convert เป็น UTC
+                ts = pd.to_datetime(ts_str).tz_localize("Asia/Bangkok").tz_convert("UTC")
                 pos = df.index.searchsorted(ts)
                 if pos >= len(df):
                     pos = len(df) - 1
-                price_at   = float(df["Close"].iloc[pos])
-                price_next = float(df["Close"].iloc[min(pos + 1, len(df) - 1)])
-                pct        = (price_next - price_at) / price_at * 100
+                price_at = float(df["Close"].iloc[pos])
+                entry["price_at"] = round(price_at, 2)
 
-                entry["price_at"]   = round(price_at, 2)
-                entry["price_next"] = round(price_next, 2)
-                entry["pct_change"] = round(pct, 3)
-
-                if action == "BUY":
-                    entry["is_correct"] = pct > 0
-                    actionable += 1
-                    if pct > 0: correct += 1
-                elif action == "SELL":
-                    entry["is_correct"] = pct < 0
-                    actionable += 1
-                    if pct < 0: correct += 1
+                if pos + 1 < len(df) and price_at > 0:
+                    price_next = float(df["Close"].iloc[pos + 1])
+                    pct        = (price_next - price_at) / price_at * 100
+                    entry["price_next"] = round(price_next, 2)
+                    entry["pct_change"] = round(pct, 3)
+                    if action == "BUY":
+                        entry["is_correct"] = pct > 0
+                        actionable += 1
+                        if pct > 0: correct += 1
+                    elif action == "SELL":
+                        entry["is_correct"] = pct < 0
+                        actionable += 1
+                        if pct < 0: correct += 1
             except Exception:
                 pass
             results.append(entry)
 
         acc = round(correct / actionable * 100, 1) if actionable > 0 else None
-        return jsonify({"ok": True, "data": {
+        return {
             "trades": results,
             "summary": {
                 "total":        len(trades),
                 "actionable":   actionable,
                 "correct":      correct,
                 "accuracy_pct": acc,
-            }
-        }})
+            },
+        }
+
+    try:
+        data = _get_cached(_accuracy_cache, "accuracy", 1800, _build)
+        return jsonify({"ok": True, "data": data})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()}), 500
 
