@@ -106,6 +106,11 @@ def _build_market_snapshot():
 
     gold_now_thb = buy_back_thb = None
     gold_thb = last.get("gold_thb")
+    if not gold_thb:
+        try:
+            gold_thb = agent.fetch_current_gold_price()
+        except Exception:
+            gold_thb = None
     if gold_thb:
         gold_now_thb = gold_thb.get("buy")
         buy_back_thb = gold_thb.get("sell")
