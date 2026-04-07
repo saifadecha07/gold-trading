@@ -1522,12 +1522,18 @@ def call_llm(prompt: str, model: str = None) -> dict:
             http_options=types.HttpOptions(timeout=90000)
         )
     )
-    raw = response.text.strip()
+    raw = response.text
+    if not raw:
+        # เกิดเมื่อ Gemini บล็อก content (safety filter) หรือ response ว่าง
+        finish = getattr(response, "candidates", [{}])
+        reason = finish[0].get("finish_reason", "UNKNOWN") if finish else "NO_CANDIDATES"
+        raise ValueError(f"LLM returned empty response (finish_reason={reason})")
+    raw = raw.strip()
+    print(f"[LLM] Raw response:\n{raw}\n")
     match = re.search(r'```(?:json)?\s*([\s\S]*?)```', raw)
     if match:
         raw = match.group(1).strip()
     return json.loads(raw)
-
 
 def call_llm_with_retry(
     prompt: str,
