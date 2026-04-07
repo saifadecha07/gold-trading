@@ -1665,10 +1665,6 @@ def send_telegram_notification(decision: dict, gold_price: dict, session: dict =
         return
 
     action = decision.get("action", "HOLD").upper()
-    # Don't notify for HOLD unless it's a specific reason (optional, but usually HOLD is noisy)
-    # The user asked for "trading results", which implies BUY/SELL signals.
-    if action == "HOLD":
-        return
 
     trade_amt = decision.get("trade_amount_thb", 0)
     sl = decision.get("stop_loss_price", 0)
