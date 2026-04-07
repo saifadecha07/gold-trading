@@ -26,6 +26,8 @@ _DB_IS_POSTGRES       = bool(DATABASE_URL)
 GEMINI_API_KEY        = os.getenv("GEMINI_API_KEY")       or ""
 FINNHUB_API_KEY       = os.getenv("FINNHUB_API_KEY")      or ""
 TWELVE_DATA_API_KEY   = os.getenv("TWELVE_DATA_API_KEY")  or ""
+TELEGRAM_BOT_TOKEN    = os.getenv("TELEGRAM_BOT_TOKEN")   or ""
+TELEGRAM_CHAT_ID      = os.getenv("TELEGRAM_CHAT_ID")    or ""
 
 # ตรวจสอบ API keys ที่จำเป็น — crash เร็วพร้อมข้อความชัดเจน แทนที่จะ fail ลึกใน code
 _missing = [k for k, v in [
@@ -1655,6 +1657,97 @@ def execute_trade(decision: dict, gold_price: dict, portfolio: dict = None) -> b
         conn.close()
 
 
+def send_telegram_notification(decision: dict, gold_price: dict, session: dict = None):
+    """
+    Sends a trading signal notification to Telegram.
+    """
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+
+    action = decision.get("action", "HOLD").upper()
+    # Don't notify for HOLD unless it's a specific reason (optional, but usually HOLD is noisy)
+    # The user asked for "trading results", which implies BUY/SELL signals.
+    if action == "HOLD":
+        return
+
+    trade_amt = decision.get("trade_amount_thb", 0)
+    sl = decision.get("stop_loss_price", 0)
+    tp = decision.get("take_profit_price", 0)
+    confidence = float(decision.get("confidence_score", 0))
+    reasoning = decision.get("reasoning", "No reasoning provided.")
+    
+    # Gold Price Info
+    price_sell = gold_price.get("sell", 0) if gold_price else 0
+    price_buy = gold_price.get("buy", 0) if gold_price else 0
+    
+    emoji = "🚀" if action == "BUY" else "🔻" if action == "SELL" else "🔔"
+    session_name = session.get("name", "N/A") if session else "N/A"
+    phase = "Alpha" if session and session.get("phase") == "alpha" else "Quota" if session else "N/A"
+
+    message = (
+        f"{emoji} *GOLD TRADING SIGNAL*\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"📌 *Action:* {action}\n"
+        f"💰 *Amount:* {trade_amt:,.0f} THB\n"
+        f"🛑 *Stop Loss:* {sl} USD\n"
+        f"🎯 *Take Profit:* {tp} USD\n"
+        f"📈 *Confidence:* {confidence:.0%}\n"
+        f"⏱ *Session:* {session_name} ({phase})\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🔔 *Gold Price (THB):*\n"
+        f"  • Buy: {price_buy:,.0f}\n"
+        f"  • Sell: {price_sell:,.0f}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"📝 *Reasoning:*\n"
+        f"{reasoning}"
+    )
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": message,
+        "parse_mode": "Markdown"
+    }
+    
+    try:
+        response = requests.post(url, json=payload, timeout=10)
+        if response.status_code == 200:
+            print("[LOG] Telegram notification sent successfully")
+        else:
+            print(f"[ERROR] Failed to send Telegram notification: {response.status_code} - {response.text}")
+    except Exception as e:
+        print(f"[ERROR] Telegram notification error: {e}")
+
+
+def send_telegram_error(error_msg: str):
+    """
+    Sends an error notification to Telegram.
+    """
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+
+    message = (
+        f"❌ *GOLD AGENT ERROR*\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"⚠️ *Message:*\n"
+        f"```{error_msg}```\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+    )
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": message,
+        "parse_mode": "Markdown"
+    }
+    
+    try:
+        requests.post(url, json=payload, timeout=10)
+    except:
+        pass
+
+
 # ==========================================
 # 10. MAIN AGENT RUNNER
 # ==========================================
@@ -1706,6 +1799,7 @@ def run_agent() -> dict:
         price = float(row["Close"])
     except Exception as e:
         print(f"[FATAL] ดึง indicator ล้มเหลว — หยุดทำงาน: {e}")
+        send_telegram_error(f"FETCH INDICATORS FATAL: {e}")
         raise
 
     row_5m = None
@@ -1788,6 +1882,7 @@ def run_agent() -> dict:
     print(sep)
 
     save_trade(decision)
+    send_telegram_notification(decision, gold_thb, session)
     if decision.get("action") in ("BUY", "SELL"):
         execute_trade(decision, gold_thb, portfolio)
     return decision
@@ -1803,4 +1898,5 @@ if __name__ == "__main__":
         print("\n[INFO] Agent stopped by user.")
     except Exception as e:
         print(f"\n[FATAL] Agent crashed: {e}")
+        send_telegram_error(f"AGENT CRASHED: {e}")
         raise
