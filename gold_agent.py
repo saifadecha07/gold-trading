@@ -1,6 +1,12 @@
+import sys
 import pandas as pd
 import json
 import os
+
+if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
+    sys.stdout.reconfigure(encoding="utf-8")
+if sys.stderr.encoding and sys.stderr.encoding.lower() != "utf-8":
+    sys.stderr.reconfigure(encoding="utf-8")
 import re
 import sqlite3
 import requests
@@ -191,12 +197,12 @@ def fetch_current_gold_price() -> dict: ### Checked
             if not items:
                 raise ValueError("Hua Seng Heng API returned empty data")
             # เลือกเฉพาะทอง 96.5% ซึ่งเป็นราคาอ้างอิงของตลาดทองไทย
-            gold = next((i for i in items if "96" in str(i.get("name", ""))), items[0])
-            buy  = gold.get("buy")
-            sell = gold.get("sell")
+            gold = next((i for i in items if "96" in str(i.get("GoldCode", i.get("name", "")))), items[0])
+            buy  = gold.get("Buy") or gold.get("buy")
+            sell = gold.get("Sell") or gold.get("sell")
             if buy is None or sell is None:
                 raise ValueError(f"Hua Seng Heng API: missing buy/sell fields in response: {gold}")
-            buy_f, sell_f = float(buy), float(sell)
+            buy_f, sell_f = float(str(buy).replace(",", "")), float(str(sell).replace(",", ""))
             if buy_f <= 0 or sell_f <= 0:
                 raise ValueError(f"Hua Seng Heng API: invalid price buy={buy_f} sell={sell_f}")
             return {
