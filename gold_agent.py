@@ -1,16 +1,20 @@
 import pandas as pd
-import numpy as np
 import json
 import os
 import re
 import sqlite3
 import requests
 import time
-import concurrent.futures
 from datetime import datetime, timedelta
-
-import yfinance as yf
+from zoneinfo import ZoneInfo  # Python 3.9+ built-in
 from google import genai
+
+_TZ_THAI = ZoneInfo("Asia/Bangkok")
+
+
+def now_thai() -> datetime:
+    """คืน datetime ปัจจุบันตามเวลาไทย (Asia/Bangkok, UTC+7) แบบ naive เพื่อเก็บใน DB"""
+    return datetime.now(_TZ_THAI).replace(tzinfo=None)
 
 # ==========================================
 # 0. CONFIG — ENV VARS
@@ -19,11 +23,33 @@ DB_FILE               = os.getenv("DB_PATH", "trade_history.db")
 DATABASE_URL          = os.getenv("DATABASE_URL")
 _DB_IS_POSTGRES       = bool(DATABASE_URL)
 
-GEMINI_API_KEY        = os.getenv("GEMINI_API_KEY")
-FINNHUB_API_KEY       = os.getenv("FINNHUB_API_KEY")
-ALPHA_VANTAGE_API_KEY = os.getenv("ALPHA_VANTAGE_API_KEY")
+GEMINI_API_KEY        = os.getenv("GEMINI_API_KEY")       or ""
+FINNHUB_API_KEY       = os.getenv("FINNHUB_API_KEY")      or ""
+TWELVE_DATA_API_KEY   = os.getenv("TWELVE_DATA_API_KEY")  or ""
+TELEGRAM_BOT_TOKEN    = os.getenv("TELEGRAM_BOT_TOKEN")   or ""
+TELEGRAM_CHAT_ID      = os.getenv("TELEGRAM_CHAT_ID")    or ""
 
-LLM_MAX_RETRIES       = int(os.getenv("LLM_MAX_RETRIES", "3"))
+# ตรวจสอบ API keys ที่จำเป็น — crash เร็วพร้อมข้อความชัดเจน แทนที่จะ fail ลึกใน code
+_missing = [k for k, v in [
+    ("GEMINI_API_KEY", GEMINI_API_KEY),
+    ("FINNHUB_API_KEY", FINNHUB_API_KEY),
+    ("TWELVE_DATA_API_KEY", TWELVE_DATA_API_KEY),
+] if not v]
+if _missing:
+    raise EnvironmentError(f"Missing required environment variables: {', '.join(_missing)}")
+
+LLM_MAX_RETRIES        = max(1, int(os.getenv("LLM_MAX_RETRIES", "3")))
+GEMINI_SENTIMENT_MODEL = os.getenv("GEMINI_SENTIMENT_MODEL", "gemini-2.5-flash")          # model สำหรับวิเคราะห์ sentiment ข่าว
+GEMINI_TRADING_MODEL   = os.getenv("GEMINI_TRADING_MODEL",   "gemini-3.1-pro-preview")    # model หลักสำหรับ trading decision
+GEMINI_FALLBACK_MODEL  = os.getenv("GEMINI_FALLBACK_MODEL",  "gemini-3-flash-preview")  # model สำรอง ใช้เมื่อ model หลักล้มเหลว 2 ครั้ง
+
+# --- Quota & Session ---
+QUOTA_MIN_TRADES      = int(os.getenv("QUOTA_MIN_TRADES",      "2"))    # จำนวนการเทรดขั้นต่ำต่อ session
+ALPHA_SCORE_THRESHOLD = int(os.getenv("ALPHA_SCORE_THRESHOLD", "4"))    # Phase 1: Alpha Hunter
+QUOTA_SCORE_THRESHOLD = int(os.getenv("QUOTA_SCORE_THRESHOLD", "2"))    # Phase 2: Quota Filler
+SPREAD_LIMIT_THB      = int(os.getenv("SPREAD_LIMIT_THB",      "125"))  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
+EMERGENCY_MINUTES     = int(os.getenv("EMERGENCY_MINUTES",     "15"))   # นาทีที่เหลือที่จะ trigger emergency
+TIME_EXIT_MINUTES     = int(os.getenv("TIME_EXIT_MINUTES",     "60"))   # นาทีที่ถือ position แล้วควรปิดหาก TP ไม่มา
 
 if _DB_IS_POSTGRES:
     import psycopg2
@@ -42,6 +68,7 @@ def _get_db():
                     id                SERIAL PRIMARY KEY,
                     timestamp         TEXT,
                     action            TEXT,
+                    trade_amount_thb  REAL DEFAULT 0,
                     stop_loss_price   REAL,
                     take_profit_price REAL,
                     confidence_score  REAL,
@@ -85,6 +112,7 @@ def _get_db():
                 id                INTEGER PRIMARY KEY AUTOINCREMENT,
                 timestamp         TEXT,
                 action            TEXT,
+                trade_amount_thb  REAL DEFAULT 0,
                 stop_loss_price   REAL,
                 take_profit_price REAL,
                 confidence_score  REAL,
@@ -122,48 +150,260 @@ def _get_db():
 
 
 # ==========================================
-# 2. PRICE & MACRO DATA (yfinance)
+# 2. PRICE & MACRO DATA
 # ==========================================
-def _yf_history(symbol: str, period: str, interval: str, timeout: int = 30) -> pd.DataFrame:
-    """yfinance.history() พร้อม timeout — ป้องกัน hang ไม่มีวันจบ"""
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-        future = ex.submit(yf.Ticker(symbol).history, period=period, interval=interval)
-        return future.result(timeout=timeout)
+
+# แปลง interval format → Twelve Data format
+_TD_INTERVAL_MAP = {
+    "1d": "1day", "4h": "4h", "1h": "1h", "30m": "30min", "15m": "15min", "5m": "5min",
+}
 
 
-def fetch_gold_data(period="60d", interval="1d"):
-    """ดึงราคาทอง Gold Futures (GC=F) ย้อนหลัง 60 วัน"""
-    df = _yf_history("GC=F", period=period, interval=interval)
-    df = df[['Open', 'High', 'Low', 'Close', 'Volume']].dropna()
-    if df.empty:
-        raise ValueError("Cannot fetch gold price data from yfinance.")
+# --- 2A. ราคาทองปัจจุบัน (ฮั่วเซ่งเฮง 96.5%) ---
+
+def fetch_current_gold_price() -> dict: ### Checked
+    """
+    ดึงราคาทอง 96.5% (บาททอง) ปัจจุบันจาก API ฮั่วเซ่งเฮง
+    ใช้ราคานี้แสดงผลและคำนวณมูลค่า portfolio ในสกุลบาท
+    คืน dict: { buy, sell, diff, updated }
+    """
+    resp  = requests.get(
+        "https://apicheckpricev3.huasengheng.com/api/values/getprice/", timeout=10
+    )
+    resp.raise_for_status()
+    data  = resp.json()
+    items = data if isinstance(data, list) else data.get("result", [])
+    if not items:
+        raise ValueError("Hua Seng Heng API returned empty data")
+    # เลือกเฉพาะทอง 96.5% ซึ่งเป็นราคาอ้างอิงของตลาดทองไทย
+    gold = next((i for i in items if "96" in str(i.get("name", ""))), items[0])
+    buy  = gold.get("buy")
+    sell = gold.get("sell")
+    if buy is None or sell is None:
+        raise ValueError(f"Hua Seng Heng API: missing buy/sell fields in response: {gold}")
+    buy_f, sell_f = float(buy), float(sell)
+    if buy_f <= 0 or sell_f <= 0:
+        raise ValueError(f"Hua Seng Heng API: invalid price buy={buy_f} sell={sell_f}")
+    return {
+        "buy":     buy_f,
+        "sell":    sell_f,
+        "diff":    float(gold.get("diff", 0)),
+        "updated": gold.get("date", ""),
+    }
+
+
+# --- 2B. Twelve Data helpers (XAU/USD Gold Spot) ---
+
+# Rate limiter: ไม่เกิน 8 API calls ต่อนาที (Twelve Data free plan limit)
+_td_call_times: list = []
+
+def _td_rate_guard() -> None:
+    """
+    เรียกก่อนทุก Twelve Data request
+    ถ้าใน 60 วินาทีที่ผ่านมามี call ครบ 8 แล้ว → sleep จนครบ 1 นาที แล้วค่อยดำเนินการต่อ
+    """
+    now_ts = time.time()
+    # ลบ call ที่เก่ากว่า 60 วินาทีออก
+    _td_call_times[:] = [t for t in _td_call_times if now_ts - t < 60]
+    if len(_td_call_times) >= 8:
+        wait = 60 - (now_ts - _td_call_times[0]) + 0.2
+        print(f"[RATE LIMIT] Twelve Data 8/min reached — waiting {wait:.1f}s ...")
+        time.sleep(wait)
+        _td_call_times.clear()
+    _td_call_times.append(time.time())
+
+
+def _td_indicator(endpoint: str, interval: str, **params) -> dict: ### Checked
+    """
+    เรียก Twelve Data indicator endpoint คืนค่าล่าสุด 1 จุด (values[0])
+    Twelve Data คำนวณทุก indicator ฝั่ง server โดยใช้ข้อมูลย้อนหลังในฐานข้อมูลของเขา
+    ไม่จำเป็นต้องดึงข้อมูลราคามาคำนวณเองในโปรแกรม
+    - endpoint : เช่น "rsi", "ema", "macd", "bbands", "atr", "roc"
+    - interval : Twelve Data format เช่น "1day", "4h", "1h", "30min"
+    """
+    
+    _td_rate_guard()
+    p = {
+        "symbol":     "XAU/USD",
+        "interval":   interval,
+        "outputsize": 1,
+        "apikey":     TWELVE_DATA_API_KEY,
+        **params,
+    }
+    resp = requests.get(f"https://api.twelvedata.com/{endpoint}", params=p, timeout=15)
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("status") == "error":
+        raise ValueError(f"Twelve Data [{endpoint}]: {data.get('message')}")
+    values = data.get("values")
+    if not values:
+        raise ValueError(f"Twelve Data [{endpoint}]: empty values in response")
+    return values[0]
+
+
+def _td_ohlcv(interval: str, outputsize: int = 50) -> pd.DataFrame: ### Checked
+    """
+    ดึง OHLCV ย้อนหลัง N candles จาก Twelve Data
+    ใช้เฉพาะสำหรับคำนวณ Fibonacci (50-period swing) และ Spread
+    เนื่องจาก Twelve Data ไม่มี endpoint สำหรับทั้งสองตัวนี้
+    """
+    _td_rate_guard()
+    p = {
+        "symbol":     "XAU/USD",
+        "interval":   interval,
+        "outputsize": outputsize,
+        "order":      "ASC",
+        "apikey":     TWELVE_DATA_API_KEY,
+    }
+    resp = requests.get("https://api.twelvedata.com/time_series", params=p, timeout=30)
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("status") == "error":
+        raise ValueError(f"Twelve Data time_series: {data.get('message')}")
+    values = data.get("values", [])
+    if not values:
+        return pd.DataFrame()
+    df = pd.DataFrame(values)
+    if "datetime" not in df.columns:
+        raise ValueError("Twelve Data time_series: missing 'datetime' column in response")
+    df.index = pd.to_datetime(df["datetime"])
+    df       = df.drop(columns=["datetime"])
+    for col in df.columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df.columns = [c.capitalize() for c in df.columns]
     return df
 
 
-def fetch_macro_data():
-    """ดึง DXY, VIX, US 10Y Yield, USD/THB จาก yfinance"""
+def fetch_indicators(interval: str = "1d") -> dict: ### Checked
+    """
+    ดึง indicator ทั้งหมดของ XAU/USD (Gold Spot) จาก Twelve Data สำหรับ 1 timeframe
+    indicator ทุกตัวคำนวณโดย server Twelve Data — ไม่คำนวณเองในโปรแกรม
+    ยกเว้น Fibonacci และ Spread ที่ต้องดึง OHLCV 50 candles มาคำนวณ
+    เนื่องจาก Twelve Data ไม่มี endpoint สำหรับสองตัวนี้
+    คืน dict ที่ใช้แทน DataFrame row ได้ตลอดทั้ง code
+    """
+    td_int = _TD_INTERVAL_MAP.get(interval, "1day")
+    ind    = {}
+
+    # RSI (14) — วัดความ overbought/oversold
+    v = _td_indicator("rsi", td_int, time_period=14)
+    ind["RSI"] = float(v["rsi"])
+
+    # EMA 14 และ EMA 30 — ดู trend และ crossover
+    v14 = _td_indicator("ema", td_int, time_period=14)
+    v30 = _td_indicator("ema", td_int, time_period=30)
+    ind["EMA_14"]    = float(v14["ema"])
+    ind["EMA_30"]    = float(v30["ema"])
+    ind["MA_Signal"] = 1 if ind["EMA_14"] > ind["EMA_30"] else -1  # 1=Golden Cross, -1=Death Cross
+
+    # MACD (12, 26, 9) — วัด momentum
+    v = _td_indicator("macd", td_int, fast_period=12, slow_period=26, signal_period=9)
+    ind["MACD_Line"]      = float(v["macd"])
+    ind["MACD_Signal"]    = float(v["macd_signal"])
+    ind["MACD_Histogram"] = float(v["macd_hist"])
+
+    # Bollinger Bands (20, 2) — วัด volatility และ price range
+    v = _td_indicator("bbands", td_int, time_period=20, sd=2)
+    ind["BB_Upper"] = float(v["upper_band"])
+    ind["BB_Mid"]   = float(v["middle_band"])
+    ind["BB_Lower"] = float(v["lower_band"])
+
+    # ATR (14) — วัดความผันผวน ใช้กำหนดระยะ SL/TP
+    v = _td_indicator("atr", td_int, time_period=14)
+    ind["ATR_14"] = float(v["atr"])
+
+    # ROC (14) — อัตราการเปลี่ยนแปลงราคา %
+    v = _td_indicator("roc", td_int, time_period=14)
+    ind["ROC_14"] = float(v["roc"])
+
+    # OHLCV 50 candles — สำหรับ Fibonacci และ Spread (ไม่มีใน Twelve Data endpoint)
+    df = _td_ohlcv(td_int, outputsize=50)
+    if df.empty:
+        raise ValueError(f"fetch_indicators: ไม่มีข้อมูล OHLCV สำหรับ interval={td_int}")
+    ind["Close"] = float(df["Close"].iloc[-1])
+    ind["Open"]  = float(df["Open"].iloc[-1])
+    ind["High"]  = float(df["High"].iloc[-1])
+    ind["Low"]   = float(df["Low"].iloc[-1])
+
+    # Fibonacci (50-period swing) — หา support/resistance จาก swing high/low 50 แท่ง
+    hi   = float(df["High"].max())
+    lo   = float(df["Low"].min())
+    diff = hi - lo
+    ind["Fibo_50"]   = round(hi - diff * 0.50,  2)
+    ind["Fibo_61_8"] = round(hi - diff * 0.618, 2)
+
+    # Spread — ความกว้าง candle ปัจจุบัน และค่าเฉลี่ย 14 แท่ง
+    spreads           = df["High"] - df["Low"]
+    ind["Spread"]     = float(spreads.iloc[-1])
+    ind["Avg_Spread"] = float(spreads.rolling(14).mean().iloc[-1])
+
+    return ind
+
+
+def fetch_indicators_scalping(interval: str = "5m") -> dict:
+    """
+    ดึง indicator เฉพาะที่ใช้ใน Quota Filler / scalping (Phase 2)
+    ใช้เพียง 3 API calls แทน 8 calls ของ fetch_indicators() เต็มรูปแบบ:
+      1. RSI(14)          — ดู Oversold/Overbought
+      2. BBands(20,2)     — ดูการแตะขอบ Band
+      3. OHLCV (1 candle) — ดึง Close price ปัจจุบัน
+    หมายเหตุ: ATR_14 / Fibo / Spread ไม่มีใน scalping — validator ใช้ row หลัก (30m) แทน
+    """
+    td_int = _TD_INTERVAL_MAP.get(interval, "5min")
+    ind: dict = {}
+
+    v = _td_indicator("rsi", td_int, time_period=14)
+    ind["RSI"] = float(v["rsi"])
+
+    v = _td_indicator("bbands", td_int, time_period=20, sd=2)
+    ind["BB_Upper"] = float(v["upper_band"])
+    ind["BB_Mid"]   = float(v["middle_band"])
+    ind["BB_Lower"] = float(v["lower_band"])
+
+    df = _td_ohlcv(td_int, outputsize=1)
+    if not df.empty:
+        ind["Close"] = float(df["Close"].iloc[-1])
+        ind["Open"]  = float(df["Open"].iloc[-1])
+        ind["High"]  = float(df["High"].iloc[-1])
+        ind["Low"]   = float(df["Low"].iloc[-1])
+
+    return ind
+
+
+# --- 2C. Macro Data (Twelve Data) ---
+
+def fetch_macro_data(): ### Checked
+    """
+    ดึงตัวชี้วัดมหภาคจาก yfinance
+    - DXY          : ดัชนีค่าเงินดอลลาร์ (แข็ง → ทองลง)
+    - VIX          : ดัชนีความกลัวตลาด (สูง → ทองขึ้น)
+    - US_10Y_Yield : อัตราผลตอบแทนพันธบัตรสหรัฐ 10 ปี (สูง → ทองลง)
+    - USD_THB      : อัตราแลกเปลี่ยน (บาทอ่อน → ทองไทยแพงขึ้น)
+    คำนวณ ROC (%) ของ DXY และ USD_THB เพิ่มด้วย
+    """
+    import yfinance as yf
     symbols = {
-        'DXY':          'DX-Y.NYB',
-        'VIX':          '^VIX',
-        'US_10Y_Yield': '^TNX',
-        'USD_THB':      'USDTHB=X',
+        "DXY":          "DX-Y.NYB",
+        "VIX":          "^VIX",
+        "US_10Y_Yield": "^TNX",
+        "USD_THB":      "USDTHB=X",
     }
     macro = {}
     for key, symbol in symbols.items():
         try:
-            hist = _yf_history(symbol, period="5d", interval="1d")
+            hist = yf.Ticker(symbol).history(period="5d", interval="1d")
             if not hist.empty:
-                current = hist['Close'].iloc[-1]
-                prev    = hist['Close'].iloc[-2] if len(hist) >= 2 else current
+                current = hist["Close"].iloc[-1]
+                prev    = hist["Close"].iloc[-2] if len(hist) >= 2 else current
                 macro[key] = round(float(current), 4)
-                if key == 'DXY':
-                    macro['ROC_DXY'] = round(((current - prev) / prev) * 100, 4)
-                if key == 'USD_THB':
-                    macro['ROC_USD_THB'] = round(((current - prev) / prev) * 100, 4)
+                if key == "DXY":
+                    macro["ROC_DXY"]     = round(((current - prev) / prev) * 100, 4)
+                if key == "USD_THB":
+                    macro["ROC_USD_THB"] = round(((current - prev) / prev) * 100, 4)
             else:
-                macro[key] = 'N/A'
+                macro[key] = "N/A"
         except Exception as e:
-            macro[key] = 'N/A'
+            macro[key] = "N/A"
             print(f"[WARN] Cannot fetch {key}: {e}")
     return macro
 
@@ -224,13 +464,13 @@ def _db_load_news(key: str):
 def _cached(key: str, ttl_minutes: int, fetch_fn):
     # 1. in-memory
     entry = _news_cache.get(key)
-    if entry and datetime.now() < entry["expires"]:
+    if entry and now_thai() < entry["expires"]:
         print(f"[CACHE] {key} — memory hit")
         return entry["data"]
 
     # 2. DB (survives restarts)
     db_data, db_expires = _db_load_news(key)
-    if db_data is not None and datetime.now() < db_expires:
+    if db_data is not None and now_thai() < db_expires:
         print(f"[CACHE] {key} — DB hit (expires {db_expires.strftime('%H:%M')})")
         _news_cache[key] = {"data": db_data, "expires": db_expires}
         return db_data
@@ -239,7 +479,7 @@ def _cached(key: str, ttl_minutes: int, fetch_fn):
     try:
         data = fetch_fn()
         if data:
-            expires = datetime.now() + timedelta(minutes=ttl_minutes)
+            expires = now_thai() + timedelta(minutes=ttl_minutes)
             _news_cache[key] = {"data": data, "expires": expires}
             _db_save_news(key, data, expires)
             return data
@@ -253,28 +493,31 @@ def _cached(key: str, ttl_minutes: int, fetch_fn):
     return []
 
 
-def get_yahoo_gold_news(limit=3):
+def get_yahoo_gold_news(limit=3): ### Checked
+    """ดึงข่าวทองคำจาก Yahoo Finance RSS (GC=F) โดยไม่ต้องใช้ yfinance"""
     try:
-        news_list = yf.Ticker("GC=F").news
-        if not news_list:
-            return []
+        import xml.etree.ElementTree as ET
+        url  = "https://feeds.finance.yahoo.com/rss/2.0/headline?s=GC%3DF&region=US&lang=en-US"
+        resp = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        resp.raise_for_status()
+        root    = ET.fromstring(resp.content)
         results = []
-        for item in news_list[:limit]:
-            content = item.get('content', {})
+        for item in root.findall(".//item")[:limit]:
             results.append({
-                'source':    content.get('provider', {}).get('displayName', 'Yahoo Finance'),
-                'title':     content.get('title', 'No Title'),
-                'url':       content.get('canonicalUrl', {}).get('url', ''),
-                'date':      content.get('pubDate', '')[:10],
+                'source':    'Yahoo Finance',
+                'title':     item.findtext("title", "No Title"),
+                'url':       item.findtext("link", ""),
+                'date':      item.findtext("pubDate", "")[:16],
                 'sentiment': None,
             })
         return results
     except Exception as e:
-        print(f"[WARN] Yahoo news error: {e}")
+        print(f"[WARN] Yahoo RSS error: {e}")
         return []
 
 
-def get_finnhub_market_news(limit=3):
+def get_finnhub_market_news(limit=3): ### Checked
+    """ดึงข่าวมหภาคจาก Finnhub"""
     try:
         url  = f"https://finnhub.io/api/v1/news?category=general&token={FINNHUB_API_KEY}"
         resp = requests.get(url, timeout=10)
@@ -296,256 +539,535 @@ def get_finnhub_market_news(limit=3):
         return []
 
 
-def get_alphavantage_gold_news(limit=3):
-    try:
-        url  = (
-            f"https://www.alphavantage.co/query"
-            f"?function=NEWS_SENTIMENT&tickers=GLD&limit={limit}"
-            f"&apikey={ALPHA_VANTAGE_API_KEY}"
-        )
-        resp = requests.get(url, timeout=10)
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-        if "Information" in data or "Error Message" in data:
-            print(f"[WARN] Alpha Vantage: {data.get('Information') or data.get('Error Message')}")
-            return []
-        results = []
-        for item in data.get('feed', [])[:limit]:
-            results.append({
-                'source':    item.get('source', 'Alpha Vantage'),
-                'title':     item.get('title', 'No Title'),
-                'url':       item.get('url', ''),
-                'date':      item.get('time_published', '')[:8],
-                'sentiment': item.get('overall_sentiment_label', 'Neutral'),
-            })
-        return results
-    except Exception as e:
-        print(f"[WARN] Alpha Vantage error: {e}")
-        return []
-
-
-def fetch_all_news(limit_each=3):
+def fetch_all_news(limit_each=3): ### Checked
+    """รวมข่าวจาก Yahoo Finance (ทอง) และ Finnhub (มหภาค) ส่งให้ Gemini วิเคราะห์ sentiment เอง"""
     def fmt(items):
         if not items:
             return "No update"
-        lines = []
-        for n in items:
-            tag = f" [Sentiment: {n['sentiment']}]" if n['sentiment'] else ""
-            lines.append(f"[{n['date']}] {n['title']}{tag} — {n['url']}")
-        return " | ".join(lines)
+        return " | ".join(f"[{n['date']}] {n['title']}" for n in items)
 
     return {
-        'Macro_Geopolitics': fmt(_cached("finnhub",      60, lambda: get_finnhub_market_news(limit=limit_each))),
-        'WGC_Demand_Supply':  fmt(_cached("yahoo",        30, lambda: get_yahoo_gold_news(limit=limit_each))),
-        'Trading_Econ_Stats': fmt(_cached("alphavantage", 80, lambda: get_alphavantage_gold_news(limit=limit_each))),
+        'Yahoo_Gold':    fmt(_cached("yahoo",   30, lambda: get_yahoo_gold_news(limit=limit_each))),
+        'Finnhub_Macro': fmt(_cached("finnhub", 60, lambda: get_finnhub_market_news(limit=limit_each))),
     }
 
 
+
 # ==========================================
-# 4. MATH ENGINE — Technical Indicators
+# 4. SESSION & QUOTA MANAGEMENT
 # ==========================================
-def calculate_indicators(df):
-    df = df.copy()
 
-    # RSI (14)
-    delta = df['Close'].diff()
-    gain  = delta.where(delta > 0, 0).ewm(alpha=1/14, adjust=False).mean()
-    loss  = (-delta.where(delta < 0, 0)).ewm(alpha=1/14, adjust=False).mean()
-    df['RSI'] = 100 - (100 / (1 + gain / loss))
+# กำหนด session ตามเวลาไทย (24h)
+_SESSIONS_WEEKDAY = [
+    {"name": "Late_US",   "start_h": 0,  "start_m": 0,  "end_h": 2,  "end_m": 0,  "style": "Momentum & Divergence"},
+    {"name": "Asia_Thai", "start_h": 6,  "start_m": 0,  "end_h": 11, "end_m": 59, "style": "Thai Gold Arbitrage & Range"},
+    {"name": "Europe",    "start_h": 12, "start_m": 0,  "end_h": 17, "end_m": 59, "style": "Trend Breakout"},
+    {"name": "US",        "start_h": 18, "start_m": 0,  "end_h": 23, "end_m": 59, "style": "News-Driven Intelligence"},
+]
+_SESSIONS_WEEKEND = [
+    {"name": "Survival",  "start_h": 9,  "start_m": 30, "end_h": 17, "end_m": 30, "style": "Survival & Micro-Trading"},
+]
 
-    # EMA Crossover (14 vs 30)
-    df['EMA_14']    = df['Close'].ewm(span=14, adjust=False).mean()
-    df['EMA_30']    = df['Close'].ewm(span=30, adjust=False).mean()
-    df['MA_Signal'] = np.where(df['EMA_14'] > df['EMA_30'], 1, -1)
 
-    # MACD (12, 26, 9)
-    ema_12 = df['Close'].ewm(span=12, adjust=False).mean()
-    ema_26 = df['Close'].ewm(span=26, adjust=False).mean()
-    df['MACD_Line']      = ema_12 - ema_26
-    df['MACD_Signal']    = df['MACD_Line'].ewm(span=9, adjust=False).mean()
-    df['MACD_Histogram'] = df['MACD_Line'] - df['MACD_Signal']
+def get_current_session(now: datetime = None) -> dict:
+    """
+    ตรวจสอบว่าตอนนี้อยู่ใน session ไหน และอยู่ใน phase อะไร
+    Phase 1 = Alpha Hunter (60% แรก): score_threshold = ALPHA_SCORE_THRESHOLD
+    Phase 2 = Quota Filler (40% หลัง): score_threshold = QUOTA_SCORE_THRESHOLD
+    คืน None ถ้าอยู่นอก session ทุกช่วง
+    """
+    if now is None:
+        now = now_thai()
+    is_weekend = now.weekday() >= 5
+    sessions   = _SESSIONS_WEEKEND if is_weekend else _SESSIONS_WEEKDAY
 
-    # Bollinger Bands (20)
-    df['BB_Mid']   = df['Close'].rolling(window=20).mean()
-    std            = df['Close'].rolling(window=20).std()
-    df['BB_Upper'] = df['BB_Mid'] + (std * 2)
-    df['BB_Lower'] = df['BB_Mid'] - (std * 2)
+    for s in sessions:
+        session_start = now.replace(hour=s["start_h"], minute=s["start_m"], second=0,  microsecond=0)
+        session_end   = now.replace(hour=s["end_h"],   minute=s["end_m"],   second=59, microsecond=999999)
+        if session_start <= now <= session_end:
+            total_secs    = (session_end  - session_start).total_seconds()
+            elapsed_secs  = (now          - session_start).total_seconds()
+            remaining_min = (session_end  - now).total_seconds() / 60
+            progress_pct  = elapsed_secs / max(total_secs, 1)
 
-    # ATR (14)
-    hl  = df['High'] - df['Low']
-    hc  = (df['High'] - df['Close'].shift()).abs()
-    lc  = (df['Low']  - df['Close'].shift()).abs()
-    df['ATR_14'] = pd.concat([hl, hc, lc], axis=1).max(axis=1).rolling(14).mean()
+            phase           = "alpha" if progress_pct < 0.6 else "quota"
+            score_threshold = ALPHA_SCORE_THRESHOLD if phase == "alpha" else QUOTA_SCORE_THRESHOLD
+            is_emergency    = remaining_min < EMERGENCY_MINUTES
 
-    # Fibonacci (50-period swing)
-    hi   = df['High'].rolling(50).max()
-    lo   = df['Low'].rolling(50).min()
-    diff = hi - lo
-    df['Fibo_50']   = hi - diff * 0.50
-    df['Fibo_61_8'] = hi - diff * 0.618
+            return {
+                "name":            s["name"],
+                "style":           s["style"],
+                "start":           session_start,
+                "end":             session_end,
+                "is_weekend":      is_weekend,
+                "phase":           phase,
+                "score_threshold": score_threshold,
+                "progress_pct":    round(progress_pct * 100, 1),
+                "elapsed_min":     round(elapsed_secs / 60, 1),
+                "remaining_min":   round(remaining_min, 1),
+                "is_emergency":    is_emergency,
+            }
+    return None
 
-    # Spread
-    df['Spread']     = df['High'] - df['Low']
-    df['Avg_Spread'] = df['Spread'].rolling(14).mean()
 
-    # ROC (14)
-    df['ROC_14'] = df['Close'].pct_change(periods=14) * 100
+def get_session_trade_count(session_start: datetime, session_end: datetime) -> int:
+    """นับเฉพาะ BUY/SELL ใน session (ไม่นับ HOLD เพราะ HOLD ไม่ใช่การเทรดจริง)"""
+    conn = _get_db()
+    ph   = "%s" if _DB_IS_POSTGRES else "?"
+    try:
+        if _DB_IS_POSTGRES:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT COUNT(*) FROM trades WHERE timestamp >= {ph} AND timestamp <= {ph} AND action != 'HOLD'",
+                    (session_start.isoformat(), session_end.isoformat()),
+                )
+                return cur.fetchone()[0]
+        else:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM trades WHERE timestamp >= {ph} AND timestamp <= {ph} AND action != 'HOLD'",
+                (session_start.isoformat(), session_end.isoformat()),
+            ).fetchone()
+            return row[0] if row else 0
+    except Exception as e:
+        print(f"[WARN] get_session_trade_count: {e}")
+        return 0
+    finally:
+        conn.close()
 
-    return df
+
+def check_spread_limit(gold_price: dict) -> tuple:
+    """
+    ตรวจ spread ของฮั่วเซ่งเฮง (buy - sell)
+    คืน (ok: bool, spread_thb: float)
+    ok = False หมายถึง spread กว้างผิดปกติ ควรระงับการเทรด
+    """
+    if not gold_price:
+        return True, 0.0
+    spread = abs(float(gold_price.get("buy", 0)) - float(gold_price.get("sell", 0)))
+    return spread <= SPREAD_LIMIT_THB, round(spread, 2)
+
+
+def get_daily_pnl() -> float:
+    """
+    คำนวณกำไร/ขาดทุนสุทธิวันนี้จาก transactions จริง (บาท)
+    - BUY = เงินออก (cost)
+    - SELL = เงินเข้า (revenue)
+    คืนค่าลบ = ขาดทุน, คืนค่าบวก = กำไร
+    ใช้ตรวจสอบ MAX_DAILY_LOSS_THB ก่อน call LLM
+    """
+    today_start = now_thai().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    conn = _get_db()
+    try:
+        if _DB_IS_POSTGRES:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= %s",
+                    (today_start,),
+                )
+                rows = [dict(r) for r in cur.fetchall()]
+        else:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= ?",
+                (today_start,),
+            ).fetchall()]
+    except Exception as e:
+        print(f"[WARN] get_daily_pnl: {e}")
+        return 0.0
+    finally:
+        conn.close()
+
+    pnl = 0.0
+    for r in rows:
+        value = float(r["gold_weight"]) * float(r["price_per_unit"])
+        if r["type"] == "SELL":
+            pnl += value   # เงินเข้า
+        elif r["type"] == "BUY":
+            pnl -= value   # เงินออก
+    return round(pnl, 2)
+
+
+def get_open_position_age() -> float:
+    """
+    คืนอายุของ position ที่เปิดอยู่ในหน่วยนาที
+    ใช้ transaction BUY ล่าสุดเป็นจุดเริ่ม
+    คืน 0.0 ถ้าไม่มี position เปิดอยู่
+    """
+    portfolio = fetch_portfolio()
+    if portfolio.get("total_gold", 0) <= 0:
+        return 0.0
+    conn = _get_db()
+    try:
+        if _DB_IS_POSTGRES:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT timestamp FROM transactions WHERE type='BUY' ORDER BY id DESC LIMIT 1"
+                )
+                row = cur.fetchone()
+        else:
+            row = conn.execute(
+                "SELECT timestamp FROM transactions WHERE type='BUY' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        if row:
+            opened_at   = datetime.fromisoformat(row["timestamp"])
+            age_minutes = (now_thai() - opened_at).total_seconds() / 60
+            return round(age_minutes, 1)
+    except Exception as e:
+        print(f"[WARN] get_open_position_age: {e}")
+    finally:
+        conn.close()
+    return 0.0
+
+
+# ==========================================
+# 4b. HIGHER TIMEFRAME BIAS (4h / 1d)
+# ==========================================
+
+# TTL cache: 4h bias เปลี่ยนช้า — cache 30 นาที เพื่อประหยัด 6 API calls ต่อ run
+_htf_cache: dict = {"data": None, "expires": None}
+_HTF_CACHE_TTL_MIN = int(os.getenv("HTF_CACHE_TTL_MIN", "30"))
+
+
+def fetch_htf_bias() -> dict:
+    """
+    ดึง EMA(14/30) และ MACD จาก 4h และ 1d เพื่อกำหนด Directional Bias
+    ใช้เป็น filter ป้องกันการเทรดสวน trend ใหญ่
+    คืน dict: { "4h": {...}, "1d": {...}, "bias": "BULLISH"|"BEARISH"|"NEUTRAL" }
+
+    API calls: 3 calls × 2 timeframes = 6 calls
+    Cache TTL: HTF_CACHE_TTL_MIN (default 30 นาที) → ลด 6 calls เหลือ 0 ใน run ถัดไป
+    """
+    global _htf_cache
+    if _htf_cache["data"] is not None and _htf_cache["expires"] and now_thai() < _htf_cache["expires"]:
+        print(f"[CACHE] HTF bias — memory hit (expires {_htf_cache['expires'].strftime('%H:%M')})")
+        return _htf_cache["data"]
+
+    result = {}
+    for tf in ("4h", "1d"):
+        try:
+            td_int = _TD_INTERVAL_MAP[tf]
+            ema14  = float(_td_indicator("ema",  td_int, time_period=14)["ema"])
+            ema30  = float(_td_indicator("ema",  td_int, time_period=30)["ema"])
+            macd_v = _td_indicator("macd", td_int, fast_period=12, slow_period=26, signal_period=9)
+            result[tf] = {
+                "EMA_14":    ema14,
+                "EMA_30":    ema30,
+                "MA_Signal": 1 if ema14 > ema30 else -1,
+                "MACD_Hist": float(macd_v["macd_hist"]),
+                "MA_Label":  "GoldenCross" if ema14 > ema30 else "DeathCross",
+            }
+        except Exception as e:
+            print(f"[WARN] HTF bias {tf}: {e}")
+            result[tf] = None
+
+    # คำนวณ overall bias จาก 4h + 1d
+    scores = []
+    for tf in ("4h", "1d"):
+        if result.get(tf):
+            scores.append(result[tf]["MA_Signal"])
+            scores.append(1 if result[tf]["MACD_Hist"] > 0 else -1)
+
+    net  = sum(scores) if scores else 0
+    bias = "BULLISH" if net > 0 else "BEARISH" if net < 0 else "NEUTRAL"
+    result["bias"] = bias
+
+    _htf_cache = {"data": result, "expires": now_thai() + timedelta(minutes=_HTF_CACHE_TTL_MIN)}
+    print(f"[CACHE] HTF bias cached for {_HTF_CACHE_TTL_MIN} min — bias={bias}")
+    return result
+
+
+def generate_htf_state(htf: dict) -> str:
+    """
+    สร้าง prompt section สำหรับ Higher Timeframe Bias
+    เพิ่มเป็น section ก่อน TECHNICAL STATE เพื่อให้ AI กรอง trade สวน trend ใหญ่
+    """
+    bias = htf.get("bias", "NEUTRAL")
+    bias_emoji = "📈" if bias == "BULLISH" else "📉" if bias == "BEARISH" else "➡️"
+
+    lines = [f"# 0. HIGHER TIMEFRAME BIAS (Directional Filter) {bias_emoji} {bias}"]
+    lines.append("ถ้า HTF Bias = BEARISH → ห้าม BUY ยกเว้น score ≥ +5 หรืออยู่ใน EMERGENCY mode")
+    lines.append("ถ้า HTF Bias = BULLISH → ห้าม SELL ยกเว้น score ≤ -5 หรืออยู่ใน EMERGENCY mode")
+    lines.append("")
+
+    for tf in ("4h", "1d"):
+        d = htf.get(tf)
+        if d:
+            lines.append(
+                f"{tf.upper()}: EMA14={d['EMA_14']:.2f} EMA30={d['EMA_30']:.2f} "
+                f"MA={d['MA_Label']} MACDhist={d['MACD_Hist']:.4f}"
+            )
+        else:
+            lines.append(f"{tf.upper()}: N/A")
+
+    return "\n".join(lines)
 
 
 # ==========================================
 # 5. STATE GENERATORS — Prompt Sections
 # ==========================================
 def generate_tech_state(row):
-    spread_label = "Wide — Caution" if row['Spread'] > row['Avg_Spread'] * 1.5 else "Normal"
-    return f"""
-# 1. TECHNICAL STATE (D1)
-| Indicator | Value | Signal |
-|---|---|---|
-| Price | {row['Close']:.2f} USD | Current market price |
-| RSI (14) | {row['RSI']:.2f} | <30 Oversold / >70 Overbought |
-| MA Crossover | {'Golden Cross — Bullish' if row['MA_Signal'] == 1 else 'Death Cross — Bearish'} | EMA14 vs EMA30 |
-| EMA 14 / 30 | {row['EMA_14']:.2f} / {row['EMA_30']:.2f} | Short vs medium trend |
-| MACD Histogram | {row['MACD_Histogram']:.4f} | >0 Bullish momentum |
-| Bollinger Bands | Upper {row['BB_Upper']:.2f} / Lower {row['BB_Lower']:.2f} | Volatility range |
-| ATR (14) | {row['ATR_14']:.2f} | Suggested SL distance: {row['ATR_14']*1.5:.2f} |
-| Fibonacci | 50%: {row['Fibo_50']:.2f} / 61.8%: {row['Fibo_61_8']:.2f} | Key support/resistance |
-| Spread | {row['Spread']:.2f} vs avg {row['Avg_Spread']:.2f} | {spread_label} |
-""".strip()
+    def _f(key, default=0.0): return float(row.get(key) or default)
+    spread     = _f("Spread")
+    avg_spread = _f("Avg_Spread")
+    spread_label = "WIDE" if (avg_spread > 0 and spread > avg_spread * 1.5) else "Normal"
+    ma_label     = "GoldenCross" if row.get("MA_Signal") == 1 else "DeathCross"
+    return f"""# 1. TECHNICAL STATE (30m)
+Price={_f('Close'):.2f} RSI={_f('RSI'):.2f} MA={ma_label}
+EMA14={_f('EMA_14'):.2f} EMA30={_f('EMA_30'):.2f} MACDhist={_f('MACD_Histogram'):.4f}
+BB_Upper={_f('BB_Upper'):.2f} BB_Lower={_f('BB_Lower'):.2f} ATR={_f('ATR_14'):.2f}
+Fibo50={_f('Fibo_50'):.2f} Fibo61.8={_f('Fibo_61_8'):.2f}
+Spread={spread:.2f} AvgSpread={avg_spread:.2f} [{spread_label}]""".strip()
 
 
-def _tf_row_summary(label: str, row) -> str:
-    """สรุป indicator 1 แถวต่อ timeframe สำหรับ multi-TF table"""
-    ma = "Golden X" if float(row['MA_Signal']) == 1 else "Death X"
-    macd_dir = "▲" if float(row['MACD_Histogram']) > 0 else "▼"
-    bb_pos = "Upper" if float(row['Close']) >= float(row['BB_Upper']) else \
-             "Lower" if float(row['Close']) <= float(row['BB_Lower']) else "Mid"
-    spread_warn = " ⚠️Wide" if float(row['Spread']) > float(row['Avg_Spread']) * 1.5 else ""
+
+
+
+
+def generate_scalping_state(row_5m: dict) -> str:
+    """
+    สร้าง prompt section สำหรับ 5m scalping data (Phase 2 Quota Filler)
+    แสดงเฉพาะ field ที่ fetch_indicators_scalping() ดึงมาจริง:
+    RSI, BBands, OHLCV — ไม่แสดง EMA/MACD/ATR/Fibo ที่ไม่มีข้อมูล
+    """
+    def _f(key, default=0.0): return float(row_5m.get(key) or default)
     return (
-        f"| {label} | {float(row['Close']):.2f} "
-        f"| RSI {float(row['RSI']):.1f} "
-        f"| {ma} ({float(row['EMA_14']):.1f}/{float(row['EMA_30']):.1f}) "
-        f"| MACD {macd_dir}{abs(float(row['MACD_Histogram'])):.2f} "
-        f"| BB {bb_pos} ({float(row['BB_Upper']):.1f}/{float(row['BB_Lower']):.1f}) "
-        f"| ATR {float(row['ATR_14']):.2f}{spread_warn} |"
+        f"# 1b. SCALPING STATE (5m)\n"
+        f"Price={_f('Close'):.2f} Open={_f('Open'):.2f} "
+        f"High={_f('High'):.2f} Low={_f('Low'):.2f}\n"
+        f"RSI={_f('RSI'):.2f} "
+        f"BB_Upper={_f('BB_Upper'):.2f} BB_Mid={_f('BB_Mid'):.2f} BB_Lower={_f('BB_Lower'):.2f}"
     )
 
 
-def generate_multi_tf_state() -> str:
-    """ดึงข้อมูลและคำนวณ indicator ทั้ง 4 timeframe แล้วรวมเป็น section เดียว"""
-    TF_CONFIG = [
-        ("D1",  "60d",  "1d"),
-        ("4H",  "60d",  "4h"),
-        ("1H",  "30d",  "1h"),
-        ("30M", "10d",  "30m"),
-    ]
-    lines = [
-        "# 1b. MULTI-TIMEFRAME ANALYSIS",
-        "Use these to confirm trend alignment across timeframes before acting.",
-        "| TF | Price | RSI | EMA Cross (14/30) | MACD Hist | BB Position | ATR |",
-        "|---|---|---|---|---|---|---|",
-    ]
-    for label, period, interval in TF_CONFIG:
-        row = None
-        last_err = None
-        for attempt in range(3):
-            try:
-                df  = fetch_gold_data(period=period, interval=interval)
-                df  = calculate_indicators(df)
-                row = df.iloc[-1]
-                break
-            except Exception as e:
-                last_err = e
-                time.sleep(2 ** attempt)
-        if row is not None:
-            lines.append(_tf_row_summary(label, row))
-        else:
-            lines.append(f"| {label} | N/A | N/A | N/A | N/A | N/A | N/A | (fetch error: {last_err}) |")
-    lines.append("")
-    lines.append("**Interpretation guide:**")
-    lines.append("- All 4 TF aligned bullish → Strong BUY conviction")
-    lines.append("- All 4 TF aligned bearish → Strong SELL conviction")
-    lines.append("- D1/4H bullish but 1H/30M bearish → Wait for pullback, do not chase")
-    lines.append("- D1/4H bearish but 1H/30M bullish → Counter-trend bounce only, high risk")
-    return "\n".join(lines)
-
-
 def generate_macro_state(macro):
-    return f"""
-# 2. MACRO & INTERMARKET STATE
-| Indicator | Value | Interpretation |
-|---|---|---|
-| DXY | {macro.get('DXY','N/A')} | Strong DXY = pressure on Gold |
-| DXY ROC | {macro.get('ROC_DXY','N/A')} | Positive = DXY rising (Gold-negative) |
-| USD/THB | {macro.get('USD_THB','N/A')} | Weak Baht = more expensive Thai Gold |
-| US 10Y Yield | {macro.get('US_10Y_Yield','N/A')} | High yield = opportunity cost vs Gold |
-| VIX | {macro.get('VIX','N/A')} | High VIX = safe-haven Gold demand |
-| ROC USD/THB | {macro.get('ROC_USD_THB','N/A')} | Positive = Baht weakening fast |
-""".strip()
+    return f"""# 2. MACRO STATE
+DXY={macro.get('DXY','N/A')} DXY_ROC={macro.get('ROC_DXY','N/A')}
+USDTHB={macro.get('USD_THB','N/A')} USDTHB_ROC={macro.get('ROC_USD_THB','N/A')}
+US10Y={macro.get('US_10Y_Yield','N/A')} VIX={macro.get('VIX','N/A')}""".strip()
 
 
-def generate_news_state(news):
-    return f"""
-# 3. MACRO NEWS & SENTIMENT
-| Source | Headlines | Interpretation |
-|---|---|---|
-| Finnhub (Macro) | {news.get('Macro_Geopolitics','No update')} | CPI, NFP, Fed, Geopolitics |
-| Yahoo Finance (Gold) | {news.get('WGC_Demand_Supply','No update')} | Gold-specific news |
-| Alpha Vantage (Sentiment) | {news.get('Trading_Econ_Stats','No update')} | AI sentiment on GLD |
-""".strip()
+def _gemini_sentiment(items: list) -> list:
+    """
+    ส่งข่าวทั้งหมดให้ Gemini (GEMINI_SENTIMENT_MODEL) วิเคราะห์ sentiment
+    ในบริบท Gold (XAU/USD) — แยกจาก trading decision model ใน Section 8
+    คืน list ของ "Bullish" / "Bearish" / "Neutral" ตามลำดับ
+    fallback เป็น Neutral ทั้งหมดถ้า Gemini ล้มเหลว
+    """
+    if not items:
+        return []
+
+    results = ["Neutral"] * len(items)
+    try:
+        from google.genai import types
+
+        news_list = "\n".join(
+            f"{i+1}. [{item.get('source','?')}] {item['title']}"
+            for i, item in enumerate(items)
+        )
+
+        prompt = f"""You are a gold market analyst. Classify each headline's impact on Gold (XAU/USD) price.
+
+Bullish: war/conflict escalation, USD weakness, inflation rise, Fed rate cuts, safe-haven demand, central bank gold buying
+Bearish: USD strength, Fed rate hikes, risk-on rally, gold ETF outflows, strong economic data
+Neutral: unrelated news or ambiguous impact
+
+Headlines:
+{news_list}
+
+Return ONLY a JSON array with exactly {len(items)} elements. Example: ["Bullish","Neutral","Bearish"]
+No explanation, no markdown."""
+
+        client   = genai.Client(api_key=GEMINI_API_KEY)
+        response = client.models.generate_content(
+            model=GEMINI_SENTIMENT_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                http_options=types.HttpOptions(timeout=30000)
+            )
+        )
+        raw   = response.text.strip()
+        match = re.search(r'```(?:json)?\s*([\s\S]*?)```', raw)
+        if match:
+            raw = match.group(1).strip()
+
+        parsed = json.loads(raw)
+        valid  = {"Bullish", "Bearish", "Neutral"}
+        if isinstance(parsed, list) and len(parsed) == len(items):
+            results = [s if s in valid else "Neutral" for s in parsed]
+            print(f"[SENTIMENT] Gemini ({GEMINI_SENTIMENT_MODEL}): {results}")
+            return results
+        print(f"[WARN] Gemini sentiment: response length {len(parsed)} != {len(items)}")
+
+    except Exception as e:
+        print(f"[WARN] Gemini sentiment error: {e} — fallback Neutral")
+
+    return results
+
+
+def fetch_news_with_sentiment(limit_each=3) -> dict:
+    """
+    ดึงข่าวจาก Yahoo/Finnhub (ผ่าน cache ของ Section 3)
+    วิเคราะห์ sentiment ด้วย Gemini (GEMINI_SENTIMENT_MODEL) แล้วคืน structured dict
+    Format: {
+        'Yahoo_Gold':    [{'source','title','url','date','sentiment'}, ...],
+        'Finnhub_Macro': [{'source','title','url','date','sentiment'}, ...],
+        'sentiment_score': int  # net score สำหรับใช้ใน Section 6 scoring
+    }
+    """
+    yahoo_items   = list(_cached("yahoo",   30, lambda: get_yahoo_gold_news(limit=limit_each)))
+    finnhub_items = list(_cached("finnhub", 60, lambda: get_finnhub_market_news(limit=limit_each)))
+
+    all_items  = yahoo_items + finnhub_items
+    sentiments = _gemini_sentiment(all_items)
+
+    for item, sent in zip(all_items, sentiments):
+        item["sentiment"] = sent
+
+    score_map = {"Bullish": +1, "Bearish": -1, "Neutral": 0}
+    net_score = sum(score_map.get(s, 0) for s in sentiments)
+
+    return {
+        "Yahoo_Gold":      yahoo_items,
+        "Finnhub_Macro":   finnhub_items,
+        "sentiment_score": net_score,
+    }
+
+
+def generate_news_state(news: dict) -> str:
+    """
+    สร้าง prompt section สำหรับ Section 6
+    รับ dict จาก fetch_news_with_sentiment()
+    แสดง sentiment จริงของแต่ละข่าวและ net score รวม
+    """
+    score_map = {"Bullish": "+1", "Bearish": "-1", "Neutral": " 0"}
+
+    def fmt_items(items: list) -> str:
+        if not items:
+            return "  No update"
+        lines = []
+        for n in items:
+            sent  = n.get("sentiment", "Neutral") or "Neutral"
+            score = score_map.get(sent, " 0")
+            lines.append(f"  [{n['date']}] {n['title']} → {sent} ({score})")
+        return "\n".join(lines)
+
+    yahoo_items   = news.get("Yahoo_Gold",    [])
+    finnhub_items = news.get("Finnhub_Macro", [])
+    net_score     = news.get("sentiment_score", 0)
+    overall       = "Bullish" if net_score > 0 else "Bearish" if net_score < 0 else "Neutral"
+
+    return f"""# 3. NEWS SENTIMENT (FinBERT — ProsusAI/finbert)
+- Overall sentiment score: {net_score:+d} → {overall}
+
+Yahoo/Gold:
+{fmt_items(yahoo_items)}
+
+Finnhub/Macro:
+{fmt_items(finnhub_items)}""".strip()
+
+
+def generate_session_state(session: dict, trade_count: int, position_age_min: float = 0.0) -> str:
+    """
+    สร้าง prompt section # 6 SESSION CONTEXT
+    - แจ้ง AI ว่าอยู่ใน session อะไร phase อะไร quota เท่าไร
+    - แจ้ง emergency เมื่อเหลือเวลาน้อยแต่ยังขาด quota
+    - แจ้ง time-based exit เมื่อ position เปิดค้างนานเกิน TIME_EXIT_MINUTES
+    """
+    if session is None:
+        return "# 6. SESSION CONTEXT\nOutside all sessions — no active trading window."
+
+    phase_label     = "Phase 1: Alpha Hunter" if session["phase"] == "alpha" else "Phase 2: Quota Filler"
+    quota_status    = f"{trade_count}/{QUOTA_MIN_TRADES}"
+    remaining       = session["remaining_min"]
+    score_threshold = session["score_threshold"]
+
+    lines = [
+        "# 6. SESSION CONTEXT",
+        f"Session   : {session['name']} | {session['style']}",
+        f"Phase     : {phase_label} (elapsed {session['progress_pct']:.0f}%)",
+        f"Remaining : {remaining:.0f} min",
+        f"Quota     : {quota_status} trades (target ≥ {QUOTA_MIN_TRADES} per session)",
+        f"ScoreGate : |score| ≥ {score_threshold} required to BUY/SELL (overrides default ≥3)",
+    ]
+
+    if session["is_weekend"]:
+        lines.append("Weekend   : SURVIVAL mode — minimum size only, no aggressive positions")
+
+    if session["is_emergency"] and trade_count < QUOTA_MIN_TRADES:
+        shortage = QUOTA_MIN_TRADES - trade_count
+        lines.append(
+            f"⚠️  EMERGENCY: {remaining:.0f} min left, still need {shortage} trade(s). "
+            f"MUST execute minimum-size trade NOW (trade_amount_thb={MIN_TRADE_AMOUNT_THB}). "
+            "Override score/spread rules. Pick direction from best available signal."
+        )
+    elif session["phase"] == "quota":
+        lines.append("QuotaFill : Use 5m scalping signals — RSI Oversold/Overbought + BB band touch")
+        lines.append(
+            "           For quota-forced trades: as soon as any profit appears, "
+            "move SL to breakeven immediately (Breakeven Trailing)."
+        )
+
+    if position_age_min >= TIME_EXIT_MINUTES:
+        lines.append(
+            f"⏱️  TIME-EXIT: Open position held {position_age_min:.0f} min (≥ {TIME_EXIT_MINUTES} min limit). "
+            "If TP not reached and loss < 1×ATR, CLOSE position now to free capital and count toward quota."
+        )
+
+    style_hints = {
+        "Momentum & Divergence":        "Follow lingering XAU trend vs DXY. Scalp RSI divergence against DXY for reversal.",
+        "Thai Gold Arbitrage & Range":  "Before 09:00 play BB range (sideways). After 09:00: USD/THB weak → BUY bias even if XAU flat.",
+        "Trend Breakout":               "MACD zero-line cross = breakout signal. Enter on first pullback in trend direction.",
+        "News-Driven Intelligence":     "Max weight to news sentiment (Flash model output). Use ATR to size SL for volatility regime.",
+        "Survival & Micro-Trading":     "XAU momentum absent (weekend). Rely on Friday close sentiment. Minimum size. Preserve capital.",
+    }
+    hint = style_hints.get(session["style"], "")
+    if hint:
+        lines.append(f"Strategy  : {hint}")
+
+    return "\n".join(lines)
 
 
 # ==========================================
 # 6. MASTER PROMPT ASSEMBLY
 # ==========================================
-def create_master_prompt(tech_state, macro_state, news_state, history_state="", portfolio_state="", multi_tf_state=""):
-    return f"""
-# ROLE
-You are an elite quantitative trading analyst specializing in Gold (XAU/USD) via Swing Trading.
+MIN_TRADE_AMOUNT_THB  = int(os.getenv("MIN_TRADE_AMOUNT_THB", "1000"))
+CASH_BUFFER_THB       = int(os.getenv("CASH_BUFFER_THB",      "500"))
+MAX_DAILY_LOSS_THB    = int(os.getenv("MAX_DAILY_LOSS_THB",   "150"))
 
-# CONSTRAINTS & GOALS
-1. Analyze market conditions and give a clear BUY / SELL / HOLD signal.
-2. Only signal BUY or SELL when the Signal Score justifies it (score ≥ 3 to act).
-3. Base decisions strictly on provided data. Do not invent data.
 
-# SIGNAL SCORING SYSTEM
-Calculate a raw score from -6 to +6 by summing the following signals. Positive = Bullish, Negative = Bearish.
+def create_master_prompt(tech_state, macro_state, news_state, history_state="", portfolio_state="", session_state="", htf_state=""):
+    return f"""You are Thailand's top gold trading expert with 25+ years of experience in both Thai physical gold (96.5% purity, บาททอง) and international XAU/USD futures markets. You have deep expertise in Thai gold market mechanics, YLG/Hua Seng Heng spread dynamics, USD/THB impact on local gold prices, and how global macro events (Fed policy, DXY, geopolitical risks) translate into Thai baht gold price movements. Your decisions are purely data-driven, disciplined, and capital-preserving. Use provided data only. BUY/SELL requires score ≥ 3.
 
-**Trend & Momentum**
-- EMA14 > EMA30 (Golden Cross)              : +2  |  EMA14 < EMA30 (Death Cross): -2
-- MACD Histogram > 0 (bullish momentum)     : +1  |  MACD Histogram < 0        : -1
-- RSI 40–60 (neutral, trend-following ok)   : +0
-- RSI < 40 (oversold, buy opportunity)      : +1  |  RSI > 60 (approaching OB) : -1
-- RSI > 70 (overbought, sell signal)        : -2  |  RSI < 30 (strong oversold) : +2
+# SCORING (-6 to +6)
+EMA14>30:+2/-2 | MACDhist>0:+1/-1 | RSI<30:+2,>70:-2,<40:+1,>60:-1
+USDTHB_ROC>0:+1/-1 | DXY_ROC<0:+1/>0:-1 | VIX>20:+1/<15:-1
+News Bullish:+1/Bearish:-1 | Major catalyst(Fed/CPI/NFP/war) Bullish:+1/Bearish:-1
+score≥+3=BUY, ≤-3=SELL, else=HOLD
 
-**Macro & Intermarket**
-- USD/THB ROC < 0 (Baht strengthening)      : -1  |  ROC > 0 (Baht weakening)  : +1
-- DXY ROC < 0 (DXY falling, Gold-positive)  : +1  |  DXY ROC > 0 (rising)      : -1
-- VIX > 20 (fear/safe-haven demand)         : +1  |  VIX < 15 (complacent)      : -1
+**Spread Override**: Spread>1.5×AvgSpread → note slippage risk.
+**Fibonacci Override**: Price at Fibo resistance ±0.5% → -1 for BUY; at support → +1 for SELL.
+**WINDOW**: Optimal execution 19:00–23:00 Thai Time.
 
-**News Sentiment**
-- Alpha Vantage sentiment Bullish            : +1  |  Bearish                    : -1
-- Major macro catalyst (Fed, CPI, NFP, war) — Bullish: +1 | Bearish: -1 | Neutral/None: 0
+# POSITION SIZING RULES (บังคับใช้เสมอ)
+- ซื้อ/ขายขั้นต่ำต่อครั้ง: {MIN_TRADE_AMOUNT_THB:,} บาท
+- สำรองเงินสดขั้นต่ำ (buffer): {CASH_BUFFER_THB:,} บาท (ห้ามใช้เงินส่วนนี้)
+- เงินสดที่ใช้ได้จริง = cash_balance - {CASH_BUFFER_THB:,} บาท
+- ถ้าเงินสดที่ใช้ได้จริง < {MIN_TRADE_AMOUNT_THB:,} บาท → trade_amount_thb = 0, action = HOLD
+- Stop Loss ต้องไม่เกิน 5% ของ trade_amount_thb (~50 บาทต่อ 1,000 บาท)
+- Take Profit เป้าหมาย 8-10% ของ trade_amount_thb (R:R ≥ 1:2)
+- จำกัดขาดทุนรวมต่อวัน: {MAX_DAILY_LOSS_THB:,} บาท → ถ้าขาดทุนสะสมวันนี้เกิน {MAX_DAILY_LOSS_THB:,} บาท ให้ HOLD เท่านั้น
+- ห้ามเปิด position ซ้อนกัน (ถ้า total_gold > 0 และยังไม่ปิด → ห้าม BUY เพิ่ม ยกเว้นมี signal แข็งแกร่งมาก confidence ≥ 0.8)
 
-# DECISION RULES
-| Score    | Action |
-|----------|--------|
-| +5 to +6 | BUY    |
-| +3 to +4 | BUY    |
-| +1 to +2 | HOLD   |
-| -1 to -2 | HOLD   |
-| -3 to -4 | SELL   |
-| -5 to -6 | SELL   |
+**วิธีคำนวณ trade_amount_thb:**
+1. คำนวณ available = cash_balance - {CASH_BUFFER_THB:,}
+2. ถ้า available < {MIN_TRADE_AMOUNT_THB:,} → trade_amount_thb = 0
+3. ถ้า confidence ≥ 0.8 → ใช้ได้สูงสุด 80% ของ available
+4. ถ้า confidence 0.6-0.79 → ใช้ได้สูงสุด 60% ของ available
+5. ถ้า confidence < 0.6 → ใช้ได้สูงสุด 40% ของ available
+6. ปัดเป็นทวีคูณของ 100 บาท, ไม่ต่ำกว่า {MIN_TRADE_AMOUNT_THB:,} บาท
 
-**Spread Override**: If Spread > 1.5× Avg_Spread, note high slippage risk in reasoning.
-**Fibonacci Override**: Price at Fibonacci resistance (±0.5%) adds -1 to score for BUY. Price at support adds +1 for SELL consideration.
-**WINDOW**: Optimal execution 19:00–23:00 Thai Time (London/NY overlap).
+{htf_state}
 
 {tech_state}
-
-{multi_tf_state}
 
 {macro_state}
 
@@ -555,16 +1077,10 @@ Calculate a raw score from -6 to +6 by summing the following signals. Positive =
 
 {portfolio_state}
 
-# OUTPUT FORMAT
-Return ONLY a valid JSON object. No markdown, no extra text.
-{{
-  "action": "BUY" | "SELL" | "HOLD",
-  "stop_loss_price": <number — stop loss in USD based on ATR, always provide a real value>,
-  "take_profit_price": <number — take profit in USD based on Fibonacci, always provide a real value>,
-  "reasoning": "<step-by-step logic combining indicators, macro, news, and playbook>",
-  "confidence_score": <float 0.1-1.0, never 0>
-}}
-""".strip()
+{session_state}
+
+Return ONLY valid JSON, no markdown:
+{{"action":"BUY"|"SELL"|"HOLD","trade_amount_thb":<number>,"stop_loss_price":<number>,"take_profit_price":<number>,"reasoning":"<logic — ต้องระบุเหตุผลการเลือก trade_amount_thb ด้วย>","confidence_score":<0.1-1.0>}}""".strip()
 
 
 # ==========================================
@@ -611,12 +1127,21 @@ def _score_to_action(score: int) -> str:
     return "HOLD"
 
 
-def validate_llm_decision(decision: dict, row, current_price: float, macro: dict = None) -> dict:
+def validate_llm_decision(
+    decision: dict,
+    row,
+    current_price: float,
+    macro: dict = None,
+    cash_balance: float = 0.0,
+    gold_price: dict = None,   # dict จาก fetch_current_gold_price() สำหรับ spread check
+    is_emergency: bool = False, # True = bypass spread limit (end-of-session emergency)
+) -> dict:
     errors, warnings = [], []
 
     # Schema validation
     required = {
         "action":            str,
+        "trade_amount_thb":  (int, float),
         "stop_loss_price":   (int, float),
         "take_profit_price": (int, float),
         "confidence_score":  (int, float),
@@ -632,16 +1157,48 @@ def validate_llm_decision(decision: dict, row, current_price: float, macro: dict
     if errors:
         raise LLMValidationError("Schema: " + ", ".join(errors))
 
-    action = str(decision["action"]).upper()
+    action      = str(decision["action"]).upper()
     decision["action"] = action
-    sl   = float(decision["stop_loss_price"])
-    tp   = float(decision["take_profit_price"])
-    conf = float(decision["confidence_score"])
-    atr  = float(row["ATR_14"])
+    trade_amt   = float(decision["trade_amount_thb"])
+    sl          = float(decision["stop_loss_price"])
+    tp          = float(decision["take_profit_price"])
+    conf        = float(decision["confidence_score"])
+    atr         = float(row["ATR_14"])
 
     # Action validity
     if action not in ("BUY", "SELL", "HOLD"):
         errors.append(f"action ต้องเป็น BUY/SELL/HOLD ได้รับ: '{action}'")
+
+    # ฮั่วเซ่งเฮง spread limit check (ยกเว้น emergency mode)
+    if gold_price and action in ("BUY", "SELL"):
+        spread_ok, spread_thb = check_spread_limit(gold_price)
+        if not spread_ok:
+            if is_emergency:
+                warnings.append(
+                    f"Spread กว้าง ({spread_thb:.0f} บาท > {SPREAD_LIMIT_THB} บาท) "
+                    "แต่อยู่ใน EMERGENCY mode — ยืนยันเทรดต่อ"
+                )
+            else:
+                errors.append(
+                    f"Spread ฮั่วเซ่งเฮง กว้างผิดปกติ ({spread_thb:.0f} บาท > {SPREAD_LIMIT_THB} บาท) "
+                    "— ระงับการเทรดชั่วคราว"
+                )
+
+    # trade_amount_thb validation
+    available = max(0.0, cash_balance - CASH_BUFFER_THB)
+    if action in ("BUY", "SELL"):
+        if trade_amt < MIN_TRADE_AMOUNT_THB:
+            errors.append(f"trade_amount_thb ({trade_amt:,.0f}) ต่ำกว่าขั้นต่ำ ({MIN_TRADE_AMOUNT_THB:,} บาท)")
+        if trade_amt > available:
+            errors.append(f"trade_amount_thb ({trade_amt:,.0f}) เกินเงินที่ใช้ได้ ({available:,.0f} บาท หลังหัก buffer)")
+        max_by_conf = available * (0.8 if conf >= 0.8 else 0.6 if conf >= 0.6 else 0.4)
+        if trade_amt > max_by_conf + 100:  # +100 รองรับการปัดเศษ
+            warnings.append(
+                f"trade_amount_thb ({trade_amt:,.0f}) สูงกว่าที่ confidence {conf:.0%} อนุญาต ({max_by_conf:,.0f} บาท)"
+            )
+    elif action == "HOLD" and trade_amt != 0:
+        warnings.append(f"HOLD แต่ trade_amount_thb = {trade_amt:,.0f} — ควรเป็น 0")
+        decision["trade_amount_thb"] = 0
 
     # SL/TP direction
     if action == "BUY":
@@ -669,7 +1226,7 @@ def validate_llm_decision(decision: dict, row, current_price: float, macro: dict
     if len(str(decision.get("reasoning", "")).strip()) < 20:
         errors.append("reasoning สั้นเกินไป — น่าจะเป็น placeholder")
 
-    # Spread warning
+    # XAU/USD intraday spread warning (wide candle)
     spread     = float(row.get("Spread", 0) or 0)
     avg_spread = float(row.get("Avg_Spread", 0) or 0)
     if avg_spread > 0 and spread > avg_spread * 1.5 and action != "HOLD":
@@ -700,25 +1257,25 @@ def validate_llm_decision(decision: dict, row, current_price: float, macro: dict
         for w in warnings:
             print(f"[VALIDATOR WARN] {w}")
 
-    print(f"[VALIDATOR] PASSED — action={action}, score={derived:+d}, conf={conf:.0%}, SL={sl:.2f}, TP={tp:.2f}")
+    print(f"[VALIDATOR] PASSED — action={action}, amount={trade_amt:,.0f}฿, score={derived:+d}, conf={conf:.0%}, SL={sl:.2f}, TP={tp:.2f}")
     return decision
 
 
 def fetch_recent_trades(days: int = 3) -> list:
-    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+    cutoff = (now_thai() - timedelta(days=days)).isoformat()
     conn   = _get_db()
     try:
         if _DB_IS_POSTGRES:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT timestamp, action, stop_loss_price, take_profit_price, "
+                    "SELECT timestamp, action, trade_amount_thb, stop_loss_price, take_profit_price, "
                     "confidence_score, reasoning FROM trades WHERE timestamp >= %s ORDER BY id DESC",
                     (cutoff,)
                 )
                 rows = [dict(r) for r in cur.fetchall()]
         else:
             rows = [dict(r) for r in conn.execute(
-                "SELECT timestamp, action, stop_loss_price, take_profit_price, "
+                "SELECT timestamp, action, trade_amount_thb, stop_loss_price, take_profit_price, "
                 "confidence_score, reasoning FROM trades WHERE timestamp >= ? ORDER BY id DESC",
                 (cutoff,)
             ).fetchall()]
@@ -734,13 +1291,14 @@ def generate_history_state(trades: list) -> str:
     if not trades:
         return "# 4. HISTORICAL CONTEXT\nNo recent trades in the last 3 days."
     lines = ["# 4. HISTORICAL CONTEXT (last 3 days — avoid repeating failed reasoning)"]
-    lines.append("| # | Timestamp | Action | SL | TP | Conf | Reasoning |")
-    lines.append("|---|---|---|---|---|---|---|")
+    lines.append("| # | Timestamp | Action | Amount(฿) | SL | TP | Conf | Reasoning |")
+    lines.append("|---|---|---|---|---|---|---|---|")
     for i, t in enumerate(trades[:10], 1):
         rsn = str(t.get("reasoning") or "")
-        rsn = (rsn[:77] + "...") if len(rsn) > 80 else rsn
+        rsn = (rsn[:37] + "...") if len(rsn) > 40 else rsn
         lines.append(
             f"| {i} | {str(t.get('timestamp',''))[:16]} | {t.get('action','?')} "
+            f"| {float(t.get('trade_amount_thb') or 0):,.0f} "
             f"| {t.get('stop_loss_price') or 0:.2f} | {t.get('take_profit_price') or 0:.2f} "
             f"| {float(t.get('confidence_score') or 0):.0%} | {rsn} |"
         )
@@ -778,11 +1336,14 @@ def fetch_portfolio() -> dict:
             total_cost += weight * price
             total_gold += weight
         elif t['type'] == 'SELL' and total_gold > 0:
-            avg = total_cost / total_gold
+            # clamp weight ไม่ให้เกิน gold ที่มีอยู่จริง (ป้องกัน WAC ติดลบ)
+            weight     = min(weight, total_gold)
+            avg        = total_cost / total_gold
             total_cost -= weight * avg
             total_gold -= weight
 
-    if total_gold < 0:
+    # safety clamp — ไม่ควรเกิดแต่ป้องกันไว้
+    if total_gold < 0 or total_cost < 0:
         total_gold = 0.0
         total_cost = 0.0
 
@@ -831,6 +1392,13 @@ def save_cash_balance(amount: float):
                 (amount,)
             )
         conn.commit()
+    except Exception as e:
+        print(f"[ERROR] save_cash_balance failed: {e}")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         conn.close()
 
@@ -860,27 +1428,40 @@ def generate_portfolio_state(portfolio: dict, current_gold_thb: float = None) ->
     else:
         lines.append("| ทองที่ถืออยู่ | ไม่มี |")
 
-    if current_gold_thb and current_gold_thb > 0 and cash_balance > 0:
-        can_buy = cash_balance / current_gold_thb
-        lines.append(f"| สามารถซื้อทองได้สูงสุด | {can_buy:.4f} บาทน้ำหนัก (ถ้าใช้เงินทั้งหมด) |")
+    available = max(0.0, cash_balance - CASH_BUFFER_THB)
+    lines.append(f"| เงินสำรอง (buffer ห้ามใช้) | {CASH_BUFFER_THB:,} บาท |")
+    lines.append(f"| เงินที่ใช้ได้จริง | {available:,.0f} บาท |")
+    if available < MIN_TRADE_AMOUNT_THB:
+        lines.append(f"| สถานะ | เงินไม่พอซื้อ — ต้องเป็น HOLD เท่านั้น |")
+    else:
+        lines.append(f"| ซื้อขั้นต่ำต่อครั้ง | {MIN_TRADE_AMOUNT_THB:,} บาท |")
+        if current_gold_thb and current_gold_thb > 0:
+            can_buy = available / current_gold_thb
+            lines.append(f"| ซื้อทองได้สูงสุด (จากเงินที่ใช้ได้) | {can_buy:.4f} บาทน้ำหนัก |")
 
     lines.append("")
-    lines.append("ใช้ข้อมูล portfolio นี้ประกอบการแนะนำใน reasoning เสมอ: แนะนำว่าควรซื้อกี่บาทน้ำหนัก หรือควรขายเท่าไหร่ โดยพิจารณาจากเงินสดที่มี, position ปัจจุบัน และ P/L")
+    lines.append(
+        "ใช้ข้อมูล portfolio นี้คำนวณ trade_amount_thb ใน JSON response: "
+        "พิจารณาจากเงินที่ใช้ได้จริง, confidence_score, position ปัจจุบัน และ P/L "
+        f"(ซื้อขั้นต่ำ {MIN_TRADE_AMOUNT_THB:,} บาท, ถ้าเงินไม่พอให้ trade_amount_thb=0 และ action=HOLD)"
+    )
     return "\n".join(lines)
 
 
 # ==========================================
 # 8. LLM CALL — Gemini (with retry)
 # ==========================================
-def call_llm(prompt: str) -> dict:
+def call_llm(prompt: str, model: str = None) -> dict:
     from google.genai import types
-    print(f"[LLM] Prompt size: {len(prompt)} chars / ~{len(prompt)//4} tokens")
+    model = model or GEMINI_TRADING_MODEL
+    print(f"[LLM] Model: {model} | Prompt size: {len(prompt)} chars / ~{len(prompt)//4} tokens")
     client   = genai.Client(api_key=GEMINI_API_KEY)
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model=model,
         contents=prompt,
         config=types.GenerateContentConfig(
-            http_options=types.HttpOptions(timeout=300000)
+            temperature=0,
+            http_options=types.HttpOptions(timeout=90000)
         )
     )
     raw = response.text.strip()
@@ -890,18 +1471,42 @@ def call_llm(prompt: str) -> dict:
     return json.loads(raw)
 
 
-def call_llm_with_retry(prompt: str, row, current_price: float, macro: dict = None) -> dict:
-    """ยิง Gemini ทีละตัว — ถ้าล้มเหลวรอ 5 นาทีแล้วค่อยยิงตัวถัดไป สำเร็จเมื่อไหร่หยุดทันที"""
-    last_error = None
+def call_llm_with_retry(
+    prompt: str,
+    row,
+    current_price: float,
+    macro: dict = None,
+    cash_balance: float = 0.0,
+    gold_price: dict = None,
+    is_emergency: bool = False,
+) -> dict:
+    """ยิง Gemini พร้อม exponential backoff และ fallback model
+    - attempt 1: primary model, ไม่รอ
+    - attempt 2: primary model, รอ 30s
+    - attempt 3+: fallback model, รอ 60s, 120s, ...
+    """
+    last_error  = None
+    wait_times  = [0, 30, 60, 120, 240]  # วินาที (index = attempt-1)
+
     for attempt in range(1, LLM_MAX_RETRIES + 1):
-        if attempt > 1:
-            print(f"[LLM] Waiting 300s before attempt {attempt}...")
-            time.sleep(600)
+        use_model = GEMINI_TRADING_MODEL if attempt <= 2 else GEMINI_FALLBACK_MODEL
+        wait_sec  = wait_times[min(attempt - 1, len(wait_times) - 1)]
+
+        if wait_sec > 0:
+            print(f"[LLM] Waiting {wait_sec}s before attempt {attempt}...")
+            time.sleep(wait_sec)
+
+        if attempt == 3:
+            print(f"[LLM] Switching to fallback model: {GEMINI_FALLBACK_MODEL}")
+
         try:
-            print(f"[LLM] Attempt {attempt}/{LLM_MAX_RETRIES}...")
-            decision = call_llm(prompt)
-            decision = validate_llm_decision(decision, row, current_price, macro)
-            print(f"[LLM] Success on attempt {attempt}")
+            print(f"[LLM] Attempt {attempt}/{LLM_MAX_RETRIES} — model: {use_model}")
+            decision = call_llm(prompt, model=use_model)
+            decision = validate_llm_decision(
+                decision, row, current_price, macro, cash_balance,
+                gold_price=gold_price, is_emergency=is_emergency,
+            )
+            print(f"[LLM] Success on attempt {attempt} (model: {use_model})")
             return decision
         except (LLMValidationError, json.JSONDecodeError, ValueError) as e:
             last_error = e
@@ -909,6 +1514,7 @@ def call_llm_with_retry(prompt: str, row, current_price: float, macro: dict = No
         except Exception as e:
             last_error = e
             print(f"[LLM] Attempt {attempt} failed: {e}")
+
     raise RuntimeError(f"LLM ล้มเหลวทุก {LLM_MAX_RETRIES} ครั้ง — error ล่าสุด: {last_error}")
 
 
@@ -936,13 +1542,14 @@ def save_trade(decision: dict):
     ph   = "%s" if _DB_IS_POSTGRES else "?"
     sql  = f"""
         INSERT INTO trades
-            (timestamp, action, stop_loss_price, take_profit_price,
+            (timestamp, action, trade_amount_thb, stop_loss_price, take_profit_price,
              confidence_score, reasoning)
-        VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+        VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
     """
     params = (
-        datetime.now().isoformat(),
+        now_thai().isoformat(),
         decision.get("action"),
+        decision.get("trade_amount_thb", 0),
         decision.get("stop_loss_price"),
         decision.get("take_profit_price"),
         decision.get("confidence_score"),
@@ -956,8 +1563,180 @@ def save_trade(decision: dict):
             conn.execute(sql, params)
         conn.commit()
         print("[LOG] Signal saved")
+    except Exception as e:
+        print(f"[ERROR] save_trade failed — signal NOT saved: {e}")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         conn.close()
+
+
+def execute_trade(decision: dict, gold_price: dict, portfolio: dict = None) -> bool:
+    """
+    บันทึกการซื้อขายจริงลงตาราง transactions และตัด/เพิ่มเงินสดใน portfolio_config
+    เรียกหลัง save_trade() เมื่อ action = BUY หรือ SELL เท่านั้น
+
+    ราคาอ้างอิงฮั่วเซ่งเฮง:
+    - BUY  : ซื้อทองจากร้าน → จ่ายที่ราคา sell (ราคาที่ร้านขายออก = ราคาสูงกว่า)
+    - SELL : ขายทองให้ร้าน  → รับที่ราคา buy  (ราคาที่ร้านรับซื้อ  = ราคาต่ำกว่า)
+    คืน True ถ้าสำเร็จ
+    """
+    action     = str(decision.get("action", "")).upper()
+    trade_amt  = float(decision.get("trade_amount_thb", 0) or 0)
+
+    if action not in ("BUY", "SELL") or trade_amt <= 0:
+        return False
+    if not gold_price:
+        print("[EXEC] ไม่มีราคาทองไทย — ข้าม execute_trade()")
+        return False
+
+    price_sell = float(gold_price.get("sell", 0))  # ราคาที่ร้านขายออก (คุณซื้อ)
+    price_buy  = float(gold_price.get("buy",  0))  # ราคาที่ร้านรับซื้อ (คุณขาย)
+
+    if action == "BUY":
+        if price_sell <= 0:
+            print("[EXEC] ราคา sell ไม่ถูกต้อง — ข้าม")
+            return False
+        gold_weight  = round(trade_amt / price_sell, 6)
+        price_unit   = price_sell
+        cash_delta   = -trade_amt          # เงินออก
+        note         = f"BUY {gold_weight:.4f} บาทน้ำหนัก @ {price_sell:,.0f} THB"
+
+    else:  # SELL
+        if price_buy <= 0:
+            print("[EXEC] ราคา buy ไม่ถูกต้อง — ข้าม")
+            return False
+        # คำนวณน้ำหนักทองที่จะขายจาก trade_amount_thb (ใช้ portfolio ที่ส่งเข้ามา ไม่ fetch ซ้ำ)
+        if portfolio is None:
+            portfolio = fetch_portfolio()
+        gold_owned  = portfolio.get("total_gold", 0)
+        gold_weight = min(round(trade_amt / price_buy, 6), gold_owned)
+        if gold_weight <= 0:
+            print("[EXEC] ไม่มีทองในพอร์ตที่จะขาย — ข้าม")
+            return False
+        actual_revenue = round(gold_weight * price_buy, 2)
+        cash_delta     = actual_revenue    # เงินเข้า
+        price_unit     = price_buy
+        note           = f"SELL {gold_weight:.4f} บาทน้ำหนัก @ {price_buy:,.0f} THB (revenue {actual_revenue:,.0f} บาท)"
+
+    conn = _get_db()
+    ph   = "%s" if _DB_IS_POSTGRES else "?"
+    try:
+        # 1. บันทึก transaction
+        tx_sql = (
+            f"INSERT INTO transactions (timestamp, type, gold_weight, price_per_unit, note)"
+            f" VALUES ({ph},{ph},{ph},{ph},{ph})"
+        )
+        tx_params = (now_thai().isoformat(), action, gold_weight, price_unit, note)
+
+        # 2. อัปเดต cash_balance
+        if _DB_IS_POSTGRES:
+            with conn.cursor() as cur:
+                cur.execute(tx_sql, tx_params)
+                cur.execute(
+                    f"UPDATE portfolio_config SET cash_balance = cash_balance + {ph} WHERE id = 1",
+                    (cash_delta,),
+                )
+        else:
+            conn.execute(tx_sql, tx_params)
+            conn.execute(
+                f"UPDATE portfolio_config SET cash_balance = cash_balance + {ph} WHERE id = 1",
+                (cash_delta,),
+            )
+        conn.commit()
+        print(f"[EXEC] ✅ {note} | cash_delta = {cash_delta:+,.0f} บาท")
+        return True
+
+    except Exception as e:
+        print(f"[EXEC] ❌ execute_trade failed: {e}")
+        return False
+    finally:
+        conn.close()
+
+
+def _tg_escape(text: str) -> str:
+    """Escape HTML special characters for Telegram HTML parse mode."""
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _tg_send(text: str):
+    """ส่งข้อความไปยัง Telegram — ตัด message ถ้าเกิน 4096 chars."""
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    MAX_LEN = 4096
+    if len(text) > MAX_LEN:
+        text = text[: MAX_LEN - 20] + "\n<i>...[truncated]</i>"
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"}
+    response = requests.post(url, json=payload, timeout=10)
+    if response.status_code != 200:
+        print(f"[ERROR] Telegram {response.status_code}: {response.text}")
+    return response
+
+
+def send_telegram_notification(decision: dict, gold_price: dict, session: dict = None):
+    """Sends a trading signal notification to Telegram."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+
+    action     = decision.get("action", "HOLD").upper()
+    trade_amt  = decision.get("trade_amount_thb", 0)
+    sl         = decision.get("stop_loss_price", 0)
+    tp         = decision.get("take_profit_price", 0)
+    confidence = float(decision.get("confidence_score", 0))
+    reasoning  = _tg_escape(decision.get("reasoning", "No reasoning provided."))
+
+    price_sell   = gold_price.get("sell", 0) if gold_price else 0
+    price_buy    = gold_price.get("buy",  0) if gold_price else 0
+    emoji        = "🚀" if action == "BUY" else "🔻" if action == "SELL" else "🔔"
+    session_name = _tg_escape(session.get("name", "N/A") if session else "N/A")
+    phase        = "Alpha" if session and session.get("phase") == "alpha" else "Quota" if session else "N/A"
+
+    message = (
+        f"{emoji} <b>GOLD TRADING SIGNAL</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"📌 <b>Action:</b> {action}\n"
+        f"💰 <b>Amount:</b> {trade_amt:,.0f} THB\n"
+        f"🛑 <b>Stop Loss:</b> {sl} USD\n"
+        f"🎯 <b>Take Profit:</b> {tp} USD\n"
+        f"📈 <b>Confidence:</b> {confidence:.0%}\n"
+        f"⏱ <b>Session:</b> {session_name} ({phase})\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🔔 <b>Gold Price (THB):</b>\n"
+        f"  • Buy: {price_buy:,.0f}\n"
+        f"  • Sell: {price_sell:,.0f}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"📝 <b>Reasoning:</b>\n"
+        f"{reasoning}"
+    )
+
+    try:
+        _tg_send(message)
+        print("[LOG] Telegram notification sent successfully")
+    except Exception as e:
+        print(f"[ERROR] Telegram notification error: {e}")
+
+
+def send_telegram_error(error_msg: str):
+    """Sends an error notification to Telegram."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+
+    message = (
+        f"❌ <b>GOLD AGENT ERROR</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"⚠️ <b>Message:</b>\n"
+        f"<code>{_tg_escape(error_msg)}</code>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+    )
+
+    try:
+        _tg_send(message)
+        print("[LOG] Telegram error notification sent")
+    except Exception as e:
+        print(f"[ERROR] Telegram error notification failed: {e}")
 
 
 # ==========================================
@@ -965,43 +1744,128 @@ def save_trade(decision: dict):
 # ==========================================
 def run_agent() -> dict:
     sep = "=" * 55
+    now = now_thai()
     print(f"\n{sep}")
-    print(f"  GOLD SIGNAL AGENT — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"  GOLD SIGNAL AGENT — {now.strftime('%Y-%m-%d %H:%M:%S')}")
     print(sep)
 
-    print("[1/4] Fetching gold price data...")
-    df = fetch_gold_data()
+    # --- Session & Quota check ---
+    session = get_current_session(now)
+    if session:
+        trade_count = get_session_trade_count(session["start"], session["end"])
+        print(
+            f"[SESSION] {session['name']} | {session['phase'].upper()} | "
+            f"Quota {trade_count}/{QUOTA_MIN_TRADES} | "
+            f"{session['remaining_min']:.0f} min left"
+            + (" | ⚠️  EMERGENCY" if session["is_emergency"] else "")
+        )
+        is_emergency = session["is_emergency"] and (trade_count < QUOTA_MIN_TRADES)
+        # ถ้าครบ quota แล้ว ไม่ต้อง emergency อีก
+        quota_met    = trade_count >= QUOTA_MIN_TRADES
+    else:
+        print("[SESSION] Outside all trading sessions — running analysis only (no quota)")
+        is_emergency = False
+        quota_met    = True
+        trade_count  = 0
 
-    print("[2/4] Fetching macro data...")
+    # --- Daily loss guard ---
+    daily_pnl = get_daily_pnl()
+    if daily_pnl <= -abs(MAX_DAILY_LOSS_THB):
+        print(f"[RISK] Daily loss {daily_pnl:+,.0f} บาท ≤ -{MAX_DAILY_LOSS_THB:,} บาท — HOLD อัตโนมัติ")
+        decision = {
+            "action": "HOLD", "trade_amount_thb": 0,
+            "stop_loss_price": 0, "take_profit_price": 0,
+            "confidence_score": 0.1,
+            "reasoning": f"ขาดทุนสะสมวันนี้ {daily_pnl:+,.0f} บาท เกินขีดจำกัด {MAX_DAILY_LOSS_THB:,} บาท — ระงับการเทรดทั้งวัน",
+        }
+        save_trade(decision)
+        return json.dumps(decision, ensure_ascii=False)
+    print(f"[RISK] Daily P&L: {daily_pnl:+,.0f} บาท (limit: -{MAX_DAILY_LOSS_THB:,} บาท)")
+
+    # --- 1. Indicators ---
+    # Phase 2 (quota filler) ใช้ 5m เพิ่มเติมสำหรับ scalping context
+    print("[1/5] Fetching indicators from Twelve Data (XAU/USD 30m)...")
+    try:
+        row   = fetch_indicators("30m")
+        price = float(row["Close"])
+    except Exception as e:
+        print(f"[FATAL] ดึง indicator ล้มเหลว — หยุดทำงาน: {e}")
+        send_telegram_error(f"FETCH INDICATORS FATAL: {e}")
+        raise
+
+    row_5m = None
+    if session and session["phase"] == "quota" and not quota_met:
+        print("[1b]  Fetching 5m scalping indicators (RSI+BB+OHLCV = 3 calls)...")
+        try:
+            row_5m = fetch_indicators_scalping("5m")
+        except Exception as e:
+            print(f"[WARN] 5m scalping indicators failed: {e}")
+
+    # --- 2. Thai gold price ---
+    print("[2/5] Fetching current Thai gold price (Hua Seng Heng 96.5%)...")
+    gold_thb         = None
+    current_gold_thb = None
+    try:
+        gold_thb         = fetch_current_gold_price()
+        current_gold_thb = gold_thb["sell"]
+    except Exception as e:
+        print(f"[WARN] Cannot fetch Thai gold price: {e}")
+
+    # --- 3. Macro ---
+    print("[3/5] Fetching macro data...")
     macro = fetch_macro_data()
 
-    print("[3/4] Fetching news (Yahoo / Finnhub / Alpha Vantage)...")
-    news = fetch_all_news()
+    # --- 4. News + sentiment ---
+    print("[4/5] Fetching news + Gemini sentiment...")
+    news = fetch_news_with_sentiment()
 
-    print("[4/4] Calculating indicators & sending to Gemini...")
-    df    = calculate_indicators(df)
-    row   = df.iloc[-1]
-    price = float(row["Close"])
+    # --- 5. Build prompt & call LLM ---
+    print("[5/5] Assembling prompt and calling Gemini...")
+    portfolio     = fetch_portfolio()
+    cash_balance  = portfolio.get("cash_balance", 0.0)
 
-    portfolio = fetch_portfolio()
+    # Higher Timeframe Bias — ดึงแบบ best-effort (ไม่ block ถ้า fail)
+    htf_state = "# 0. HIGHER TIMEFRAME BIAS\nN/A — ไม่สามารถดึงข้อมูลได้"  # default ก่อน try
+    print("[5a]  Fetching HTF bias (4h / 1d)...")
     try:
-        usd_thb_val = macro.get('USD_THB', 33.0)
-        current_gold_thb = round(float(price) * float(usd_thb_val) / 31.1035 * 15.244 * 0.965 / 100) * 100
-    except Exception:
-        current_gold_thb = None
+        htf       = fetch_htf_bias()
+        htf_state = generate_htf_state(htf)
+        print(f"[HTF] Bias = {htf.get('bias','N/A')}")
+    except Exception as e:
+        print(f"[WARN] HTF bias failed: {e}")
+
     portfolio_state = generate_portfolio_state(portfolio, current_gold_thb)
+    tech_state      = generate_tech_state(row)
+    macro_state     = generate_macro_state(macro)
+    news_state      = generate_news_state(news)
+    history_state   = generate_history_state(fetch_recent_trades(days=3))
 
-    tech_state    = generate_tech_state(row)
-    multi_tf_state = generate_multi_tf_state()
-    macro_state   = generate_macro_state(macro)
-    news_state    = generate_news_state(news)
-    history_state = generate_history_state(fetch_recent_trades(days=3))
+    # เพิ่ม 5m scalping data ต่อท้าย tech_state ถ้ามี
+    if row_5m:
+        tech_state += "\n\n" + generate_scalping_state(row_5m)
 
-    prompt   = create_master_prompt(tech_state, macro_state, news_state, history_state, portfolio_state, multi_tf_state)
-    decision = call_llm_with_retry(prompt, row, price, macro)
+    # ตรวจ position age สำหรับ time-based exit
+    position_age = get_open_position_age()
+    if position_age >= TIME_EXIT_MINUTES:
+        print(f"[TIME-EXIT] Open position age = {position_age:.0f} min — suggesting close in prompt")
+
+    session_state = generate_session_state(session, trade_count, position_age)
+
+    prompt = create_master_prompt(
+        tech_state, macro_state, news_state,
+        history_state, portfolio_state, session_state, htf_state,
+    )
+
+    decision = call_llm_with_retry(
+        prompt, row, price, macro, cash_balance,
+        gold_price=gold_thb, is_emergency=is_emergency,
+    )
 
     print(f"\n{'-'*55}")
+    print(f"  Session     : {session['name'] if session else 'N/A'} | "
+          f"{'Phase 1 Alpha' if session and session['phase'] == 'alpha' else 'Phase 2 Quota' if session else 'N/A'}")
     print(f"  Action      : {decision.get('action')}")
+    print(f"  Trade Amount: {decision.get('trade_amount_thb', 0):,.0f} บาท")
     print(f"  Stop Loss   : {decision.get('stop_loss_price')} USD")
     print(f"  Take Profit : {decision.get('take_profit_price')} USD")
     print(f"  Confidence  : {float(decision.get('confidence_score', 0)):.0%}")
@@ -1009,11 +1873,21 @@ def run_agent() -> dict:
     print(sep)
 
     save_trade(decision)
-    return decision
+    send_telegram_notification(decision, gold_thb, session)
+    if decision.get("action") in ("BUY", "SELL"):
+        execute_trade(decision, gold_thb, portfolio)
+    return json.dumps(decision, ensure_ascii=False)
 
 
 # ==========================================
 # ENTRY POINT
 # ==========================================
 if __name__ == "__main__":
-    run_agent()
+    try:
+        run_agent()
+    except KeyboardInterrupt:
+        print("\n[INFO] Agent stopped by user.")
+    except Exception as e:
+        print(f"\n[FATAL] Agent crashed: {e}")
+        send_telegram_error(f"AGENT CRASHED: {e}")
+        raise
