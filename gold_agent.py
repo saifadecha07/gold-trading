@@ -1967,8 +1967,7 @@ def run_agent() -> dict:
 
     save_trade(decision)
     send_telegram_notification(decision, gold_thb, session)
-    if decision.get("action") in ("BUY", "SELL"):
-        execute_trade(decision, gold_thb, portfolio)
+    # execute_trade ถูกปิดไว้ — ให้ผู้ใช้บันทึก transaction เองในหน้า Transaction
     decision.pop("_warnings", None)
     return decision
 
