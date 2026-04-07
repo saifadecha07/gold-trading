@@ -291,6 +291,7 @@ def api_latest_decision():
 
 
 @app.route("/api/history")
+
 def api_history():
     """Saved trade history."""
     try:
@@ -537,6 +538,15 @@ def api_get_cash():
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
+
+
+@app.route("/api/gold-price")
+def api_gold_price():
+    try:
+        data = agent.fetch_current_gold_price()
+        return jsonify({"ok": True, "data": data})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
 
 
 if __name__ == "__main__":
