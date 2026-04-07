@@ -38,6 +38,10 @@ _missing = [k for k, v in [
 if _missing:
     raise EnvironmentError(f"Missing required environment variables: {', '.join(_missing)}")
 
+# Telegram เป็น optional — แจ้งเตือนตอน startup แทนที่จะ fail เงียบๆ ตอน runtime
+if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
+    print("[WARN] TELEGRAM_BOT_TOKEN หรือ TELEGRAM_CHAT_ID ไม่ได้ตั้งค่า — การแจ้งเตือน Telegram จะถูกปิด")
+
 LLM_MAX_RETRIES        = max(1, int(os.getenv("LLM_MAX_RETRIES", "3")))
 TD_MAX_WAIT_SEC        = int(os.getenv("TD_MAX_WAIT_SEC", "120"))  # max sleep ใน rate guard (ป้องกัน hang)
 GEMINI_SENTIMENT_MODEL = os.getenv("GEMINI_SENTIMENT_MODEL", "gemini-2.5-flash")          # model สำหรับวิเคราะห์ sentiment ข่าว
@@ -1186,6 +1190,7 @@ def validate_llm_decision(
     cash_balance: float = 0.0,
     gold_price: dict = None,   # dict จาก fetch_current_gold_price() สำหรับ spread check
     is_emergency: bool = False, # True = bypass spread limit (end-of-session emergency)
+    total_gold: float = 0.0,   # น้ำหนักทองที่ถืออยู่ — ใช้ enforce position stacking rule
 ) -> dict:
     errors, warnings = [], []
 
@@ -1234,6 +1239,13 @@ def validate_llm_decision(
                     f"Spread ฮั่วเซ่งเฮง กว้างผิดปกติ ({spread_thb:.0f} บาท > {SPREAD_LIMIT_THB} บาท) "
                     "— ระงับการเทรดชั่วคราว"
                 )
+
+    # Position stacking check — ห้าม BUY ซ้อนถ้า confidence < 0.8
+    if action == "BUY" and total_gold > 0 and conf < 0.8:
+        errors.append(
+            f"ห้าม stack position: มีทองอยู่แล้ว {total_gold:.4f} บาท — "
+            f"ต้องการ confidence ≥ 0.8 เพื่อเพิ่ม position (ได้ {conf:.0%})"
+        )
 
     # trade_amount_thb validation
     available = max(0.0, cash_balance - CASH_BUFFER_THB)
@@ -1360,20 +1372,32 @@ def generate_history_state(trades: list) -> str:
 # 8b. PORTFOLIO STATUS
 # ==========================================
 def fetch_portfolio() -> dict:
-    """คำนวณ portfolio ปัจจุบันจาก transactions (Weighted Average Cost)"""
+    """คำนวณ portfolio ปัจจุบันจาก transactions (Weighted Average Cost)
+    ใช้ connection เดียวสำหรับทั้ง transactions และ cash_balance เพื่อป้องกัน resource leak
+    """
     conn = _get_db()
+    rows = []
+    cash_balance = 0.0
     try:
         if _DB_IS_POSTGRES:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute("SELECT * FROM transactions ORDER BY id ASC")
                 rows = [dict(r) for r in cur.fetchall()]
+                cur.execute("SELECT cash_balance FROM portfolio_config WHERE id=1")
+                cfg = cur.fetchone()
+                if cfg:
+                    cash_balance = float(cfg["cash_balance"] or 0)
         else:
             rows = [dict(r) for r in conn.execute(
                 "SELECT * FROM transactions ORDER BY id ASC"
             ).fetchall()]
+            cfg = conn.execute(
+                "SELECT cash_balance FROM portfolio_config WHERE id=1"
+            ).fetchone()
+            if cfg:
+                cash_balance = float(cfg["cash_balance"] or 0)
     except Exception as e:
         print(f"[WARN] fetch_portfolio: {e}")
-        rows = []
     finally:
         conn.close()
 
@@ -1399,24 +1423,6 @@ def fetch_portfolio() -> dict:
         total_cost = 0.0
 
     avg_cost = (total_cost / total_gold) if total_gold > 0 else 0.0
-
-    # fetch cash balance
-    cash_balance = 0.0
-    try:
-        conn2 = _get_db()
-        if _DB_IS_POSTGRES:
-            with conn2.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                cur.execute("SELECT cash_balance FROM portfolio_config WHERE id=1")
-                row = cur.fetchone()
-        else:
-            row = conn2.execute(
-                "SELECT cash_balance FROM portfolio_config WHERE id=1"
-            ).fetchone()
-        if row:
-            cash_balance = float(row["cash_balance"] or 0)
-        conn2.close()
-    except Exception:
-        pass
 
     return {
         'total_gold':   round(total_gold, 4),
@@ -1530,6 +1536,7 @@ def call_llm_with_retry(
     cash_balance: float = 0.0,
     gold_price: dict = None,
     is_emergency: bool = False,
+    total_gold: float = 0.0,
 ) -> dict:
     """ยิง Gemini พร้อม exponential backoff และ fallback model
     - attempt 1: primary model, ไม่รอ
@@ -1556,6 +1563,7 @@ def call_llm_with_retry(
             decision = validate_llm_decision(
                 decision, row, current_price, macro, cash_balance,
                 gold_price=gold_price, is_emergency=is_emergency,
+                total_gold=total_gold,
             )
             print(f"[LLM] Success on attempt {attempt} (model: {use_model})")
             return decision
@@ -1930,6 +1938,7 @@ def run_agent() -> dict:
     decision = call_llm_with_retry(
         prompt, row, price, macro, cash_balance,
         gold_price=gold_thb, is_emergency=is_emergency,
+        total_gold=portfolio.get("total_gold", 0.0),
     )
 
     print(f"\n{'-'*55}")
