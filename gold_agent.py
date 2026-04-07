@@ -1247,11 +1247,11 @@ def validate_llm_decision(
                     "— ระงับการเทรดชั่วคราว"
                 )
 
-    # Position stacking check — ห้าม BUY ซ้อนถ้า confidence < 0.8
+    # Position stacking check — เตือนถ้า BUY ซ้อนและ confidence < 0.8
     if action == "BUY" and total_gold > 0 and conf < 0.8:
-        errors.append(
-            f"ห้าม stack position: มีทองอยู่แล้ว {total_gold:.4f} บาท — "
-            f"ต้องการ confidence ≥ 0.8 เพื่อเพิ่ม position (ได้ {conf:.0%})"
+        warnings.append(
+            f"Stack position ที่ confidence {conf:.0%} < 0.8 — ความเสี่ยงสูง "
+            f"(มีทองอยู่แล้ว {total_gold:.4f} บาท)"
         )
 
     # trade_amount_thb validation
@@ -1283,8 +1283,8 @@ def validate_llm_decision(
         sl_d = abs(current_price - sl)
         tp_d = abs(tp - current_price)
         if sl_d < atr * 0.3: errors.append(f"SL ใกล้เกินไป: {sl_d:.2f} < 0.3×ATR ({atr*0.3:.2f})")
-        if sl_d > atr * 5:   errors.append(f"SL ไกลเกินไป: {sl_d:.2f} > 5×ATR ({atr*5:.2f})")
-        if tp_d > atr * 10:  errors.append(f"TP เกินจริง: {tp_d:.2f} > 10×ATR ({atr*10:.2f})")
+        if sl_d > atr * 8:   warnings.append(f"SL ไกลผิดปกติ: {sl_d:.2f} > 8×ATR ({atr*8:.2f}) — อาจ high volatility")
+        if tp_d > atr * 20:  warnings.append(f"TP กว้างมาก: {tp_d:.2f} > 20×ATR ({atr*20:.2f}) — ตรวจสอบความสมเหตุสมผล")
         if sl_d > 0 and tp_d < sl_d:
             warnings.append(f"R:R ต่ำกว่า 1:1 ({tp_d/sl_d:.2f}) — TP < SL distance")
 
