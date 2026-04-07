@@ -1678,6 +1678,7 @@ def _tg_send(text: str):
 def send_telegram_notification(decision: dict, gold_price: dict, session: dict = None):
     """Sends a trading signal notification to Telegram."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("[WARN] Telegram skipped — TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set")
         return
 
     action     = decision.get("action", "HOLD").upper()
@@ -1721,6 +1722,7 @@ def send_telegram_notification(decision: dict, gold_price: dict, session: dict =
 def send_telegram_error(error_msg: str):
     """Sends an error notification to Telegram."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("[WARN] Telegram error skipped — TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set")
         return
 
     message = (
