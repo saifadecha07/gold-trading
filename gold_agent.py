@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo  # Python 3.9+ built-in
 from google import genai
+import threading
 
 _TZ_THAI = ZoneInfo("Asia/Bangkok")
 
