@@ -385,14 +385,6 @@
       <div class="sparkline-wrap"><canvas id="sparkMA"></canvas></div>
     </div>
 
-    <!-- RSI -->
-    <div class="ind-card">
-      <div class="ind-border border-orange"></div>
-      <div class="ind-label">RSI (14)</div>
-      <div class="ind-value" id="rsiVal" style="color:#f59e0b;">—</div>
-      <div class="ind-sub" id="rsiLabel">เป็นกลาง</div>
-      <div class="sparkline-wrap"><canvas id="sparkRSI"></canvas></div>
-    </div>
 
     <!-- MACD -->
     <div class="ind-card">
@@ -909,10 +901,7 @@ function applyMarket(d) {
   document.getElementById("maBorder").className = "ind-border " + (isGolden ? "border-green" : "border-red");
   document.getElementById("maDetail").textContent = `EMA14 (${ind.ema14}) ${isGolden ? ">" : "<"} EMA30 (${ind.ema30})`;
 
-  // RSI
   const rsi = ind.rsi;
-  document.getElementById("rsiVal").textContent = rsi ?? "—";
-  document.getElementById("rsiLabel").textContent = rsi >= 70 ? "ซื้อมากเกิน (Overbought)" : rsi <= 30 ? "ขายมากเกิน (Oversold)" : "เป็นกลาง";
 
   // MACD
   const macdH = ind.macd_histogram;
@@ -968,7 +957,6 @@ function applyMarket(d) {
   // Sparklines from chart data (use close prices for MA sparkline)
   const closeVals = d.chart?.close ?? [];
   makeSparkline("sparkMA",   closeVals, "rgb(239,68,68)", true);
-  makeSparkline("sparkRSI",  closeVals.map(() => rsi), "rgb(245,158,11)", true);
   makeSparkline("sparkMACD", closeVals, "rgb(59,130,246)", false);
   makeSparkline("sparkATR",  closeVals, "rgb(139,92,246)", true);
   makeSparkline("sparkROC",  closeVals, "rgb(168,85,247)", false);
