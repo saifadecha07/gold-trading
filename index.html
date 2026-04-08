@@ -478,19 +478,27 @@
       <div class="rules-title">📋 กฎการตัดสินใจ (Trading Rules)</div>
       <div class="rule-item">
         <div class="rule-dot" style="background:#22c55e;"></div>
-        <div><strong>BUY</strong>: EMA14 ตัดขึ้น 30 + บาทอ่อนค่า + ข่าวสนับสนุน + RSI &lt; 70</div>
+        <div><strong>BUY (Alpha)</strong>: Alpha Score ≥ 5 — HTF Bias + Momentum + DXY/USDTHB สนับสนุน</div>
+      </div>
+      <div class="rule-item">
+        <div class="rule-dot" style="background:#86efac;"></div>
+        <div><strong>BUY (Quota)</strong>: Score ≥ 3 — เมื่อยังขาด quota และเหลือเวลาใน session</div>
       </div>
       <div class="rule-item">
         <div class="rule-dot" style="background:#ef4444;"></div>
-        <div><strong>SELL/TP</strong>: RSI &gt; 70 + ชนแนวต้าน Fibonacci + DXY กลับตัวแข็ง</div>
+        <div><strong>SELL/TP</strong>: TP hit (ATR-based) หรือ mini-check ทุก 5 นาที ตรวจอัตโนมัติ</div>
       </div>
       <div class="rule-item">
         <div class="rule-dot" style="background:#f59e0b;"></div>
-        <div><strong>HOLD</strong>: ราคาวิ่งในกรอบ Bollinger Bands หรือ Spread ห่างเกินไป</div>
+        <div><strong>HOLD</strong>: Loss Guard เกิน (Session −50฿ / วัน −150฿) หรือ score ไม่ถึง threshold</div>
       </div>
       <div class="rule-item">
         <div class="rule-dot" style="background:#ef4444;"></div>
-        <div><strong>STOP LOSS</strong>: ใช้ ATR × 1.5 จากจุดเข้า — ตั้ง Trailing Stop</div>
+        <div><strong>STOP LOSS</strong>: Night 1.0×ATR / Europe 1.5×ATR / US 1.5×ATR — Trailing Stop ที่ 50% TP</div>
+      </div>
+      <div class="rule-item">
+        <div class="rule-dot" style="background:#a78bfa;"></div>
+        <div><strong>TIME-EXIT</strong>: ถือ position ≥ 60 นาที → force SELL อัตโนมัติ (ตรวจทุก 5 นาที)</div>
       </div>
     </div>
     <div class="sessions-card">
@@ -1061,17 +1069,12 @@ async function loadHistory() {
   } catch(e) { console.error("History error", e); }
 }
 
-// ── Timezone helper ───────────────────────────────────────────────────────────
-// - If string has Z or ±HH:MM suffix → treat as UTC/aware, convert to Bangkok
-// - If naive (no suffix) → already Bangkok time (stored by gold_agent.py), display as-is
+// ── Timezone helper: UTC → Asia/Bangkok (UTC+7) ──────────────────────────────
 function _toThaiTime(utcStr) {
   if (!utcStr) return "—";
   const iso = utcStr.includes("T") ? utcStr : utcStr.replace(" ", "T");
-  if (iso.includes("Z") || /[+-]\d{2}:\d{2}$/.test(iso)) {
-    return new Date(iso).toLocaleString("sv-SE", { timeZone: "Asia/Bangkok" });
-  }
-  // naive string = Bangkok time already
-  return iso.replace("T", " ").slice(0, 19);
+  const d = new Date(iso.includes("Z") || iso.includes("+") ? iso : iso + "Z");
+  return d.toLocaleString("sv-SE", { timeZone: "Asia/Bangkok" });
 }
 
 // ── Latest Decision (auto) ────────────────────────────────────────────────────
@@ -1298,10 +1301,9 @@ function txnCalcFrom(changedField) {
 function setDefaultTxnTime() {
   const el = document.getElementById("txnTimestamp");
   if (!el) return;
-  // Force Asia/Bangkok (UTC+7) regardless of browser locale
   const now = new Date();
-  const bangkokStr = now.toLocaleString("sv-SE", { timeZone: "Asia/Bangkok" });
-  el.value = bangkokStr.slice(0, 16).replace(" ", "T"); // "YYYY-MM-DDTHH:MM"
+  now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+  el.value = now.toISOString().slice(0, 16);
 }
 
 async function loadTransactions() {
