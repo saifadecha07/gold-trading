@@ -333,7 +333,7 @@ def api_post_transaction():
     """Add a new transaction and auto-adjust cash balance."""
     try:
         body           = request.get_json(force=True)
-        ts             = body.get("timestamp") or datetime.now().isoformat()
+        ts             = body.get("timestamp") or agent.now_thai().isoformat()
         txn_type       = str(body.get("type", "BUY")).upper()
         gold_weight    = float(body.get("gold_weight", 0))
         price_per_unit = float(body.get("price_per_unit", 0))
