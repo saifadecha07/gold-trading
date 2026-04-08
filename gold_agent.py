@@ -746,20 +746,24 @@ def check_spread_limit(gold_price: dict) -> tuple:
     return spread <= SPREAD_LIMIT_THB, round(spread, 2)
 
 
-def get_session_pnl(session_start_iso: str) -> float:
-    """คำนวณกำไร/ขาดทุนตั้งแต่ต้น session ปัจจุบัน"""
+def get_session_pnl(session_start_iso: str, avg_cost: float = 0.0) -> float:
+    """
+    คำนวณ realized P&L ตั้งแต่ต้น session ปัจจุบัน
+    นับเฉพาะ SELL transactions — BUY คือเปิด position ยังไม่ใช่ขาดทุน
+    realized_pnl = (sell_price - avg_cost) × gold_weight สำหรับทุก SELL
+    """
     conn = _get_db()
     try:
         if _DB_IS_POSTGRES:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= %s",
+                    "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= %s AND type = 'SELL'",
                     (session_start_iso,),
                 )
                 rows = [dict(r) for r in cur.fetchall()]
         else:
             rows = [dict(r) for r in conn.execute(
-                "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= ?",
+                "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= ? AND type = 'SELL'",
                 (session_start_iso,),
             ).fetchall()]
     except Exception as e:
@@ -770,21 +774,17 @@ def get_session_pnl(session_start_iso: str) -> float:
 
     pnl = 0.0
     for r in rows:
-        value = float(r["gold_weight"]) * float(r["price_per_unit"])
-        if r["type"] == "SELL":
-            pnl += value
-        elif r["type"] == "BUY":
-            pnl -= value
+        weight = float(r["gold_weight"])
+        sell_price = float(r["price_per_unit"])
+        pnl += (sell_price - avg_cost) * weight
     return round(pnl, 2)
 
 
-def get_daily_pnl() -> float:
+def get_daily_pnl(avg_cost: float = 0.0) -> float:
     """
-    คำนวณกำไร/ขาดทุนสุทธิวันนี้จาก transactions จริง (บาท)
-    - BUY = เงินออก (cost)
-    - SELL = เงินเข้า (revenue)
-    คืนค่าลบ = ขาดทุน, คืนค่าบวก = กำไร
-    ใช้ตรวจสอบ MAX_DAILY_LOSS_THB ก่อน call LLM
+    คำนวณ realized P&L วันนี้จาก transactions จริง (บาท)
+    นับเฉพาะ SELL transactions — BUY คือเปิด position ยังไม่ใช่ขาดทุน
+    realized_pnl = (sell_price - avg_cost) × gold_weight สำหรับทุก SELL วันนี้
     """
     today_start = now_thai().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
     conn = _get_db()
@@ -792,13 +792,13 @@ def get_daily_pnl() -> float:
         if _DB_IS_POSTGRES:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= %s",
+                    "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= %s AND type = 'SELL'",
                     (today_start,),
                 )
                 rows = [dict(r) for r in cur.fetchall()]
         else:
             rows = [dict(r) for r in conn.execute(
-                "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= ?",
+                "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= ? AND type = 'SELL'",
                 (today_start,),
             ).fetchall()]
     except Exception as e:
@@ -809,11 +809,9 @@ def get_daily_pnl() -> float:
 
     pnl = 0.0
     for r in rows:
-        value = float(r["gold_weight"]) * float(r["price_per_unit"])
-        if r["type"] == "SELL":
-            pnl += value   # เงินเข้า
-        elif r["type"] == "BUY":
-            pnl -= value   # เงินออก
+        weight = float(r["gold_weight"])
+        sell_price = float(r["price_per_unit"])
+        pnl += (sell_price - avg_cost) * weight
     return round(pnl, 2)
 
 
@@ -1938,8 +1936,11 @@ def run_agent() -> dict:
         trade_count  = 0
 
     # --- Dual loss guard: session + daily ---
-    daily_pnl = get_daily_pnl()
-    session_pnl = get_session_pnl(session["start"].isoformat()) if session else daily_pnl
+    # fetch portfolio ก่อนเพื่อเอา avg_cost ไปคำนวณ realized P&L
+    _portfolio_for_guard = fetch_portfolio()
+    _avg_cost_for_guard  = _portfolio_for_guard.get("avg_cost", 0.0)
+    daily_pnl   = get_daily_pnl(avg_cost=_avg_cost_for_guard)
+    session_pnl = get_session_pnl(session["start"].isoformat(), avg_cost=_avg_cost_for_guard) if session else daily_pnl
 
     if daily_pnl <= -abs(MAX_DAILY_LOSS_THB):
         print(f"[RISK] Daily loss {daily_pnl:+,.0f} บาท ≤ -{MAX_DAILY_LOSS_THB:,} บาท — HOLD ทั้งวัน")
@@ -2018,7 +2019,7 @@ def run_agent() -> dict:
 
     # --- 5. Build prompt & call LLM ---
     print("[5/5] Assembling prompt and calling Gemini...")
-    portfolio     = fetch_portfolio()
+    portfolio     = _portfolio_for_guard   # reuse จาก loss guard ด้านบน ไม่ fetch ซ้ำ
     cash_balance  = portfolio.get("cash_balance", 0.0)
 
     # Higher Timeframe Bias — ดึงแบบ best-effort (ไม่ block ถ้า fail)
