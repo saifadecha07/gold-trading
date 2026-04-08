@@ -1712,7 +1712,7 @@ def save_trade(decision: dict):
         VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
     """
     params = (
-        now_thai().isoformat(),
+        datetime.now().isoformat(),
         decision.get("action"),
         decision.get("trade_amount_thb", 0),
         decision.get("stop_loss_price"),
