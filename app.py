@@ -457,7 +457,9 @@ def api_portfolio():
 
 @app.route("/api/prediction-accuracy")
 def api_prediction_accuracy():
-    """Compare AI decisions against actual next-day price movement."""
+    """Compare AI decisions against price 2h later (4 x 30m candles) — near real-time."""
+    CANDLES_AHEAD = 1  # 1 × 30m = 30 นาที
+
     def _build():
         history = agent.load_history()
         trades  = history.get("trades", [])
@@ -465,7 +467,7 @@ def api_prediction_accuracy():
         if not trades:
             return empty
 
-        df = agent._td_ohlcv("1day", outputsize=200)
+        df = agent._td_ohlcv("30min", outputsize=500)
         if df.empty:
             return empty
 
@@ -493,16 +495,16 @@ def api_prediction_accuracy():
                 "is_correct": None,
             }
             try:
-                # timestamp บันทึกเป็นเวลาไทย (UTC+7) แบบ naive → ต้อง localize ก่อน convert เป็น UTC
-                ts = pd.to_datetime(ts_str).tz_localize("Asia/Bangkok").tz_convert("UTC")
+                ts  = pd.to_datetime(ts_str).tz_localize("Asia/Bangkok").tz_convert("UTC")
                 pos = df.index.searchsorted(ts)
                 if pos >= len(df):
                     pos = len(df) - 1
                 price_at = float(df["Close"].iloc[pos])
                 entry["price_at"] = round(price_at, 2)
 
-                if pos + 1 < len(df) and price_at > 0:
-                    price_next = float(df["Close"].iloc[pos + 1])
+                check_pos = pos + CANDLES_AHEAD
+                if check_pos < len(df) and price_at > 0:
+                    price_next = float(df["Close"].iloc[check_pos])
                     pct        = (price_next - price_at) / price_at * 100
                     entry["price_next"] = round(price_next, 2)
                     entry["pct_change"] = round(pct, 3)
@@ -530,7 +532,7 @@ def api_prediction_accuracy():
         }
 
     try:
-        data = _get_cached(_accuracy_cache, "accuracy", 1800, _build)
+        data = _get_cached(_accuracy_cache, "accuracy", 300, _build)  # cache 5 นาที
         return jsonify({"ok": True, "data": data})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()}), 500
