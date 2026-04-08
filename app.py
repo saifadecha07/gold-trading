@@ -42,7 +42,7 @@ def _scheduled_run():
         agent.run_agent()
         with _scheduler_lock:
             _agent_status = {"state": "success", "error": None}
-        _market_cache.clear()  # flush stale market data so next /api/market request fetches fresh
+            _market_cache.clear()  # flush stale market data so next /api/market request fetches fresh
         print(f"[SCHEDULER] Market cache cleared.", flush=True)
     except Exception as e:
         with _scheduler_lock:
@@ -308,18 +308,18 @@ def api_history():
 
 @app.route("/api/transactions", methods=["GET"])
 def api_get_transactions():
-    """Return all transactions in reverse chronological order."""
+    """Return transactions in reverse chronological order (max 200 rows)."""
     try:
         conn = agent._get_db()
         try:
             if agent._DB_IS_POSTGRES:
                 import psycopg2.extras as _pge
                 with conn.cursor(cursor_factory=_pge.RealDictCursor) as cur:
-                    cur.execute("SELECT * FROM transactions ORDER BY id DESC")
+                    cur.execute("SELECT * FROM transactions ORDER BY id DESC LIMIT 200")
                     rows = [dict(r) for r in cur.fetchall()]
             else:
                 rows = [dict(r) for r in conn.execute(
-                    "SELECT * FROM transactions ORDER BY id DESC"
+                    "SELECT * FROM transactions ORDER BY id DESC LIMIT 200"
                 ).fetchall()]
         finally:
             conn.close()
