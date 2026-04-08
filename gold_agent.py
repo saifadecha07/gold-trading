@@ -1645,19 +1645,17 @@ def call_llm_with_retry(
     - attempt 2: primary model, รอ 30s
     - attempt 3+: fallback model, รอ 60s, 120s, ...
     """
-    last_error  = None
-    wait_times  = [0, 30, 60, 120, 240]  # วินาที (index = attempt-1)
+    last_error   = None
+    use_fallback = False  # สลับ Flash เมื่อเจอ 503
 
     for attempt in range(1, LLM_MAX_RETRIES + 1):
-        use_model = GEMINI_TRADING_MODEL if attempt <= 2 else GEMINI_FALLBACK_MODEL
-        wait_sec  = wait_times[min(attempt - 1, len(wait_times) - 1)]
+        use_model = GEMINI_FALLBACK_MODEL if use_fallback else GEMINI_TRADING_MODEL
 
-        if wait_sec > 0:
+        # wait time: 503 ใช้ backoff นานกว่า, error อื่นใช้ปกติ
+        if attempt > 1:
+            wait_sec = 60 if use_fallback else 30
             print(f"[LLM] Waiting {wait_sec}s before attempt {attempt}...")
             time.sleep(wait_sec)
-
-        if attempt == 3:
-            print(f"[LLM] Switching to fallback model: {GEMINI_FALLBACK_MODEL}")
 
         try:
             print(f"[LLM] Attempt {attempt}/{LLM_MAX_RETRIES} — model: {use_model}")
@@ -1671,12 +1669,17 @@ def call_llm_with_retry(
             return decision
         except (LLMValidationError, json.JSONDecodeError, ValueError) as e:
             last_error = e
-            print(f"[LLM] Attempt {attempt} failed: {e}")
+            print(f"[LLM] Attempt {attempt} failed (validation): {e}")
         except Exception as e:
-            # Error ถาวร (auth/quota) — ไม่ retry
             msg_lower = str(e).lower()
+            # Error ถาวร — ไม่ retry
             if any(k in msg_lower for k in ("api key", "invalid key", "permission denied", "quota exceeded", "billing")):
                 raise RuntimeError(f"LLM permanent error (ไม่ retry): {e}")
+            # 503 overload → สลับ Flash ทันที ไม่เสียเวลากับ Pro อีก
+            if "503" in str(e) or "unavailable" in msg_lower or "high demand" in msg_lower:
+                if not use_fallback:
+                    print(f"[LLM] 503 detected — switching to Flash model immediately")
+                    use_fallback = True
             last_error = e
             print(f"[LLM] Attempt {attempt} failed: {e}")
 
