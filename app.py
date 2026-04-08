@@ -8,6 +8,8 @@ from flask_cors import CORS
 import traceback
 import threading
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
+_TZ_THAI = ZoneInfo("Asia/Bangkok")
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # load .env when running locally (ignored if vars already set)
@@ -145,7 +147,7 @@ def _build_market_snapshot():
     timestamps = [str(t)[:16] for t in ohlcv.index] if not ohlcv.empty else []
 
     return {
-        "updated_at": datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=7))).strftime("%H:%M:%S"),
+        "updated_at": datetime.now(_TZ_THAI).strftime("%H:%M:%S"),
         "timeframe":  "30M",   # ข้อมูลจาก run_agent() ซึ่งใช้ 30m เสมอ
         "prices": {
             "xauusd":        _safe(price),
@@ -290,7 +292,7 @@ def api_latest_decision():
         trades  = history.get("trades", [])
         latest  = trades[0] if trades else None
         with _scheduler_lock:
-            next_run     = _next_run_at.isoformat() if _next_run_at else None
+            next_run     = _next_run_at.astimezone(_TZ_THAI).isoformat() if _next_run_at else None
             agent_status = dict(_agent_status)
         return jsonify({"ok": True, "data": {"decision": latest, "next_run_at": next_run, "agent_status": agent_status}})
     except Exception as e:

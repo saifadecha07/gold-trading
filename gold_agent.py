@@ -65,6 +65,16 @@ EMERGENCY_MINUTES      = int(os.getenv("EMERGENCY_MINUTES",      "15"))   # น�
 TIME_EXIT_MINUTES      = int(os.getenv("TIME_EXIT_MINUTES",      "60"))   # นาทีที่ถือ position แล้วควรปิดหาก TP ไม่มา
 TRAILING_STOP_PCT      = float(os.getenv("TRAILING_STOP_PCT",    "0.5"))  # ขยับ SL มา breakeven เมื่อกำไรถึง 50% ของ TP distance
 
+# SL/TP multiplier ต่อ session (คูณกับ ATR_14)
+_SL_TP_BY_SESSION = {
+    "Night_Asia_1": (1.0, 1.5),   # 00:00-02:00 ตลาดนิ่ง — tight
+    "Night_Asia_2": (1.0, 1.5),   # 06:00-11:59 Asia ตลาดนิ่ง — tight
+    "Europe":       (1.5, 2.5),   # 12:00-17:59 กลางๆ
+    "US":           (1.5, 3.0),   # 18:00-23:59 volatile — กว้างได้
+    "Survival":     (1.0, 1.5),   # weekend — tight
+}
+_SL_TP_DEFAULT = (1.5, 2.5)
+
 if _DB_IS_POSTGRES:
     import psycopg2
     import psycopg2.extras
@@ -834,6 +844,23 @@ def get_daily_pnl(avg_cost: float = 0.0) -> float:
     return round(pnl, 2)
 
 
+def compute_sl_tp(action: str, price: float, atr: float, session_name: str = None) -> tuple:
+    """
+    คำนวณ SL และ TP จาก ATR ตาม session
+    คืน (stop_loss_price, take_profit_price)
+    """
+    sl_mult, tp_mult = _SL_TP_BY_SESSION.get(session_name, _SL_TP_DEFAULT)
+    if action == "BUY":
+        sl = round(price - atr * sl_mult, 2)
+        tp = round(price + atr * tp_mult, 2)
+    elif action == "SELL":
+        sl = round(price + atr * sl_mult, 2)
+        tp = round(price - atr * tp_mult, 2)
+    else:
+        sl, tp = 0.0, 0.0
+    return sl, tp
+
+
 def get_open_position_age() -> float:
     """
     คืนอายุของ position ที่เปิดอยู่ในหน่วยนาที
@@ -1201,8 +1228,7 @@ score≥+3=BUY, ≤-3=SELL, else=HOLD
 - สำรองเงินสดขั้นต่ำ (buffer): {CASH_BUFFER_THB:,} บาท (ห้ามใช้เงินส่วนนี้)
 - เงินสดที่ใช้ได้จริง = cash_balance - {CASH_BUFFER_THB:,} บาท
 - ถ้าเงินสดที่ใช้ได้จริง < {MIN_TRADE_AMOUNT_THB:,} บาท → trade_amount_thb = 0, action = HOLD
-- Stop Loss ต้องไม่เกิน 5% ของ trade_amount_thb (~50 บาทต่อ 1,000 บาท)
-- Take Profit เป้าหมาย 8-10% ของ trade_amount_thb (R:R ≥ 1:2)
+- Stop Loss และ Take Profit: ระบบคำนวณจาก ATR ให้อัตโนมัติ — ใส่ค่าประมาณใน JSON ได้ ระบบจะ override
 - ห้ามเปิด position ซ้อนกัน (ถ้า total_gold > 0 และยังไม่ปิด → ห้าม BUY เพิ่ม ยกเว้นมี signal แข็งแกร่งมาก confidence ≥ 0.8)
 
 **วิธีคำนวณ trade_amount_thb:**
@@ -2256,6 +2282,19 @@ def run_agent() -> dict:
         total_gold=portfolio.get("total_gold", 0.0),
         score_threshold=session["score_threshold"] if session else 3,
     )
+
+    # --- Override SL/TP ด้วยการคำนวณจาก ATR ตาม session ---
+    _action = decision.get("action", "HOLD")
+    if _action in ("BUY", "SELL"):
+        _session_name = session["name"] if session else None
+        _atr = float(row.get("ATR_14", 0))
+        if _atr > 0:
+            _sl, _tp = compute_sl_tp(_action, price, _atr, _session_name)
+            _sl_m, _tp_m = _SL_TP_BY_SESSION.get(_session_name, _SL_TP_DEFAULT)
+            print(f"[SL/TP] Override ATR-based (session={_session_name}, SL={_sl_m}×ATR, TP={_tp_m}×ATR)")
+            print(f"[SL/TP] LLM: SL={decision.get('stop_loss_price')} TP={decision.get('take_profit_price')} → Code: SL={_sl} TP={_tp}")
+            decision["stop_loss_price"]   = _sl
+            decision["take_profit_price"] = _tp
 
     print(f"\n{'-'*55}")
     print(f"  Session     : {session['name'] if session else 'N/A'} | "
