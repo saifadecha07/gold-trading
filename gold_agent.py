@@ -1712,7 +1712,7 @@ def save_trade(decision: dict):
         VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
     """
     params = (
-        datetime.now().isoformat(),
+        now_thai().isoformat(),
         decision.get("action"),
         decision.get("trade_amount_thb", 0),
         decision.get("stop_loss_price"),
@@ -1825,6 +1825,107 @@ def execute_trade(decision: dict, gold_price: dict, portfolio: dict = None) -> b
 def _tg_escape(text: str) -> str:
     """Escape HTML special characters for Telegram HTML parse mode."""
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+# ==========================================
+# TP/SL REAL-TIME MONITOR
+# ==========================================
+_tp_sl_alert_sent: dict = {}   # { "TP" | "SL": timestamp ที่ส่งล่าสุด }
+
+def _fetch_xauusd_price() -> float:
+    """ดึงราคา XAU/USD ปัจจุบัน — 1 API call (Twelve Data /price endpoint)"""
+    _td_rate_guard()
+    resp = requests.get(
+        "https://api.twelvedata.com/price",
+        params={"symbol": "XAU/USD", "apikey": TWELVE_DATA_API_KEY},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if "price" not in data:
+        raise ValueError(f"Twelve Data price error: {data}")
+    return float(data["price"])
+
+
+def check_tp_sl_alert() -> None:
+    """
+    ตรวจสอบราคา XAU/USD ทุก 5 นาที ว่าชน TP หรือ SL ไหม
+    ถ้าชน → ส่ง Telegram alert ให้ user ปิด position
+    ป้องกัน spam: alert เดิมส่งซ้ำได้ทุก 30 นาทีเท่านั้น
+    """
+    # 1. ตรวจว่ามี open position ไหม
+    try:
+        portfolio = fetch_portfolio()
+    except Exception as e:
+        print(f"[TP/SL] fetch_portfolio failed: {e}")
+        return
+    if portfolio.get("total_gold", 0) <= 1e-6:
+        return  # ไม่มีทองในพอร์ต
+
+    # 2. หา TP/SL จาก BUY signal ล่าสุด
+    try:
+        trades = fetch_recent_trades(days=7)
+    except Exception as e:
+        print(f"[TP/SL] fetch_recent_trades failed: {e}")
+        return
+    last_buy = next((t for t in trades if str(t.get("action", "")).upper() == "BUY"), None)
+    if not last_buy:
+        return
+    tp = float(last_buy.get("take_profit_price") or 0)
+    sl = float(last_buy.get("stop_loss_price") or 0)
+    if tp <= 0 or sl <= 0:
+        return
+
+    # 3. ดึงราคา XAU/USD (1 call)
+    try:
+        price = _fetch_xauusd_price()
+    except Exception as e:
+        print(f"[TP/SL] ดึงราคาล้มเหลว: {e}")
+        return
+
+    print(f"[TP/SL] XAU/USD={price:.2f} | TP={tp:.2f} | SL={sl:.2f}")
+
+    # 4. ตรวจสอบและส่ง alert (spam guard 30 นาที)
+    now_ts  = time.time()
+    cooldown = 30 * 60  # 30 นาที
+
+    def _should_alert(key: str) -> bool:
+        last = _tp_sl_alert_sent.get(key, 0)
+        return now_ts - last > cooldown
+
+    if price >= tp and _should_alert("TP"):
+        _tp_sl_alert_sent["TP"] = now_ts
+        msg = (
+            f"🎯 <b>TP HIT!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"💰 ราคาปัจจุบัน: <b>{price:,.2f} USD</b>\n"
+            f"🎯 Take Profit: <b>{tp:,.2f} USD</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"✅ พิจารณา <b>SELL</b> เพื่อทำกำไร\n"
+            f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+        )
+        try:
+            _tg_send(msg)
+            print("[TP/SL] ✅ TP alert sent")
+        except Exception as e:
+            print(f"[TP/SL] Telegram failed: {e}")
+
+    elif price <= sl and _should_alert("SL"):
+        _tp_sl_alert_sent["SL"] = now_ts
+        msg = (
+            f"🛑 <b>SL HIT!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"💰 ราคาปัจจุบัน: <b>{price:,.2f} USD</b>\n"
+            f"🛑 Stop Loss: <b>{sl:,.2f} USD</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"⚠️ พิจารณา <b>SELL</b> เพื่อตัดขาดทุน\n"
+            f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+        )
+        try:
+            _tg_send(msg)
+            print("[TP/SL] 🛑 SL alert sent")
+        except Exception as e:
+            print(f"[TP/SL] Telegram failed: {e}")
 
 
 def _tg_send(text: str):
