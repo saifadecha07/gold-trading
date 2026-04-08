@@ -59,7 +59,7 @@ GEMINI_FALLBACK_MODEL  = os.getenv("GEMINI_FALLBACK_MODEL",  "gemini-3-flash-pre
 # --- Quota & Session ---
 QUOTA_MIN_TRADES      = int(os.getenv("QUOTA_MIN_TRADES",      "2"))    # จำนวนการเทรดขั้นต่ำต่อ session
 ALPHA_SCORE_THRESHOLD  = int(os.getenv("ALPHA_SCORE_THRESHOLD",  "5"))    # Phase 1: Alpha Hunter (เพิ่มจาก 4 → 5)
-QUOTA_SCORE_THRESHOLD  = int(os.getenv("QUOTA_SCORE_THRESHOLD",  "2"))    # Phase 2: Quota Filler
+QUOTA_SCORE_THRESHOLD  = int(os.getenv("QUOTA_SCORE_THRESHOLD",  "3"))    # Phase 2: Quota Filler
 SPREAD_LIMIT_THB       = int(os.getenv("SPREAD_LIMIT_THB",       "125"))  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
 EMERGENCY_MINUTES      = int(os.getenv("EMERGENCY_MINUTES",      "15"))   # นาทีที่เหลือที่จะ trigger emergency
 TIME_EXIT_MINUTES      = int(os.getenv("TIME_EXIT_MINUTES",      "60"))   # นาทีที่ถือ position แล้วควรปิดหาก TP ไม่มา
@@ -1895,11 +1895,30 @@ def _fetch_xauusd_price() -> float:
     return float(data["price"])
 
 
+def _save_mini_sell(reason: str, price: float, sl: float, tp: float) -> None:
+    """บันทึก SELL signal จาก mini-check (TP/SL hit) ลง trades table"""
+    decision = {
+        "action": "SELL",
+        "trade_amount_thb": 0,  # user บันทึก transaction จริงเอง
+        "stop_loss_price": sl,
+        "take_profit_price": tp,
+        "confidence_score": 0.9,
+        "reasoning": reason,
+    }
+    try:
+        save_trade(decision)
+        print(f"[TP/SL] SELL signal saved: {reason}")
+    except Exception as e:
+        print(f"[TP/SL] save_trade failed: {e}")
+
+
 def check_tp_sl_alert() -> None:
     """
-    ตรวจสอบราคา XAU/USD ทุก 5 นาที ว่าชน TP หรือ SL ไหม
-    ถ้าชน → ส่ง Telegram alert ให้ user ปิด position
-    ป้องกัน spam: alert เดิมส่งซ้ำได้ทุก 30 นาทีเท่านั้น
+    Mini-check ทุก 5 นาที: ดึงราคา XAU/USD 1 call
+    - ถ้า TP hit → save SELL signal + Telegram alert
+    - ถ้า SL hit → save SELL signal + Telegram alert
+    - ถ้าราคาถึง Trailing trigger → Telegram alert ให้ย้าย SL
+    spam guard: แต่ละ event ส่งซ้ำได้ทุก 30 นาที
     """
     # 1. ตรวจว่ามี open position ไหม
     try:
@@ -1933,49 +1952,73 @@ def check_tp_sl_alert() -> None:
 
     print(f"[TP/SL] XAU/USD={price:.2f} | TP={tp:.2f} | SL={sl:.2f}")
 
-    # 4. ตรวจสอบและส่ง alert (spam guard 30 นาที)
-    now_ts  = time.time()
-    cooldown = 30 * 60  # 30 นาที
+    now_ts   = time.time()
+    cooldown = 30 * 60
 
     def _should_alert(key: str) -> bool:
-        last = _tp_sl_alert_sent.get(key, 0)
-        return now_ts - last > cooldown
+        return now_ts - _tp_sl_alert_sent.get(key, 0) > cooldown
 
     if price >= tp and _should_alert("TP"):
         _tp_sl_alert_sent["TP"] = now_ts
-        msg = (
-            f"🎯 <b>TP HIT!</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"💰 ราคาปัจจุบัน: <b>{price:,.2f} USD</b>\n"
-            f"🎯 Take Profit: <b>{tp:,.2f} USD</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"✅ พิจารณา <b>SELL</b> เพื่อทำกำไร\n"
-            f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
-        )
+        reason = f"TP HIT: ราคา {price:,.2f} ≥ TP {tp:,.2f} — mini-check auto SELL signal"
+        _save_mini_sell(reason, price, sl, tp)
         try:
-            _tg_send(msg)
-            print("[TP/SL] ✅ TP alert sent")
+            _tg_send(
+                f"🎯 <b>TP HIT — SELL Signal สร้างแล้ว</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"💰 ราคา: <b>{price:,.2f} USD</b>\n"
+                f"🎯 TP: <b>{tp:,.2f} USD</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"✅ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
+                f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
+                f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            print("[TP/SL] ✅ TP hit — SELL signal saved + alert sent")
         except Exception as e:
             print(f"[TP/SL] Telegram failed: {e}")
 
     elif price <= sl and _should_alert("SL"):
         _tp_sl_alert_sent["SL"] = now_ts
-        msg = (
-            f"🛑 <b>SL HIT!</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"💰 ราคาปัจจุบัน: <b>{price:,.2f} USD</b>\n"
-            f"🛑 Stop Loss: <b>{sl:,.2f} USD</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"⚠️ พิจารณา <b>SELL</b> เพื่อตัดขาดทุน\n"
-            f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
-        )
+        reason = f"SL HIT: ราคา {price:,.2f} ≤ SL {sl:,.2f} — mini-check auto SELL signal"
+        _save_mini_sell(reason, price, sl, tp)
         try:
-            _tg_send(msg)
-            print("[TP/SL] 🛑 SL alert sent")
+            _tg_send(
+                f"🛑 <b>SL HIT — SELL Signal สร้างแล้ว</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"💰 ราคา: <b>{price:,.2f} USD</b>\n"
+                f"🛑 SL: <b>{sl:,.2f} USD</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
+                f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
+                f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            print("[TP/SL] 🛑 SL hit — SELL signal saved + alert sent")
         except Exception as e:
             print(f"[TP/SL] Telegram failed: {e}")
 
-    # 5. Trailing Stop — ขยับ SL มา breakeven เมื่อกำไรถึง TRAILING_STOP_PCT ของ TP distance
+    # 5. TIME_EXIT — ถ้าถือ position เกิน TIME_EXIT_MINUTES ให้ force SELL ทันที (ไม่รอ scheduler)
+    position_age_mini = get_open_position_age()
+    if position_age_mini >= TIME_EXIT_MINUTES and _should_alert("TIME_EXIT"):
+        _tp_sl_alert_sent["TIME_EXIT"] = now_ts
+        reason = f"TIME-EXIT (mini-check): ถือ position นาน {position_age_mini:.0f} นาที (≥ {TIME_EXIT_MINUTES} นาที) — ปิด position เพื่อรักษาทุนและนับ quota"
+        _save_mini_sell(reason, price, sl, tp)
+        try:
+            _tg_send(
+                f"⏱️ <b>TIME-EXIT — SELL Signal สร้างแล้ว</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⏱️ ถือ position: <b>{position_age_mini:.0f} นาที</b> (≥ {TIME_EXIT_MINUTES} นาที)\n"
+                f"💰 ราคา: <b>{price:,.2f} USD</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
+                f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
+                f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            print(f"[TP/SL] ⏱️ TIME-EXIT (mini-check) — SELL signal saved + alert sent")
+        except Exception as e:
+            print(f"[TP/SL] Telegram failed: {e}")
+        return  # ไม่ต้องเช็ค Trailing Stop แล้ว
+
+    # 6. Trailing Stop — ขยับ SL มา breakeven เมื่อกำไรถึง TRAILING_STOP_PCT ของ TP distance
     else:
         # ประมาณ entry price จาก midpoint ของ sl-tp เพราะไม่ได้เก็บราคา entry จริงใน trades table
         entry_est   = (sl + tp) / 2
