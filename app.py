@@ -59,6 +59,8 @@ scheduler = BackgroundScheduler(timezone="UTC")
 scheduler.add_job(_scheduled_run, "interval", minutes=30, id="signal_agent",
                   max_instances=1, coalesce=True,
                   next_run_time=datetime.now(timezone.utc) + timedelta(minutes=1))
+scheduler.add_job(agent.check_tp_sl_alert, "interval", minutes=5, id="tp_sl_monitor",
+                  max_instances=1, coalesce=True)
 scheduler.start()
 # Set initial next_run_at after scheduler starts
 _job = scheduler.get_job("signal_agent")
