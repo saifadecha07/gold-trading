@@ -58,11 +58,12 @@ GEMINI_FALLBACK_MODEL  = os.getenv("GEMINI_FALLBACK_MODEL",  "gemini-3-flash-pre
 
 # --- Quota & Session ---
 QUOTA_MIN_TRADES      = int(os.getenv("QUOTA_MIN_TRADES",      "2"))    # จำนวนการเทรดขั้นต่ำต่อ session
-ALPHA_SCORE_THRESHOLD = int(os.getenv("ALPHA_SCORE_THRESHOLD", "4"))    # Phase 1: Alpha Hunter
-QUOTA_SCORE_THRESHOLD = int(os.getenv("QUOTA_SCORE_THRESHOLD", "2"))    # Phase 2: Quota Filler
-SPREAD_LIMIT_THB      = int(os.getenv("SPREAD_LIMIT_THB",      "125"))  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
-EMERGENCY_MINUTES     = int(os.getenv("EMERGENCY_MINUTES",     "15"))   # นาทีที่เหลือที่จะ trigger emergency
-TIME_EXIT_MINUTES     = int(os.getenv("TIME_EXIT_MINUTES",     "60"))   # นาทีที่ถือ position แล้วควรปิดหาก TP ไม่มา
+ALPHA_SCORE_THRESHOLD  = int(os.getenv("ALPHA_SCORE_THRESHOLD",  "5"))    # Phase 1: Alpha Hunter (เพิ่มจาก 4 → 5)
+QUOTA_SCORE_THRESHOLD  = int(os.getenv("QUOTA_SCORE_THRESHOLD",  "2"))    # Phase 2: Quota Filler
+SPREAD_LIMIT_THB       = int(os.getenv("SPREAD_LIMIT_THB",       "125"))  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
+EMERGENCY_MINUTES      = int(os.getenv("EMERGENCY_MINUTES",      "15"))   # นาทีที่เหลือที่จะ trigger emergency
+TIME_EXIT_MINUTES      = int(os.getenv("TIME_EXIT_MINUTES",      "60"))   # นาทีที่ถือ position แล้วควรปิดหาก TP ไม่มา
+TRAILING_STOP_PCT      = float(os.getenv("TRAILING_STOP_PCT",    "0.5"))  # ขยับ SL มา breakeven เมื่อกำไรถึง 50% ของ TP distance
 
 if _DB_IS_POSTGRES:
     import psycopg2
@@ -657,15 +658,24 @@ def fetch_all_news(limit_each=3): ### Checked
 # ==========================================
 
 # กำหนด session ตามเวลาไทย (24h)
+# Night_Asia แบ่งเป็น 2 sub-window แต่นับ quota รวมกัน (quota_group เดียวกัน)
+# 02:01-05:59 ตลาดทองปิด — ไม่เทรด (จัดการใน _is_market_closed())
 _SESSIONS_WEEKDAY = [
-    {"name": "Late_US",   "start_h": 0,  "start_m": 0,  "end_h": 2,  "end_m": 0,  "style": "Momentum & Divergence"},
-    {"name": "Asia_Thai", "start_h": 6,  "start_m": 0,  "end_h": 11, "end_m": 59, "style": "Thai Gold Arbitrage & Range"},
-    {"name": "Europe",    "start_h": 12, "start_m": 0,  "end_h": 17, "end_m": 59, "style": "Trend Breakout"},
-    {"name": "US",        "start_h": 18, "start_m": 0,  "end_h": 23, "end_m": 59, "style": "News-Driven Intelligence"},
+    {"name": "Night_Asia_1", "start_h": 0,  "start_m": 0,  "end_h": 2,  "end_m": 0,  "style": "Momentum & Divergence",       "quota_group": "Night_Asia"},
+    {"name": "Night_Asia_2", "start_h": 6,  "start_m": 0,  "end_h": 11, "end_m": 59, "style": "Thai Gold Arbitrage & Range",  "quota_group": "Night_Asia"},
+    {"name": "Europe",       "start_h": 12, "start_m": 0,  "end_h": 17, "end_m": 59, "style": "Trend Breakout",               "quota_group": "Europe"},
+    {"name": "US",           "start_h": 18, "start_m": 0,  "end_h": 23, "end_m": 59, "style": "News-Driven Intelligence",     "quota_group": "US"},
 ]
 _SESSIONS_WEEKEND = [
     {"name": "Survival",  "start_h": 9,  "start_m": 30, "end_h": 17, "end_m": 30, "style": "Survival & Micro-Trading"},
 ]
+
+
+def _is_market_closed(now: datetime) -> bool:
+    """ตลาดทองไทยปิด 02:01-05:59 วันจันทร์-ศุกร์"""
+    if now.weekday() >= 5:
+        return False  # weekend ใช้ session Survival แทน
+    return now.hour == 2 and now.minute >= 1 or 3 <= now.hour <= 5
 
 
 def get_current_session(now: datetime = None) -> dict:
@@ -693,11 +703,20 @@ def get_current_session(now: datetime = None) -> dict:
             score_threshold = ALPHA_SCORE_THRESHOLD if phase == "alpha" else QUOTA_SCORE_THRESHOLD
             is_emergency    = remaining_min < EMERGENCY_MINUTES
 
+            # คำนวณ quota_start/quota_end สำหรับ quota_group (นับข้าม sub-session)
+            quota_group = s.get("quota_group", s["name"])
+            group_sessions = [x for x in sessions if x.get("quota_group", x["name"]) == quota_group]
+            quota_start = now.replace(hour=group_sessions[0]["start_h"], minute=group_sessions[0]["start_m"], second=0, microsecond=0)
+            quota_end   = now.replace(hour=group_sessions[-1]["end_h"],  minute=group_sessions[-1]["end_m"],  second=59, microsecond=999999)
+
             return {
                 "name":            s["name"],
                 "style":           s["style"],
                 "start":           session_start,
                 "end":             session_end,
+                "quota_start":     quota_start,
+                "quota_end":       quota_end,
+                "quota_group":     quota_group,
                 "is_weekend":      is_weekend,
                 "phase":           phase,
                 "score_threshold": score_threshold,
@@ -1161,7 +1180,7 @@ def generate_session_state(session: dict, trade_count: int, position_age_min: fl
 MIN_TRADE_AMOUNT_THB  = int(os.getenv("MIN_TRADE_AMOUNT_THB", "1000"))
 CASH_BUFFER_THB       = int(os.getenv("CASH_BUFFER_THB",      "0"))
 MAX_DAILY_LOSS_THB    = int(os.getenv("MAX_DAILY_LOSS_THB",   "150"))
-MAX_SESSION_LOSS_THB  = int(os.getenv("MAX_SESSION_LOSS_THB", "75"))
+MAX_SESSION_LOSS_THB  = int(os.getenv("MAX_SESSION_LOSS_THB", "50"))
 
 
 def create_master_prompt(tech_state, macro_state, news_state, history_state="", portfolio_state="", session_state="", htf_state=""):
@@ -1930,6 +1949,28 @@ def check_tp_sl_alert() -> None:
         except Exception as e:
             print(f"[TP/SL] Telegram failed: {e}")
 
+    # 5. Trailing Stop — ขยับ SL มา breakeven เมื่อกำไรถึง TRAILING_STOP_PCT ของ TP distance
+    else:
+        # ประมาณ entry price จาก midpoint ของ sl-tp เพราะไม่ได้เก็บราคา entry จริงใน trades table
+        entry_est   = (sl + tp) / 2
+        tp_distance = tp - entry_est
+        trigger     = entry_est + tp_distance * TRAILING_STOP_PCT
+        if price >= trigger and sl < entry_est and _should_alert("TRAIL"):
+            _tp_sl_alert_sent["TRAIL"] = now_ts
+            msg = (
+                f"📈 <b>Trailing Stop — ย้าย SL มา Breakeven</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"💰 ราคาปัจจุบัน: <b>{price:,.2f} USD</b>\n"
+                f"🎯 Trigger ที่ {TRAILING_STOP_PCT:.0%} ของ TP: <b>{trigger:,.2f} USD</b>\n"
+                f"➡️ ย้าย SL จาก <b>{sl:,.2f}</b> → <b>{entry_est:,.2f} USD</b> (breakeven)\n"
+                f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            try:
+                _tg_send(msg)
+                print(f"[TP/SL] 📈 Trailing stop alert sent (trigger={trigger:.2f})")
+            except Exception as e:
+                print(f"[TP/SL] Telegram failed: {e}")
+
 
 def _tg_send(text: str):
     """ส่งข้อความไปยัง Telegram — ตัด message ถ้าเกิน 4096 chars."""
@@ -2020,18 +2061,44 @@ def run_agent() -> dict:
     print(f"  GOLD SIGNAL AGENT — {now.strftime('%Y-%m-%d %H:%M:%S')}")
     print(sep)
 
+    # --- Market closed guard (02:01-05:59 วันธรรมดา) ---
+    if _is_market_closed(now):
+        print("[MARKET] ตลาดทองปิด (02:01-05:59) — HOLD อัตโนมัติ")
+        # ถ้ามี open position ค้างอยู่ ส่ง Telegram แจ้ง
+        try:
+            _pf = fetch_portfolio()
+            if _pf.get("total_gold", 0) > 1e-6:
+                _tg_send(
+                    f"⚠️ <b>ตลาดปิด — มี Open Position ค้างอยู่</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🥇 ทองที่ถือ: <b>{_pf['total_gold']:.4f} บาทน้ำหนัก</b>\n"
+                    f"💰 ราคาทุน: <b>{_pf.get('avg_cost',0):,.0f} บาท</b>\n"
+                    f"⏰ ตลาดเปิดใหม่: <b>06:00 น.</b>\n"
+                    f"📅 {now.strftime('%Y-%m-%d %H:%M:%S')}"
+                )
+        except Exception:
+            pass
+        decision = {
+            "action": "HOLD", "trade_amount_thb": 0,
+            "stop_loss_price": 0, "take_profit_price": 0,
+            "confidence_score": 0.1,
+            "reasoning": "ตลาดทองปิดช่วง 02:01-05:59 น. — รอตลาดเปิด 06:00 น.",
+        }
+        save_trade(decision)
+        return decision
+
     # --- Session & Quota check ---
     session = get_current_session(now)
     if session:
-        trade_count = get_session_trade_count(session["start"], session["end"])
+        # นับ quota ตาม quota_group (Late_US+Asia_Thai นับรวมกัน)
+        trade_count = get_session_trade_count(session["quota_start"], session["quota_end"])
         print(
-            f"[SESSION] {session['name']} | {session['phase'].upper()} | "
+            f"[SESSION] {session['name']} (group: {session['quota_group']}) | {session['phase'].upper()} | "
             f"Quota {trade_count}/{QUOTA_MIN_TRADES} | "
             f"{session['remaining_min']:.0f} min left"
             + (" | ⚠️  EMERGENCY" if session["is_emergency"] else "")
         )
         is_emergency = session["is_emergency"] and (trade_count < QUOTA_MIN_TRADES)
-        # ถ้าครบ quota แล้ว ไม่ต้อง emergency อีก
         quota_met    = trade_count >= QUOTA_MIN_TRADES
     else:
         print("[SESSION] Outside all trading sessions — running analysis only (no quota)")
@@ -2069,6 +2136,31 @@ def run_agent() -> dict:
         return decision
 
     print(f"[RISK] Session P&L: {session_pnl:+,.0f} บาท (limit: -{MAX_SESSION_LOSS_THB:,} บาท) | Daily: {daily_pnl:+,.0f} บาท (limit: -{MAX_DAILY_LOSS_THB:,} บาท)")
+
+    # --- TIME-EXIT hard rule ---
+    position_age_min = get_open_position_age()
+    if position_age_min >= TIME_EXIT_MINUTES and _portfolio_for_guard.get("total_gold", 0) > 1e-6:
+        print(f"[TIME-EXIT] ถือ position {position_age_min:.0f} นาที ≥ {TIME_EXIT_MINUTES} นาที — Force SELL")
+        decision = {
+            "action": "SELL",
+            "trade_amount_thb": round(_portfolio_for_guard.get("total_gold", 0) * _portfolio_for_guard.get("avg_cost", 0)),
+            "stop_loss_price": 0,
+            "take_profit_price": 0,
+            "confidence_score": 0.5,
+            "reasoning": f"TIME-EXIT: ถือ position นาน {position_age_min:.0f} นาที (≥ {TIME_EXIT_MINUTES} นาที) — ปิด position เพื่อรักษาทุนและนับ quota",
+        }
+        save_trade(decision)
+        try:
+            _tg_send(
+                f"⏱️ <b>TIME-EXIT</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"ถือ position มา <b>{position_age_min:.0f} นาที</b> — TP/SL ยังไม่ถึง\n"
+                f"⚠️ ควร <b>SELL</b> เพื่อปิด position\n"
+                f"⏰ {now.strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+        except Exception:
+            pass
+        return decision
 
     # --- 1. Indicators ---
     # Phase 2 (quota filler) ใช้ 5m เพิ่มเติมสำหรับ scalping context
