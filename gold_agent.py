@@ -1092,7 +1092,7 @@ def generate_session_state(session: dict, trade_count: int, position_age_min: fl
 # 6. MASTER PROMPT ASSEMBLY
 # ==========================================
 MIN_TRADE_AMOUNT_THB  = int(os.getenv("MIN_TRADE_AMOUNT_THB", "1000"))
-CASH_BUFFER_THB       = int(os.getenv("CASH_BUFFER_THB",      "500"))
+CASH_BUFFER_THB       = int(os.getenv("CASH_BUFFER_THB",      "0"))
 MAX_DAILY_LOSS_THB    = int(os.getenv("MAX_DAILY_LOSS_THB",   "150"))
 
 
