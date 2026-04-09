@@ -1069,12 +1069,32 @@ async function loadHistory() {
   } catch(e) { console.error("History error", e); }
 }
 
-// ── Timezone helper: UTC → Asia/Bangkok (UTC+7) ──────────────────────────────
-function _toThaiTime(utcStr) {
-  if (!utcStr) return "—";
-  const iso = utcStr.includes("T") ? utcStr : utcStr.replace(" ", "T");
-  const d = new Date(iso.includes("Z") || iso.includes("+") ? iso : iso + "Z");
-  return d.toLocaleString("sv-SE", { timeZone: "Asia/Bangkok" });
+// ── Time helpers: keep naive timestamps as Thailand local time ───────────────
+const THAI_TZ = "Asia/Bangkok";
+
+function _hasTimezoneInfo(isoStr) {
+  return /(?:Z|[+-]\d{2}:\d{2})$/.test(isoStr);
+}
+
+function _normalizeDateTimeText(value) {
+  return String(value).replace("T", " ").slice(0, 19);
+}
+
+function _thaiNowInputValue() {
+  return new Date()
+    .toLocaleString("sv-SE", { timeZone: THAI_TZ, hour12: false })
+    .replace(",", "")
+    .replace(" ", "T")
+    .slice(0, 16);
+}
+
+function _toThaiTime(value) {
+  if (!value) return "—";
+  const iso = String(value).includes("T") ? String(value) : String(value).replace(" ", "T");
+  if (!_hasTimezoneInfo(iso)) return _normalizeDateTimeText(iso);
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return _normalizeDateTimeText(iso);
+  return d.toLocaleString("sv-SE", { timeZone: THAI_TZ, hour12: false }).replace(",", "");
 }
 
 // ── Latest Decision (auto) ────────────────────────────────────────────────────
@@ -1301,9 +1321,7 @@ function txnCalcFrom(changedField) {
 function setDefaultTxnTime() {
   const el = document.getElementById("txnTimestamp");
   if (!el) return;
-  const now = new Date();
-  now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
-  el.value = now.toISOString().slice(0, 16);
+  el.value = _thaiNowInputValue();
 }
 
 async function loadTransactions() {
@@ -1321,7 +1339,7 @@ async function loadTransactions() {
       const cls   = t.type === "BUY" ? "action-buy" : "action-sell";
       const label = t.type === "BUY" ? "ซื้อ" : "ขาย";
       const total = Math.round(t.gold_weight * t.price_per_unit).toLocaleString("th-TH");
-      const ts    = t.timestamp ? t.timestamp.replace("T", " ").slice(0, 16) : "—";
+      const ts    = _toThaiTime(t.timestamp).slice(0, 16);
       return `<tr>
         <td>${ts}</td>
         <td><span class="${cls}">${label}</span></td>
