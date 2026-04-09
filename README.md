@@ -92,12 +92,15 @@ docker compose down -v
 GEMINI_API_KEY=your_gemini_api_key
 FINNHUB_API_KEY=your_finnhub_api_key
 ALPHA_VANTAGE_API_KEY=your_alpha_vantage_api_key
+TRADE_LOG_API_KEY=your_team_trade_log_api_key
+TRADE_LOG_BASE_URL=https://goldtrade-logs-api.poonnatuch.workers.dev
 
 # Optional: ถ้าจะใช้ PostgreSQL แทน SQLite
 # DATABASE_URL=postgresql://gold:gold@db:5432/gold_db
 ```
 
 > **หมายเหตุ:** ค่าเริ่มต้นใช้ **SQLite** (เก็บใน Docker volume `/data`) ไม่ต้องตั้งค่า PostgreSQL ก็ใช้งานได้เลย
+> หากต้องส่งงานตาม `student-guide.md` ต้องตั้ง `TRADE_LOG_API_KEY` ด้วย เพราะระบบจะส่งทุก signal ไปยัง Trade Log API กลางผ่าน `POST /logs`
 
 ---
 
