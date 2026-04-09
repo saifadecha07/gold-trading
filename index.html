@@ -261,19 +261,6 @@
   .txn-delete:hover { text-decoration:underline; }
   @media(max-width:1024px) { .pf-summary-grid { grid-template-columns:repeat(2,1fr); } }
 
-  /* ── AI Results Tab ────────────────────────────────── */
-  .pred-stats-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; margin-bottom:24px; }
-  .pred-stat-card { background:#fff; border-radius:12px; padding:18px 20px; box-shadow:0 1px 4px rgba(0,0,0,.06); text-align:center; }
-  .pred-stat-big { font-size:32px; font-weight:800; margin-bottom:4px; }
-  .pred-stat-label { font-size:11px; color:#aaa; font-weight:600; letter-spacing:.7px; text-transform:uppercase; }
-  .correct-yes { color:#16a34a; font-weight:700; }
-  .correct-no  { color:#dc2626; font-weight:700; }
-  .correct-na  { color:#aaa; font-weight:600; }
-  .acc-charts-row { display:grid; grid-template-columns:260px 1fr; gap:16px; margin-bottom:24px; }
-  .acc-chart-card { background:#fff; border-radius:14px; padding:22px; box-shadow:0 1px 4px rgba(0,0,0,.06); }
-  .acc-donut-wrap { height:220px; display:flex; align-items:center; justify-content:center; }
-  .acc-bar-wrap { height:220px; }
-  @media(max-width:1024px) { .pred-stats-grid { grid-template-columns:repeat(2,1fr); } .acc-charts-row { grid-template-columns:1fr; } }
 </style>
 </head>
 <body>
@@ -304,7 +291,6 @@
     <button class="tab-btn active" id="tabBtnDashboard" onclick="switchTab('Dashboard', this)">Dashboard</button>
     <button class="tab-btn" id="tabBtnPortfolio" onclick="switchTab('Portfolio', this)">Portfolio</button>
     <button class="tab-btn" id="tabBtnTransaction" onclick="switchTab('Transaction', this)">Transaction</button>
-    <button class="tab-btn" id="tabBtnGoldChart" onclick="switchTab('GoldChart', this)">AI Results</button>
   </div>
 
   <!-- ── Tab: Dashboard ─────────────────────────────── -->
@@ -706,44 +692,6 @@
     </div>
   </div><!-- end tabTransaction -->
 
-  <!-- ── Tab: AI Results ──────────────────────────────── -->
-  <div id="tabGoldChart" class="tab-panel">
-
-    <!-- Stats -->
-    <div class="pred-stats-grid">
-      <div class="pred-stat-card">
-        <div class="pred-stat-label">ความแม่นยำสะสม (BUY/SELL)</div>
-        <div class="pred-stat-big" id="gcAccuracy" style="color:#3b82f6;">—</div>
-        <div style="font-size:12px;color:#aaa;" id="gcAccSub">— รายการ</div>
-      </div>
-      <div class="pred-stat-card">
-        <div class="pred-stat-label">ผลรอบล่าสุด</div>
-        <div class="pred-stat-big" id="gcLastResult" style="color:#888;">—</div>
-        <div style="font-size:12px;color:#aaa;" id="gcLastAction">รอข้อมูล</div>
-      </div>
-      <div class="pred-stat-card">
-        <div class="pred-stat-label">ถูก / ผิด / รอผล</div>
-        <div class="pred-stat-big" id="gcRatio" style="color:#555;">—</div>
-        <div style="font-size:12px;color:#aaa;" id="gcRatioSub">สัญญาณ BUY/SELL</div>
-      </div>
-    </div>
-
-    <!-- Charts -->
-    <div class="acc-charts-row">
-      <div class="acc-chart-card">
-        <div class="section-title" style="margin-bottom:14px;">สัดส่วนความแม่น</div>
-        <div class="acc-donut-wrap"><canvas id="accDonutChart"></canvas></div>
-      </div>
-      <div class="acc-chart-card">
-        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:14px;">
-          <div class="section-title" style="margin:0;">ผลแต่ละสัญญาณ (ล่าสุด 30 รายการ)</div>
-          <button class="run-btn" style="font-size:12px;padding:7px 16px;" onclick="loadPredictionAccuracy()">↺ Refresh</button>
-        </div>
-        <div class="acc-bar-wrap"><canvas id="accBarChart"></canvas></div>
-      </div>
-    </div>
-
-  </div><!-- end tabGoldChart -->
 
 </main>
 
@@ -1222,7 +1170,6 @@ function switchTab(name, btn) {
   btn.classList.add("active");
   if (name === "Portfolio")   loadPortfolio();
   if (name === "Transaction") { setDefaultTxnTime(); autoFillPrice(); loadTransactions(); }
-  if (name === "GoldChart")   loadPredictionAccuracy();
 }
 
 // ── Portfolio cash ────────────────────────────────────────────────────────────
@@ -1414,124 +1361,7 @@ async function deleteTransaction(id) {
   } catch(e) { console.error("Delete error", e); }
 }
 
-// ── AI Results accuracy ───────────────────────────────────────────────────────
-let _accDonut = null;
-let _accBar   = null;
 
-async function loadPredictionAccuracy() {
-  try {
-    const res  = await fetch(`${API}/api/prediction-accuracy`);
-    const json = await res.json();
-    if (!json.ok) return;
-    const { trades, summary } = json.data;
-
-    // ── Stats cards ──
-    const accEl  = document.getElementById("gcAccuracy");
-    const accSub = document.getElementById("gcAccSub");
-    if (summary.accuracy_pct != null) {
-      accEl.textContent  = summary.accuracy_pct + "%";
-      accEl.style.color  = summary.accuracy_pct >= 60 ? "#16a34a" : summary.accuracy_pct >= 40 ? "#f59e0b" : "#dc2626";
-      accSub.textContent = `จาก ${summary.correct}/${summary.actionable} รายการ (BUY/SELL)`;
-    } else {
-      accEl.textContent  = "N/A";
-      accSub.textContent = "ยังไม่มีข้อมูลเพียงพอ";
-    }
-
-    const lastEl  = document.getElementById("gcLastResult");
-    const lastAct = document.getElementById("gcLastAction");
-    const last = trades.find(t => t.action !== "HOLD" && t.is_correct !== null);
-    if (last) {
-      lastEl.textContent  = last.is_correct ? "✓ ถูก" : "✗ ผิด";
-      lastEl.style.color  = last.is_correct ? "#16a34a" : "#dc2626";
-      lastAct.textContent = `${last.action} · ${_toThaiTime(last.timestamp).slice(0,10)}`;
-    }
-
-    const actionable = trades.filter(t => t.action !== "HOLD");
-    const nCorrect  = actionable.filter(t => t.is_correct === true).length;
-    const nWrong    = actionable.filter(t => t.is_correct === false).length;
-    const nPending  = actionable.filter(t => t.is_correct === null).length;
-    document.getElementById("gcRatio").textContent  = `${nCorrect} / ${nWrong} / ${nPending}`;
-
-    // ── Donut chart ──
-    const donutCtx = document.getElementById("accDonutChart").getContext("2d");
-    if (_accDonut) _accDonut.destroy();
-    _accDonut = new Chart(donutCtx, {
-      type: "doughnut",
-      data: {
-        labels: ["ถูก", "ผิด", "รอผล"],
-        datasets: [{
-          data: [nCorrect, nWrong, nPending],
-          backgroundColor: ["#16a34a", "#dc2626", "#d1d5db"],
-          borderWidth: 2, borderColor: "#fff",
-        }]
-      },
-      options: {
-        responsive: true, maintainAspectRatio: false,
-        cutout: "65%",
-        plugins: {
-          legend: { position: "bottom", labels: { font: { size: 12 }, color: "#555", padding: 14 } },
-          tooltip: { callbacks: { label: ctx => ` ${ctx.label}: ${ctx.raw} รายการ` } }
-        },
-        animation: false,
-      }
-    });
-
-    // ── Bar chart (each signal) ──
-    const recent   = actionable.slice(0, 30).reverse();
-    const barLabels = recent.map(t => {
-      const dt = _toThaiTime(t.timestamp);
-      return (t.action === "BUY" ? "B " : "S ") + dt.slice(5, 10) + " " + dt.slice(11, 16);
-    });
-    const barColors = recent.map(t =>
-      t.is_correct === true  ? "rgba(22,163,74,0.75)"  :
-      t.is_correct === false ? "rgba(220,38,38,0.75)"  : "rgba(209,213,219,0.8)"
-    );
-    const barData = recent.map(t =>
-      t.is_correct === true ? 1 : t.is_correct === false ? -1 : 0.4
-    );
-
-    const barCtx = document.getElementById("accBarChart").getContext("2d");
-    if (_accBar) _accBar.destroy();
-    _accBar = new Chart(barCtx, {
-      type: "bar",
-      data: {
-        labels: barLabels,
-        datasets: [{
-          label: "ผลสัญญาณ",
-          data: barData,
-          backgroundColor: barColors,
-          borderRadius: 4, borderSkipped: false,
-        }]
-      },
-      options: {
-        responsive: true, maintainAspectRatio: false,
-        plugins: {
-          legend: { display: false },
-          tooltip: {
-            callbacks: {
-              label: (ctx) => {
-                const t = recent[ctx.dataIndex];
-                if (!t) return "";
-                const res = t.is_correct === true ? "✓ ถูก" : t.is_correct === false ? "✗ ผิด" : "รอผล";
-                const conf = t.confidence != null ? ` · confidence ${(t.confidence*100).toFixed(0)}%` : "";
-                return `${t.action} ${res}${conf}`;
-              }
-            }
-          }
-        },
-        scales: {
-          x: { ticks: { font: { size: 9 }, maxRotation: 55, color: "#999" }, grid: { display: false } },
-          y: {
-            display: false, min: -1.4, max: 1.4,
-            ticks: { display: false }, grid: { display: false },
-          }
-        },
-        animation: false,
-      }
-    });
-
-  } catch(e) { console.error("Prediction accuracy error", e); }
-}
 </script>
 </body>
 </html>
