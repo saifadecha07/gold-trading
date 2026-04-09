@@ -62,6 +62,7 @@ ALPHA_SCORE_THRESHOLD  = int(os.getenv("ALPHA_SCORE_THRESHOLD",  "5"))    # Phas
 QUOTA_SCORE_THRESHOLD  = int(os.getenv("QUOTA_SCORE_THRESHOLD",  "3"))    # Phase 2: Quota Filler
 SPREAD_LIMIT_THB       = int(os.getenv("SPREAD_LIMIT_THB",       "125"))  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
 EMERGENCY_MINUTES      = int(os.getenv("EMERGENCY_MINUTES",      "15"))   # นาทีที่เหลือที่จะ trigger emergency
+EMERGENCY_SCORE_THRESHOLD = int(os.getenv("EMERGENCY_SCORE_THRESHOLD", "2"))  # threshold ลดลงเมื่อ emergency + ขาด quota
 TIME_EXIT_MINUTES      = int(os.getenv("TIME_EXIT_MINUTES",      "60"))   # นาทีที่ถือ position แล้วควรปิดหาก TP ไม่มา
 TRAILING_STOP_PCT      = float(os.getenv("TRAILING_STOP_PCT",    "0.5"))  # ขยับ SL มา breakeven เมื่อกำไรถึง 50% ของ TP distance
 
@@ -2323,7 +2324,7 @@ def run_agent() -> dict:
         prompt, row, price, macro, cash_balance,
         gold_price=gold_thb, is_emergency=is_emergency,
         total_gold=portfolio.get("total_gold", 0.0),
-        score_threshold=session["score_threshold"] if session else 3,
+        score_threshold=(EMERGENCY_SCORE_THRESHOLD if is_emergency else session["score_threshold"]) if session else 3,
     )
 
     # --- Override SL/TP ด้วยการคำนวณจาก ATR ตาม session ---
