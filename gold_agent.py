@@ -36,6 +36,10 @@ FINNHUB_API_KEY       = os.getenv("FINNHUB_API_KEY")      or ""
 TWELVE_DATA_API_KEY   = os.getenv("TWELVE_DATA_API_KEY")  or ""
 TELEGRAM_BOT_TOKEN    = os.getenv("TELEGRAM_BOT_TOKEN")   or ""
 TELEGRAM_CHAT_ID      = os.getenv("TELEGRAM_CHAT_ID")    or ""
+TRADE_LOG_API_KEY     = os.getenv("TRADE_LOG_API_KEY")    or ""
+TRADE_LOG_BASE_URL    = (os.getenv("TRADE_LOG_BASE_URL") or "https://goldtrade-logs-api.poonnatuch.workers.dev").rstrip("/")
+TRADE_LOG_TIMEOUT_SEC = max(3, int(os.getenv("TRADE_LOG_TIMEOUT_SEC", "10")))
+TRADE_LOG_ENABLED     = os.getenv("TRADE_LOG_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 
 # ตรวจสอบ API keys ที่จำเป็น — crash เร็วพร้อมข้อความชัดเจน แทนที่จะ fail ลึกใน code
 _missing = [k for k, v in [
@@ -49,6 +53,9 @@ if _missing:
 # Telegram เป็น optional — แจ้งเตือนตอน startup แทนที่จะ fail เงียบๆ ตอน runtime
 if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
     print("[WARN] TELEGRAM_BOT_TOKEN หรือ TELEGRAM_CHAT_ID ไม่ได้ตั้งค่า — การแจ้งเตือน Telegram จะถูกปิด")
+
+if TRADE_LOG_ENABLED and not TRADE_LOG_API_KEY:
+    print("[WARN] TRADE_LOG_API_KEY ไม่ได้ตั้งค่า — ระบบจะบันทึก signal เฉพาะในฐานข้อมูลภายใน ยังไม่ส่งเข้า Trade Log API กลาง")
 
 LLM_MAX_RETRIES        = max(1, int(os.getenv("LLM_MAX_RETRIES", "3")))
 TD_MAX_WAIT_SEC        = int(os.getenv("TD_MAX_WAIT_SEC", "120"))  # max sleep ใน rate guard (ป้องกัน hang)
@@ -1751,6 +1758,66 @@ def load_history():
         conn.close()
 
 
+def send_trade_log(decision: dict) -> dict | None:
+    """
+    ส่ง signal ไปยัง Trade Log API กลางตาม student guide
+    required fields:
+    - action: BUY / SELL / HOLD
+    - price: ใช้ MARKET หากไม่มี execution price เฉพาะรายการ
+    - reason: ใช้ reasoning ของระบบ ห้ามว่าง
+    """
+    if not TRADE_LOG_ENABLED:
+        return None
+    if not TRADE_LOG_API_KEY:
+        print("[WARN] Skip Trade Log API — missing TRADE_LOG_API_KEY")
+        return None
+
+    action = str(decision.get("action", "")).upper().strip()
+    if action not in ("BUY", "SELL", "HOLD"):
+        raise ValueError(f"Trade Log API: invalid action '{action}'")
+
+    reason = str(decision.get("reasoning") or decision.get("reason") or "").strip()
+    if not reason:
+        raise ValueError("Trade Log API: reason is required")
+
+    raw_price = decision.get("log_price", decision.get("price", "MARKET"))
+    if isinstance(raw_price, str):
+        raw_price = raw_price.strip()
+    if raw_price in ("", None):
+        raw_price = "MARKET"
+
+    payload = {
+        "action": action,
+        "price": raw_price,
+        "reason": reason,
+        "signal_source": "gold_agent",
+        "confidence": float(decision.get("confidence_score", 0) or 0),
+        "trade_amount_thb": float(decision.get("trade_amount_thb", 0) or 0),
+        "stop_loss_price": float(decision.get("stop_loss_price", 0) or 0),
+        "take_profit_price": float(decision.get("take_profit_price", 0) or 0),
+        "logged_at_local": now_thai().isoformat(),
+    }
+
+    response = requests.post(
+        f"{TRADE_LOG_BASE_URL}/logs",
+        headers={
+            "Authorization": f"Bearer {TRADE_LOG_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json=payload,
+        timeout=TRADE_LOG_TIMEOUT_SEC,
+    )
+    response.raise_for_status()
+    data = response.json()
+    remote = data.get("data", {}) if isinstance(data, dict) else {}
+    print(
+        "[LOG API] Signal sent"
+        + (f" id={remote.get('id')}" if remote.get("id") else "")
+        + (f" created_at={remote.get('created_at')}" if remote.get("created_at") else "")
+    )
+    return data
+
+
 def save_trade(decision: dict):
     conn = _get_db()
     ph   = "%s" if _DB_IS_POSTGRES else "?"
@@ -1777,6 +1844,7 @@ def save_trade(decision: dict):
             conn.execute(sql, params)
         conn.commit()
         print("[LOG] Signal saved")
+        send_trade_log(decision)
     except Exception as e:
         print(f"[ERROR] save_trade failed — signal NOT saved: {e}")
         try:
