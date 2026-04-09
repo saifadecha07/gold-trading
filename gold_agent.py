@@ -2037,6 +2037,13 @@ def check_tp_sl_alert() -> None:
     if tp <= 0 or sl <= 0:
         return
 
+    # Guard: ถ้า TP/SL < 10,000 แสดงว่าเป็นค่าเก่าหน่วย XAU/USD (ก่อน migration เป็น THB)
+    # ราคาทองไทยต่ำสุดไม่ควรต่ำกว่า 10,000 THB/บาทน้ำหนัก จึงข้ามการเช็คเพื่อป้องกัน false trigger
+    _MIN_THB = 10_000
+    if tp < _MIN_THB or sl < _MIN_THB:
+        print(f"[TP/SL] SL={sl:.2f} TP={tp:.2f} ดูเหมือนค่าเก่าหน่วย USD — ข้ามการเช็ค (ต้องรอ BUY ใหม่ที่คำนวณเป็น THB)")
+        return
+
     # 3. ดึงราคาทองไทย ฮั่วเซ่งเฮง (ใช้ราคาไทยแทน XAU/USD เพื่อให้ตรงกับราคาที่ user ซื้อขายจริง)
     try:
         _gold_thb = fetch_current_gold_price()
