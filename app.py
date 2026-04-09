@@ -88,7 +88,6 @@ def _safe(v, digits=3):
 
 _market_cache: dict = {}   # { tf: {"data": ..., "expires": datetime} }
 _sparkline_cache: dict = {}
-_accuracy_cache: dict = {}
 
 def _get_cached(store, key, ttl_sec, build_fn):
     entry = store.get(key)
@@ -468,87 +467,6 @@ def api_portfolio():
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
-@app.route("/api/prediction-accuracy")
-def api_prediction_accuracy():
-    """Compare AI decisions against price 2h later (4 x 30m candles) — near real-time."""
-    CANDLES_AHEAD = 1  # 1 × 30m = 30 นาที
-
-    def _build():
-        history = agent.load_history()
-        trades  = history.get("trades", [])
-        empty   = {"trades": [], "summary": {"total": 0, "actionable": 0, "correct": 0, "accuracy_pct": None}}
-        if not trades:
-            return empty
-
-        df = agent._td_ohlcv("30min", outputsize=500)
-        if df.empty:
-            return empty
-
-        if df.index.tz is None:
-            df.index = df.index.tz_localize("UTC")
-        else:
-            df.index = df.index.tz_convert("UTC")
-
-        results = []
-        correct = 0
-        actionable = 0
-
-        for t in trades:
-            action = t.get("action", "HOLD")
-            ts_str = t.get("timestamp", "")
-            entry = {
-                "timestamp":  ts_str,
-                "action":     action,
-                "confidence": t.get("confidence_score"),
-                "sl":         t.get("stop_loss_price"),
-                "tp":         t.get("take_profit_price"),
-                "price_at":   None,
-                "price_next": None,
-                "pct_change": None,
-                "is_correct": None,
-            }
-            try:
-                ts  = pd.to_datetime(ts_str).tz_localize("Asia/Bangkok").tz_convert("UTC")
-                pos = df.index.searchsorted(ts)
-                if pos >= len(df):
-                    pos = len(df) - 1
-                price_at = float(df["Close"].iloc[pos])
-                entry["price_at"] = round(price_at, 2)
-
-                check_pos = pos + CANDLES_AHEAD
-                if check_pos < len(df) and price_at > 0:
-                    price_next = float(df["Close"].iloc[check_pos])
-                    pct        = (price_next - price_at) / price_at * 100
-                    entry["price_next"] = round(price_next, 2)
-                    entry["pct_change"] = round(pct, 3)
-                    if action == "BUY":
-                        entry["is_correct"] = pct > 0
-                        actionable += 1
-                        if pct > 0: correct += 1
-                    elif action == "SELL":
-                        entry["is_correct"] = pct < 0
-                        actionable += 1
-                        if pct < 0: correct += 1
-            except Exception:
-                pass
-            results.append(entry)
-
-        acc = round(correct / actionable * 100, 1) if actionable > 0 else None
-        return {
-            "trades": results,
-            "summary": {
-                "total":        len(trades),
-                "actionable":   actionable,
-                "correct":      correct,
-                "accuracy_pct": acc,
-            },
-        }
-
-    try:
-        data = _get_cached(_accuracy_cache, "accuracy", 300, _build)  # cache 5 นาที
-        return jsonify({"ok": True, "data": data})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()}), 500
 
 
 @app.route("/api/portfolio/cash", methods=["GET"])
