@@ -541,8 +541,8 @@
           <tr>
             <th>Timestamp</th>
             <th>Action</th>
-            <th>Stop Loss (USD)</th>
-            <th>Take Profit (USD)</th>
+            <th>Stop Loss (THB)</th>
+            <th>Take Profit (THB)</th>
             <th>Confidence</th>
             <th>Reasoning</th>
           </tr>
@@ -700,8 +700,8 @@
   <div class="modal">
     <h2>AI Trading Decision</h2>
     <div class="modal-action" id="modalAction">—</div>
-    <div class="modal-field"><span>Stop Loss (USD)</span><strong id="modalSL">—</strong></div>
-    <div class="modal-field"><span>Take Profit (USD)</span><strong id="modalTP">—</strong></div>
+    <div class="modal-field"><span>Stop Loss (THB)</span><strong id="modalSL">—</strong></div>
+    <div class="modal-field"><span>Take Profit (THB)</span><strong id="modalTP">—</strong></div>
     <div class="modal-field"><span>Confidence</span><strong id="modalConf">—</strong></div>
     <div class="modal-reasoning" id="modalReasoning"></div>
     <button class="modal-close" onclick="document.getElementById('decisionOverlay').classList.remove('show')">ปิด</button>
@@ -980,8 +980,8 @@ function _renderHistoryRows(trades) {
     return `<tr>
       <td>${ts}</td>
       <td><span class="${cls}">${t.action}</span></td>
-      <td>${t.stop_loss_price ?? "—"}</td>
-      <td>${t.take_profit_price ?? "—"}</td>
+      <td>${t.stop_loss_price > 0 ? Number(t.stop_loss_price).toLocaleString("th-TH", {minimumFractionDigits: 2, maximumFractionDigits: 2}) : "—"}</td>
+      <td>${t.take_profit_price > 0 ? Number(t.take_profit_price).toLocaleString("th-TH", {minimumFractionDigits: 2, maximumFractionDigits: 2}) : "—"}</td>
       <td>${t.confidence_score != null ? (t.confidence_score * 100).toFixed(0) + "%" : "—"}</td>
       <td>
         <div class="reasoning-text" id="${rid}" data-full="${escapedFull}">${escapedShort}</div>
@@ -1119,8 +1119,8 @@ async function loadLatestDecision() {
       document.getElementById("modalAction").textContent = d.action;
       document.getElementById("modalAction").style.color =
         d.action === "BUY" ? "#16a34a" : d.action === "SELL" ? "#dc2626" : "#d4a017";
-      document.getElementById("modalSL").textContent      = d.stop_loss_price ?? "—";
-      document.getElementById("modalTP").textContent      = d.take_profit_price ?? "—";
+      document.getElementById("modalSL").textContent      = d.stop_loss_price > 0 ? Number(d.stop_loss_price).toLocaleString("th-TH", {minimumFractionDigits: 2, maximumFractionDigits: 2}) : "—";
+      document.getElementById("modalTP").textContent      = d.take_profit_price > 0 ? Number(d.take_profit_price).toLocaleString("th-TH", {minimumFractionDigits: 2, maximumFractionDigits: 2}) : "—";
       document.getElementById("modalConf").textContent    =
         d.confidence_score != null ? (d.confidence_score * 100).toFixed(0) + "%" : "—";
       document.getElementById("modalReasoning").textContent = d.reasoning ?? "";
