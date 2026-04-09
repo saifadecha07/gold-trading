@@ -337,11 +337,22 @@ def api_post_transaction():
     """Add a new transaction and auto-adjust cash balance."""
     try:
         body           = request.get_json(force=True)
-        ts             = body.get("timestamp") or datetime.now().isoformat()
+        raw_ts         = body.get("timestamp")
         txn_type       = str(body.get("type", "BUY")).upper()
         gold_weight    = float(body.get("gold_weight", 0))
         price_per_unit = float(body.get("price_per_unit", 0))
         note           = str(body.get("note", ""))[:500]   # จำกัด 500 chars ป้องกัน input ยาวผิดปกติ
+        if raw_ts:
+            try:
+                parsed_ts = datetime.fromisoformat(str(raw_ts))
+            except ValueError:
+                return jsonify({"ok": False, "error": "timestamp format ไม่ถูกต้อง"}), 400
+            if parsed_ts.tzinfo is not None:
+                parsed_ts = parsed_ts.astimezone(_TZ_THAI).replace(tzinfo=None)
+            ts = parsed_ts.isoformat(timespec="seconds")
+        else:
+            ts = datetime.now(_TZ_THAI).replace(tzinfo=None).isoformat(timespec="seconds")
+
         if txn_type not in ("BUY", "SELL"):
             return jsonify({"ok": False, "error": "type ต้องเป็น BUY หรือ SELL"}), 400
         if gold_weight <= 0 or price_per_unit <= 0:
