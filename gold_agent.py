@@ -26,6 +26,8 @@ _DB_IS_POSTGRES       = bool(DATABASE_URL)
 GEMINI_API_KEY        = os.getenv("GEMINI_API_KEY")       or ""
 FINNHUB_API_KEY       = os.getenv("FINNHUB_API_KEY")      or ""
 TWELVE_DATA_API_KEY   = os.getenv("TWELVE_DATA_API_KEY")  or ""
+GOLDTRADE_API_KEY     = os.getenv("GOLDTRADE_API_KEY")    or ""
+GOLDTRADE_LOG_URL     = "https://goldtrade-logs-api.poonnatuch.workers.dev/logs"
 
 # ตรวจสอบ API keys ที่จำเป็น — crash เร็วพร้อมข้อความชัดเจน แทนที่จะ fail ลึกใน code
 _missing = [k for k, v in [
@@ -1535,6 +1537,54 @@ def load_history():
         conn.close()
 
 
+def send_trade_log(decision: dict, gold_price: dict | None = None):
+    """
+    ส่ง trade log ไปยัง GoldTrade Logs API ของอาจารย์ทุกครั้งที่มี signal (BUY/SELL/HOLD)
+    ไม่ raise exception — แค่ print error เพื่อไม่ให้กระทบ flow หลัก
+    """
+    if not GOLDTRADE_API_KEY:
+        print("[TRADE_LOG] GOLDTRADE_API_KEY ไม่ได้ตั้งค่า — ข้ามการส่ง log")
+        return
+
+    action = str(decision.get("action", "")).upper()
+    if action not in ("BUY", "SELL", "HOLD"):
+        print(f"[TRADE_LOG] action ไม่ถูกต้อง '{action}' — ข้ามการส่ง log")
+        return
+
+    # กำหนด price: ใช้ราคาตลาดจริงถ้ามี ไม่งั้นส่ง "MARKET"
+    price: str | float = "MARKET"
+    if gold_price and action == "BUY" and float(gold_price.get("sell", 0)) > 0:
+        price = float(gold_price["sell"])
+    elif gold_price and action == "SELL" and float(gold_price.get("buy", 0)) > 0:
+        price = float(gold_price["buy"])
+
+    body = {
+        "action":        action,
+        "price":         price,
+        "reason":        decision.get("reasoning") or f"{action} signal from GoldTrade Agent",
+        "confidence":    decision.get("confidence_score"),
+        "trade_amount_thb": decision.get("trade_amount_thb", 0),
+    }
+
+    try:
+        resp = requests.post(
+            GOLDTRADE_LOG_URL,
+            headers={
+                "Authorization": f"Bearer {GOLDTRADE_API_KEY}",
+                "Content-Type":  "application/json",
+            },
+            json=body,
+            timeout=10,
+        )
+        if resp.status_code == 201:
+            log_id = resp.json().get("data", {}).get("id", "?")
+            print(f"[TRADE_LOG] ส่ง log สำเร็จ — id={log_id} action={action}")
+        else:
+            print(f"[TRADE_LOG] ส่ง log ล้มเหลว — HTTP {resp.status_code}: {resp.text[:200]}")
+    except Exception as e:
+        print(f"[TRADE_LOG] ส่ง log error — {e}")
+
+
 def save_trade(decision: dict):
     conn = _get_db()
     ph   = "%s" if _DB_IS_POSTGRES else "?"
@@ -1788,6 +1838,7 @@ def run_agent() -> dict:
     print(sep)
 
     save_trade(decision)
+    send_trade_log(decision, gold_thb)
     if decision.get("action") in ("BUY", "SELL"):
         execute_trade(decision, gold_thb, portfolio)
     return decision
