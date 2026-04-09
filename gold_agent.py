@@ -1880,6 +1880,7 @@ def _tg_escape(text: str) -> str:
 # TP/SL REAL-TIME MONITOR
 # ==========================================
 _tp_sl_alert_sent: dict = {}   # { "TP" | "SL": timestamp ที่ส่งล่าสุด }
+_emergency_fired_session: str = ""  # quota_group+date ที่ยิง emergency run_agent() แล้ว
 
 def _fetch_xauusd_price() -> float:
     """ดึงราคา XAU/USD ปัจจุบัน — 1 API call (Twelve Data /price endpoint)"""
@@ -1919,8 +1920,29 @@ def check_tp_sl_alert() -> None:
     - ถ้า TP hit → save SELL signal + Telegram alert
     - ถ้า SL hit → save SELL signal + Telegram alert
     - ถ้าราคาถึง Trailing trigger → Telegram alert ให้ย้าย SL
+    - ถ้า Emergency + ขาด quota + ยังไม่เคยยิง → trigger run_agent() ทันที
     spam guard: แต่ละ event ส่งซ้ำได้ทุก 30 นาที
     """
+    global _emergency_fired_session
+
+    # 0. Emergency check — ยิง run_agent() ครั้งเดียวถ้าใกล้จบ session แล้วยังขาด quota
+    session_now = get_current_session()
+    if session_now and session_now["is_emergency"]:
+        quota_group = session_now["quota_group"]
+        date_str    = now_thai().strftime("%Y-%m-%d")
+        fire_key    = f"{quota_group}_{date_str}"
+        trade_count = get_session_trade_count(
+            session_now["quota_start"], session_now["quota_end"]
+        )
+        if trade_count < QUOTA_MIN_TRADES and _emergency_fired_session != fire_key:
+            _emergency_fired_session = fire_key
+            print(f"[EMERGENCY] {quota_group} เหลือ {session_now['remaining_min']:.0f} นาที quota {trade_count}/{QUOTA_MIN_TRADES} — trigger run_agent()")
+            try:
+                run_agent()
+            except Exception as e:
+                print(f"[EMERGENCY] run_agent() failed: {e}")
+            return  # run_agent() จัดการ TP/SL ด้วยตัวเองแล้ว
+
     # 1. ตรวจว่ามี open position ไหม
     try:
         portfolio = fetch_portfolio()
@@ -1997,24 +2019,33 @@ def check_tp_sl_alert() -> None:
         except Exception as e:
             print(f"[TP/SL] Telegram failed: {e}")
 
-    # 5. TIME_EXIT — ถ้าถือ position เกิน TIME_EXIT_MINUTES ให้ force SELL ทันที (ไม่รอ scheduler)
+    # 5. TIME_EXIT — ถ้าถือ position เกิน limit ให้ force SELL ทันที (ไม่รอ scheduler)
+    #    ถ้า session กำลังจะจบ → ลด TIME_EXIT เป็น remaining_min - 2 เพื่อให้ SELL ทันก่อน session ปิด
     position_age_mini = get_open_position_age()
-    if position_age_mini >= TIME_EXIT_MINUTES and _should_alert("TIME_EXIT"):
+    session_now       = get_current_session()
+    if session_now and session_now["remaining_min"] <= EMERGENCY_MINUTES:
+        effective_time_exit = max(2.0, session_now["remaining_min"] - 2)
+    else:
+        effective_time_exit = float(TIME_EXIT_MINUTES)
+    if position_age_mini >= effective_time_exit and _should_alert("TIME_EXIT"):
         _tp_sl_alert_sent["TIME_EXIT"] = now_ts
-        reason = f"TIME-EXIT (mini-check): ถือ position นาน {position_age_mini:.0f} นาที (≥ {TIME_EXIT_MINUTES} นาที) — ปิด position เพื่อรักษาทุนและนับ quota"
+        reason = (
+            f"TIME-EXIT (mini-check): ถือ position นาน {position_age_mini:.0f} นาที "
+            f"(≥ {effective_time_exit:.0f} นาที) — ปิด position เพื่อรักษาทุนและนับ quota"
+        )
         _save_mini_sell(reason, price, sl, tp)
         try:
             _tg_send(
                 f"⏱️ <b>TIME-EXIT — SELL Signal สร้างแล้ว</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"⏱️ ถือ position: <b>{position_age_mini:.0f} นาที</b> (≥ {TIME_EXIT_MINUTES} นาที)\n"
+                f"⏱️ ถือ position: <b>{position_age_mini:.0f} นาที</b> (≥ {effective_time_exit:.0f} นาที)\n"
                 f"💰 ราคา: <b>{price:,.2f} USD</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
                 f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
                 f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
             )
-            print(f"[TP/SL] ⏱️ TIME-EXIT (mini-check) — SELL signal saved + alert sent")
+            print(f"[TP/SL] ⏱️ TIME-EXIT (mini-check) — age={position_age_mini:.0f}m limit={effective_time_exit:.0f}m — SELL signal saved")
         except Exception as e:
             print(f"[TP/SL] Telegram failed: {e}")
         return  # ไม่ต้องเช็ค Trailing Stop แล้ว
