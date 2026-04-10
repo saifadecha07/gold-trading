@@ -75,11 +75,12 @@ TRAILING_STOP_PCT      = float(os.getenv("TRAILING_STOP_PCT",    "0.5"))  # ข�
 
 # SL/TP multiplier ต่อ session (คูณกับ ATR_14)
 _SL_TP_BY_SESSION = {
-    "Night_Asia_1": (1.0, 1.5),   # 00:00-02:00 ตลาดนิ่ง — tight
-    "Night_Asia_2": (1.0, 1.5),   # 06:00-11:59 Asia ตลาดนิ่ง — tight
-    "Europe":       (1.5, 2.5),   # 12:00-17:59 กลางๆ
-    "US":           (1.5, 3.0),   # 18:00-23:59 volatile — กว้างได้
-    "Survival":     (1.0, 1.5),   # weekend — tight
+    "Night_Asia_1":   (1.0, 1.5),   # 00:00-02:00 ตลาดนิ่ง — tight
+    "Night_Asia_2":   (1.0, 1.5),   # 06:00-11:59 Asia ตลาดนิ่ง — tight
+    "Europe":         (1.5, 2.5),   # 12:00-17:59 กลางๆ
+    "US":             (1.5, 3.0),   # 18:00-23:59 volatile — กว้างได้
+    "Survival":       (1.0, 1.5),   # weekend 09:30-17:30 — tight
+    "Night_Asia_Sat": (1.0, 1.5),   # เสาร์ 00:00-02:00 ตลาดนิ่ง — tight
 }
 _SL_TP_DEFAULT = (1.5, 2.5)
 
@@ -685,15 +686,29 @@ _SESSIONS_WEEKDAY = [
     {"name": "US",           "start_h": 18, "start_m": 0,  "end_h": 23, "end_m": 59, "style": "News-Driven Intelligence",     "quota_group": "US"},
 ]
 _SESSIONS_WEEKEND = [
-    {"name": "Survival",  "start_h": 9,  "start_m": 30, "end_h": 17, "end_m": 30, "style": "Survival & Micro-Trading"},
+    {"name": "Night_Asia_Sat", "start_h": 0,  "start_m": 0,  "end_h": 2,  "end_m": 0,
+     "style": "Momentum & Divergence", "quota_group": "Survival"},
+    {"name": "Survival",       "start_h": 9,  "start_m": 30, "end_h": 17, "end_m": 30,
+     "style": "Survival & Micro-Trading", "quota_group": "Survival"},
 ]
 
 
 def _is_market_closed(now: datetime) -> bool:
-    """ตลาดทองไทยปิด 02:01-05:59 วันจันทร์-ศุกร์"""
-    if now.weekday() >= 5:
-        return False  # weekend ใช้ session Survival แทน
-    return now.hour == 2 and now.minute >= 1 or 3 <= now.hour <= 5
+    """ตลาดทองไทยปิด:
+    - วันธรรมดา (จ-ศ)  : 02:01-05:59
+    - วันเสาร์          : 02:01-09:29 และ 17:31-23:59  (เปิด 00:00-02:00 + 09:30-17:30)
+    - วันอาทิตย์        : 00:00-09:29 และ 17:31-23:59  (เปิด 09:30-17:30 เท่านั้น)
+    """
+    h, m = now.hour, now.minute
+    total_min = h * 60 + m
+    _survival_open  = 9 * 60 + 30   # 09:30
+    _survival_close = 17 * 60 + 30  # 17:30
+
+    if now.weekday() == 5:  # เสาร์ — เปิด 00:00-02:00 และ 09:30-17:30
+        return not (total_min <= 2 * 60 or _survival_open <= total_min <= _survival_close)
+    if now.weekday() == 6:  # อาทิตย์ — เปิดเฉพาะ 09:30-17:30
+        return not (_survival_open <= total_min <= _survival_close)
+    return (h == 2 and m >= 1) or (3 <= h <= 5)  # วันธรรมดา
 
 
 def get_current_session(now: datetime = None) -> dict:
@@ -2315,7 +2330,11 @@ def run_agent() -> dict:
             "action": "HOLD", "trade_amount_thb": 0,
             "stop_loss_price": 0, "take_profit_price": 0,
             "confidence_score": 0.1,
-            "reasoning": "ตลาดทองปิดช่วง 02:01-05:59 น. — รอตลาดเปิด 06:00 น.",
+            "reasoning": (
+                "นอก Survival session (เสาร์-อาทิตย์ 09:30-17:30) — ตลาดปิด"
+                if now.weekday() >= 5 else
+                "ตลาดทองปิดช่วง 02:01-05:59 น. — รอตลาดเปิด 06:00 น."
+            ),
         }
         save_trade(decision)
         return decision
