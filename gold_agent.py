@@ -65,7 +65,7 @@ GEMINI_FALLBACK_MODEL  = os.getenv("GEMINI_FALLBACK_MODEL",  "gemini-3-flash-pre
 
 # --- Quota & Session ---
 QUOTA_MIN_TRADES      = int(os.getenv("QUOTA_MIN_TRADES",      "2"))    # จำนวนการเทรดขั้นต่ำต่อ session
-ALPHA_SCORE_THRESHOLD  = int(os.getenv("ALPHA_SCORE_THRESHOLD",  "5"))    # Phase 1: Alpha Hunter (เพิ่มจาก 4 → 5)
+ALPHA_SCORE_THRESHOLD  = int(os.getenv("ALPHA_SCORE_THRESHOLD",  "4"))    # Phase 1: Alpha Hunter (ลดจาก 5 → 4)
 QUOTA_SCORE_THRESHOLD  = int(os.getenv("QUOTA_SCORE_THRESHOLD",  "3"))    # Phase 2: Quota Filler
 SPREAD_LIMIT_THB       = int(os.getenv("SPREAD_LIMIT_THB",       "125"))  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
 EMERGENCY_MINUTES      = int(os.getenv("EMERGENCY_MINUTES",      "15"))   # นาทีที่เหลือที่จะ trigger emergency
@@ -1179,8 +1179,8 @@ def generate_session_state(session: dict, trade_count: int, position_age_min: fl
         shortage = QUOTA_MIN_TRADES - trade_count
         lines.append(
             f"⚠️  EMERGENCY: {remaining:.0f} min left, still need {shortage} trade(s). "
-            f"MUST execute minimum-size trade NOW (trade_amount_thb={MIN_TRADE_AMOUNT_THB}). "
-            "Override score/spread rules. Pick direction from best available signal."
+            f"MUST close/open trade NOW to meet quota (trade_amount_thb={MIN_TRADE_AMOUNT_THB}). "
+            "Override score/spread rules. Quota compliance is mandatory — SELL open position if held, or pick best direction."
         )
     elif session["phase"] == "quota":
         lines.append("QuotaFill : Use 5m scalping signals — RSI Oversold/Overbought + BB band touch")
@@ -2105,7 +2105,14 @@ def check_tp_sl_alert() -> None:
     session_now       = get_current_session()
     is_emergency_exit = session_now and session_now["remaining_min"] <= EMERGENCY_MINUTES
     if is_emergency_exit:
-        effective_time_exit = max(2.0, session_now["remaining_min"] - 2)
+        _quota_check = get_session_trade_count(session_now["quota_start"], session_now["quota_end"])
+        _quota_met   = _quota_check >= QUOTA_MIN_TRADES
+        if _quota_met:
+            # quota ครบแล้ว → ปกป้อง position ใหม่ ไม่ force-sell ถ้าอายุ < 20 นาที
+            effective_time_exit = max(20.0, session_now["remaining_min"] - 2)
+        else:
+            # quota ยังขาด → SELL ทุกกรณีเพื่อให้ครบ quota ตามที่กำหนด
+            effective_time_exit = max(2.0, session_now["remaining_min"] - 2)
     else:
         effective_time_exit = float(TIME_EXIT_MINUTES)
 
@@ -2116,11 +2123,18 @@ def check_tp_sl_alert() -> None:
     if position_age_mini >= effective_time_exit and _should_alert("TIME_EXIT"):
 
         if is_emergency_exit:
-            # Emergency: SELL ทุกกรณีเพื่อนับ quota
+            # ตรวจว่า quota ครบหรือยัง เพื่อให้ reason ถูกต้อง
+            _quota_now  = get_session_trade_count(session_now["quota_start"], session_now["quota_end"])
+            _quota_need = _quota_now < QUOTA_MIN_TRADES
+            _sell_reason_th = (
+                f"ขาด quota ({_quota_now}/{QUOTA_MIN_TRADES}) + session เหลือ {session_now['remaining_min']:.0f} นาที"
+                if _quota_need else
+                f"session เหลือ {session_now['remaining_min']:.0f} นาที (quota ครบแล้ว {_quota_now}/{QUOTA_MIN_TRADES})"
+            )
             _tp_sl_alert_sent["TIME_EXIT"] = now_ts
             reason = (
-                f"TIME-EXIT Emergency (mini-check): ถือ position {position_age_mini:.0f} นาที "
-                f"+ session เหลือ {session_now['remaining_min']:.0f} นาที — SELL เพื่อนับ quota"
+                f"TIME-EXIT Emergency (mini-check): ถือ position {position_age_mini:.0f} นาที — "
+                f"SELL เพื่อปิด position ก่อนจบ session ({_sell_reason_th})"
             )
             _save_mini_sell(reason, price, sl, tp)
             try:
@@ -2128,15 +2142,15 @@ def check_tp_sl_alert() -> None:
                     f"⏱️ <b>TIME-EXIT (Emergency) — SELL Signal สร้างแล้ว</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
                     f"⏱️ ถือ position: <b>{position_age_mini:.0f} นาที</b>\n"
-                    f"⚠️ Session เหลือ: <b>{session_now['remaining_min']:.0f} นาที</b>\n"
+                    f"⚠️ {_sell_reason_th}\n"
                     f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
                     f"{'📈 กำลังกำไร' if is_profit else '📉 ขาดทุน/เท่าทุน'} (entry est. {entry_est:,.2f})\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว (เพื่อนับ quota)\n"
+                    f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
                     f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
                     f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
                 )
-                print(f"[TP/SL] ⏱️ TIME-EXIT Emergency — age={position_age_mini:.0f}m remaining={session_now['remaining_min']:.0f}m — SELL signal saved")
+                print(f"[TP/SL] ⏱️ TIME-EXIT Emergency — age={position_age_mini:.0f}m remaining={session_now['remaining_min']:.0f}m quota={_quota_now}/{QUOTA_MIN_TRADES} — SELL signal saved")
             except Exception as e:
                 print(f"[TP/SL] Telegram failed: {e}")
             return  # ไม่ต้องเช็ค Trailing Stop แล้ว

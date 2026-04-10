@@ -115,8 +115,8 @@ def _build_market_snapshot():
         except Exception:
             gold_thb = None
     if gold_thb:
-        gold_now_thb = gold_thb.get("buy")
-        buy_back_thb = gold_thb.get("sell")
+        gold_now_thb = gold_thb.get("sell")  # ราคาที่ร้านขายออก = ราคาที่คุณซื้อ
+        buy_back_thb = gold_thb.get("buy")   # ราคาที่ร้านรับซื้อ = ราคาที่คุณขายได้
 
     price    = float(ind["Close"])
     bb_upper = float(ind["BB_Upper"])

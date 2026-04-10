@@ -1285,7 +1285,7 @@ async function loadTransactions() {
     tbody.innerHTML = txns.map(t => {
       const cls   = t.type === "BUY" ? "action-buy" : "action-sell";
       const label = t.type === "BUY" ? "ซื้อ" : "ขาย";
-      const total = Math.round(t.gold_weight * t.price_per_unit).toLocaleString("th-TH");
+      const total = (t.gold_weight * t.price_per_unit).toLocaleString("th-TH", {minimumFractionDigits: 2, maximumFractionDigits: 2});
       const ts    = _toThaiTime(t.timestamp).slice(0, 16);
       return `<tr>
         <td>${ts}</td>
