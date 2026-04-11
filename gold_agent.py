@@ -2549,7 +2549,9 @@ def run_agent() -> dict:
     print(f"\n  Reasoning:\n  {decision.get('reasoning')}")
     print(sep)
 
-    save_trade(decision)
+    # บันทึก BUY/SELL เสมอ, บันทึก HOLD เฉพาะเมื่ออยู่ใน session จริง
+    if decision.get("action", "HOLD").upper() in ("BUY", "SELL") or session is not None:
+        save_trade(decision)
     if decision.get("action", "HOLD").upper() in ("BUY", "SELL"):
         send_telegram_notification(decision, gold_thb, session)
     # execute_trade ถูกปิดไว้ — ให้ผู้ใช้บันทึก transaction เองในหน้า Transaction
