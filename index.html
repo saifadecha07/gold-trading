@@ -1006,7 +1006,21 @@ async function loadHistory() {
     _allTrades = (json.data.trades || []).filter(t => {
       if (t.action !== "HOLD") return true;
       const rsn = t.reasoning || "";
-      return !rsn.includes("ตลาดปิด") && !rsn.includes("นอก session");
+      if (rsn.includes("ตลาดปิด") || rsn.includes("นอก session") || rsn.includes("Outside all")) return false;
+      // กรอง HOLD ที่ timestamp อยู่นอก session hours
+      try {
+        const d = new Date(t.timestamp);
+        const day = d.getDay(); // 0=Sun, 6=Sat
+        const min = d.getHours() * 60 + d.getMinutes();
+        if (day === 6) { // เสาร์ — เปิด 00:00-02:00 และ 09:30-17:30
+          return min <= 120 || (min >= 570 && min <= 1050);
+        }
+        if (day === 0) { // อาทิตย์ — เปิด 09:30-17:30
+          return min >= 570 && min <= 1050;
+        }
+        // วันธรรมดา — ปิด 02:01-05:59
+        return !(min >= 121 && min <= 359);
+      } catch(e) { return true; }
     }).slice().reverse();
     _historyExpanded = false;
     const showMore = document.getElementById("historyShowMore");
