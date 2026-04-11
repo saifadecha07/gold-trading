@@ -469,6 +469,37 @@ def api_portfolio():
 
 
 
+@app.route("/api/admin/cleanup-hold", methods=["POST"])
+def api_cleanup_hold():
+    """ลบ HOLD records ที่อยู่นอก session (ตลาดปิด) ออกจาก DB"""
+    try:
+        conn = agent._get_db()
+        ph   = "%s" if agent._DB_IS_POSTGRES else "?"
+        keywords = ("%ตลาดปิด%", "%นอก session%", "%Outside all%", "%นอก Survival%")
+        try:
+            if agent._DB_IS_POSTGRES:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "DELETE FROM trades WHERE action = 'HOLD' AND ("
+                        "reasoning LIKE %s OR reasoning LIKE %s OR reasoning LIKE %s OR reasoning LIKE %s)",
+                        keywords
+                    )
+                    deleted = cur.rowcount
+            else:
+                cur = conn.execute(
+                    "DELETE FROM trades WHERE action = 'HOLD' AND ("
+                    "reasoning LIKE ? OR reasoning LIKE ? OR reasoning LIKE ? OR reasoning LIKE ?)",
+                    keywords
+                )
+                deleted = cur.rowcount
+            conn.commit()
+        finally:
+            conn.close()
+        return jsonify({"ok": True, "deleted": deleted})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
 @app.route("/api/portfolio/cash", methods=["GET"])
 def api_get_cash():
     try:

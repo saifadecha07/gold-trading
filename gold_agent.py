@@ -65,8 +65,8 @@ GEMINI_FALLBACK_MODEL  = os.getenv("GEMINI_FALLBACK_MODEL",  "gemini-3-flash-pre
 
 # --- Quota & Session ---
 QUOTA_MIN_TRADES      = int(os.getenv("QUOTA_MIN_TRADES",      "2"))    # จำนวนการเทรดขั้นต่ำต่อ session
-ALPHA_SCORE_THRESHOLD  = int(os.getenv("ALPHA_SCORE_THRESHOLD",  "4"))    # Phase 1: Alpha Hunter (ลดจาก 5 → 4)
-QUOTA_SCORE_THRESHOLD  = int(os.getenv("QUOTA_SCORE_THRESHOLD",  "3"))    # Phase 2: Quota Filler
+ALPHA_SCORE_THRESHOLD  = int(os.getenv("ALPHA_SCORE_THRESHOLD",  "3"))    # Phase 1: Alpha Hunter
+QUOTA_SCORE_THRESHOLD  = int(os.getenv("QUOTA_SCORE_THRESHOLD",  "2"))    # Phase 2: Quota Filler
 SPREAD_LIMIT_THB       = int(os.getenv("SPREAD_LIMIT_THB",       "125"))  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
 EMERGENCY_MINUTES      = int(os.getenv("EMERGENCY_MINUTES",      "15"))   # นาทีที่เหลือที่จะ trigger emergency
 EMERGENCY_SCORE_THRESHOLD = int(os.getenv("EMERGENCY_SCORE_THRESHOLD", "2"))  # threshold ลดลงเมื่อ emergency + ขาด quota
@@ -2550,7 +2550,8 @@ def run_agent() -> dict:
     print(sep)
 
     save_trade(decision)
-    send_telegram_notification(decision, gold_thb, session)
+    if decision.get("action", "HOLD").upper() in ("BUY", "SELL"):
+        send_telegram_notification(decision, gold_thb, session)
     # execute_trade ถูกปิดไว้ — ให้ผู้ใช้บันทึก transaction เองในหน้า Transaction
     decision.pop("_warnings", None)
     return decision
