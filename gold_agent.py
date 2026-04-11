@@ -2335,7 +2335,7 @@ def run_agent() -> dict:
                 )
         except Exception:
             pass
-        decision = {
+        return {
             "action": "HOLD", "trade_amount_thb": 0,
             "stop_loss_price": 0, "take_profit_price": 0,
             "confidence_score": 0.1,
@@ -2345,8 +2345,6 @@ def run_agent() -> dict:
                 "ตลาดทองปิดช่วง 02:01-05:59 น. — รอตลาดเปิด 06:00 น."
             ),
         }
-        save_trade(decision)
-        return decision
 
     # --- Session & Quota check ---
     session = get_current_session(now)
@@ -2363,14 +2361,12 @@ def run_agent() -> dict:
         quota_met    = trade_count >= QUOTA_MIN_TRADES
     else:
         print("[SESSION] Outside all trading sessions — ตลาดปิด ไม่สร้าง signal")
-        decision = {
+        return {
             "action": "HOLD", "trade_amount_thb": 0,
             "stop_loss_price": 0, "take_profit_price": 0,
             "confidence_score": 0.0,
             "reasoning": "นอก session ทั้งหมด — ตลาดปิด ไม่เทรด",
         }
-        save_trade(decision)
-        return decision
 
     # --- Dual loss guard: session + daily ---
     # fetch portfolio ก่อนเพื่อเอา avg_cost ไปคำนวณ realized P&L
