@@ -1163,7 +1163,7 @@ Finnhub/Macro:
 {fmt_items(finnhub_items)}""".strip()
 
 
-def generate_session_state(session: dict, trade_count: int, position_age_min: float = 0.0) -> str:
+def generate_session_state(session: dict, trade_count: int, position_age_min: float = 0.0, has_position: bool = False) -> str:
     """
     สร้าง prompt section # 6 SESSION CONTEXT
     - แจ้ง AI ว่าอยู่ใน session อะไร phase อะไร quota เท่าไร
@@ -1192,10 +1192,14 @@ def generate_session_state(session: dict, trade_count: int, position_age_min: fl
 
     if session["is_emergency"] and trade_count < QUOTA_MIN_TRADES:
         shortage = QUOTA_MIN_TRADES - trade_count
+        if has_position:
+            forced_action = "SELL (close your open position)"
+        else:
+            forced_action = "BUY (open a new position — no open position exists to sell)"
         lines.append(
             f"⚠️  EMERGENCY: {remaining:.0f} min left, still need {shortage} trade(s). "
-            f"MUST close/open trade NOW to meet quota (trade_amount_thb={MIN_TRADE_AMOUNT_THB}). "
-            "Override score/spread rules. Quota compliance is mandatory — SELL open position if held, or pick best direction."
+            f"MUST execute {forced_action} NOW to meet quota (trade_amount_thb={MIN_TRADE_AMOUNT_THB}). "
+            "Override score/spread rules. Quota compliance is mandatory."
         )
     elif session["phase"] == "quota":
         lines.append("QuotaFill : Use 5m scalping signals — RSI Oversold/Overbought + BB band touch")
@@ -1407,6 +1411,11 @@ def validate_llm_decision(
             decision["trade_amount_thb"] = 0
         decision["stop_loss_price"]   = 0
         decision["take_profit_price"] = 0
+
+    # SL/TP ต้องเป็นค่าบวก (ป้องกัน LLM ส่งค่าติดลบหรือ 0 มา)
+    if action in ("BUY", "SELL"):
+        if sl <= 0: errors.append(f"SL ({sl:.2f}) ต้องเป็นค่าบวก")
+        if tp <= 0: errors.append(f"TP ({tp:.2f}) ต้องเป็นค่าบวก")
 
     # SL/TP direction
     if action == "BUY":
@@ -2016,7 +2025,7 @@ def check_tp_sl_alert() -> None:
     if session_now and session_now["is_emergency"]:
         quota_group = session_now["quota_group"]
         date_str    = now_thai().strftime("%Y-%m-%d")
-        fire_key    = f"{quota_group}_{date_str}"
+        fire_key    = f"{quota_group}_{date_str}_{session_now['name']}"
         trade_count = get_session_trade_count(
             session_now["quota_start"], session_now["quota_end"]
         )
@@ -2353,10 +2362,15 @@ def run_agent() -> dict:
         is_emergency = session["is_emergency"] and (trade_count < QUOTA_MIN_TRADES)
         quota_met    = trade_count >= QUOTA_MIN_TRADES
     else:
-        print("[SESSION] Outside all trading sessions — running analysis only (no quota)")
-        is_emergency = False
-        quota_met    = True
-        trade_count  = 0
+        print("[SESSION] Outside all trading sessions — ตลาดปิด ไม่สร้าง signal")
+        decision = {
+            "action": "HOLD", "trade_amount_thb": 0,
+            "stop_loss_price": 0, "take_profit_price": 0,
+            "confidence_score": 0.0,
+            "reasoning": "นอก session ทั้งหมด — ตลาดปิด ไม่เทรด",
+        }
+        save_trade(decision)
+        return decision
 
     # --- Dual loss guard: session + daily ---
     # fetch portfolio ก่อนเพื่อเอา avg_cost ไปคำนวณ realized P&L
@@ -2447,7 +2461,11 @@ def run_agent() -> dict:
     print("[3/5] Fetching macro data...")
     macro = fetch_macro_data()
 
-    # เก็บข้อมูลตลาดทันทีหลัง step 1-3 — ถ้า LLM fail ข้อมูลตลาดยังอัปเดตได้
+    # --- 4. News + sentiment ---
+    print("[4/5] Fetching news + Gemini sentiment...")
+    news = fetch_news_with_sentiment()
+
+    # เก็บข้อมูลทั้งหมดพร้อมกันใน 1 block — ป้องกัน Dashboard อ่านได้ indicator ใหม่ + ข่าวเก่า
     global _last_run_data
     with _last_run_data_lock:
         _last_run_data = {
@@ -2455,15 +2473,9 @@ def run_agent() -> dict:
             "ohlcv":      _ohlcv,
             "macro":      macro,
             "gold_thb":   gold_thb,
-            "news":       _last_run_data.get("news"),   # ยังใช้ข่าวเก่าไปก่อน จนกว่า step 4 จะเสร็จ
+            "news":       news,
             "fetched_at": now_thai(),
         }
-
-    # --- 4. News + sentiment ---
-    print("[4/5] Fetching news + Gemini sentiment...")
-    news = fetch_news_with_sentiment()
-    with _last_run_data_lock:
-        _last_run_data = {**_last_run_data, "news": news}  # atomic replacement
 
     # --- 5. Build prompt & call LLM ---
     print("[5/5] Assembling prompt and calling Gemini...")
@@ -2495,7 +2507,8 @@ def run_agent() -> dict:
     if position_age >= TIME_EXIT_MINUTES:
         print(f"[TIME-EXIT] Open position age = {position_age:.0f} min — suggesting close in prompt")
 
-    session_state = generate_session_state(session, trade_count, position_age)
+    _has_position = portfolio.get("total_gold", 0.0) > 1e-6
+    session_state = generate_session_state(session, trade_count, position_age, has_position=_has_position)
 
     prompt = create_master_prompt(
         tech_state, macro_state, news_state,
