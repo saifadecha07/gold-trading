@@ -1003,7 +1003,11 @@ async function loadHistory() {
     const res  = await fetch(`${API}/api/history`);
     const json = await res.json();
     if (!json.ok) return;
-    _allTrades = (json.data.trades || []).slice().reverse();
+    _allTrades = (json.data.trades || []).filter(t => {
+      if (t.action !== "HOLD") return true;
+      const rsn = t.reasoning || "";
+      return !rsn.includes("ตลาดปิด") && !rsn.includes("นอก session");
+    }).slice().reverse();
     _historyExpanded = false;
     const showMore = document.getElementById("historyShowMore");
     const btn = document.getElementById("historyToggleBtn");
