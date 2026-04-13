@@ -1392,6 +1392,10 @@ def validate_llm_decision(
                     "— ระงับการเทรดชั่วคราว"
                 )
 
+    # บล็อก SELL เมื่อไม่มี position
+    if action == "SELL" and total_gold <= 0:
+        errors.append("ห้าม SELL: ไม่มีทองที่ถืออยู่ (total_gold = 0) — บังคับ HOLD")
+
     # Position stacking check — บล็อก BUY ซ้อนถ้า confidence < 0.8
     if action == "BUY" and total_gold > 0 and conf < 0.8:
         errors.append(
@@ -1726,49 +1730,72 @@ def call_llm_with_retry(
     score_threshold: int = 3,
 ) -> dict:
     """ยิง Gemini พร้อม exponential backoff และ fallback model
-    - attempt 1: primary model, ไม่รอ
-    - attempt 2: primary model, รอ 30s
-    - attempt 3+: fallback model, รอ 60s, 120s, ...
+    Phase 1: Pro → Pro → Flash (LLM_MAX_RETRIES ครั้ง)
+    Phase 2: ถ้าเจอ 503/504 → Flash × 3 เพิ่มเติม
     """
-    last_error   = None
-    use_fallback = False  # สลับ Flash เมื่อเจอ 503
+    last_error = None
+    use_fallback = False
+    got_503 = False
 
+    def _try_call(model_name: str) -> dict:
+        decision = call_llm(prompt, model=model_name)
+        return validate_llm_decision(
+            decision, row, current_price, macro, cash_balance,
+            gold_price=gold_price, is_emergency=is_emergency,
+            total_gold=total_gold, score_threshold=score_threshold,
+        )
+
+    # --- Phase 1: Pro → Pro → Flash ---
     for attempt in range(1, LLM_MAX_RETRIES + 1):
         use_model = GEMINI_FALLBACK_MODEL if use_fallback else GEMINI_TRADING_MODEL
 
-        # wait time: 503 ใช้ backoff นานกว่า, error อื่นใช้ปกติ
         if attempt > 1:
             wait_sec = 60 if use_fallback else 30
             print(f"[LLM] Waiting {wait_sec}s before attempt {attempt}...")
             time.sleep(wait_sec)
 
         try:
-            print(f"[LLM] Attempt {attempt}/{LLM_MAX_RETRIES} — model: {use_model}")
-            decision = call_llm(prompt, model=use_model)
-            decision = validate_llm_decision(
-                decision, row, current_price, macro, cash_balance,
-                gold_price=gold_price, is_emergency=is_emergency,
-                total_gold=total_gold, score_threshold=score_threshold,
-            )
-            print(f"[LLM] Success on attempt {attempt} (model: {use_model})")
-            return decision
+            print(f"[LLM] Phase1 attempt {attempt}/{LLM_MAX_RETRIES} — model: {use_model}")
+            result = _try_call(use_model)
+            print(f"[LLM] Success on Phase1 attempt {attempt} (model: {use_model})")
+            return result
         except (LLMValidationError, json.JSONDecodeError, ValueError) as e:
             last_error = e
-            print(f"[LLM] Attempt {attempt} failed (validation): {e}")
+            print(f"[LLM] Phase1 attempt {attempt} failed (validation): {e}")
         except Exception as e:
             msg_lower = str(e).lower()
             # Error ถาวร — ไม่ retry
             if any(k in msg_lower for k in ("api key", "invalid key", "permission denied", "quota exceeded", "billing")):
                 raise RuntimeError(f"LLM permanent error (ไม่ retry): {e}")
-            # 503 overload → สลับ Flash ทันที ไม่เสียเวลากับ Pro อีก
-            if "503" in str(e) or "unavailable" in msg_lower or "high demand" in msg_lower:
+            # 503/504 → สลับ Flash ทันที
+            if "503" in str(e) or "504" in str(e) or "unavailable" in msg_lower or "high demand" in msg_lower:
+                got_503 = True
                 if not use_fallback:
-                    print(f"[LLM] 503 detected — switching to Flash model immediately")
+                    print(f"[LLM] 503/504 detected — switching to Flash model immediately")
                     use_fallback = True
             last_error = e
-            print(f"[LLM] Attempt {attempt} failed: {e}")
+            print(f"[LLM] Phase1 attempt {attempt} failed: {e}")
 
-    raise RuntimeError(f"LLM ล้มเหลวทุก {LLM_MAX_RETRIES} ครั้ง — error ล่าสุด: {last_error}")
+    # --- Phase 2: Flash × 3 (เฉพาะเมื่อเจอ 503/504 ใน Phase 1) ---
+    if got_503:
+        print(f"[LLM] Phase2: 503/504 fallback — trying {GEMINI_FALLBACK_MODEL} × 3")
+        for attempt in range(1, 4):
+            if attempt > 1:
+                print(f"[LLM] Phase2 waiting 30s before attempt {attempt}...")
+                time.sleep(30)
+            try:
+                print(f"[LLM] Phase2 attempt {attempt}/3 — model: {GEMINI_FALLBACK_MODEL}")
+                result = _try_call(GEMINI_FALLBACK_MODEL)
+                print(f"[LLM] Success on Phase2 attempt {attempt}")
+                return result
+            except (LLMValidationError, json.JSONDecodeError, ValueError) as e:
+                last_error = e
+                print(f"[LLM] Phase2 attempt {attempt} failed (validation): {e}")
+            except Exception as e:
+                last_error = e
+                print(f"[LLM] Phase2 attempt {attempt} failed: {e}")
+
+    raise RuntimeError(f"LLM ล้มเหลวทุก attempt — error ล่าสุด: {last_error}")
 
 
 # ==========================================
