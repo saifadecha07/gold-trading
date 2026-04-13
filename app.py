@@ -389,47 +389,46 @@ def api_post_transaction():
 
 @app.route("/api/transactions/<int:txn_id>", methods=["DELETE"])
 def api_delete_transaction(txn_id):
-    """Delete a transaction and reverse its cash effect."""
+    """Delete a transaction and recalculate cash balance from all remaining transactions."""
     try:
-        with _portfolio_lock:   # serialize กับ POST transaction
+        with _portfolio_lock:
             conn = agent._get_db()
             ph   = "%s" if agent._DB_IS_POSTGRES else "?"
             try:
-                # Fetch transaction before deleting to reverse cash
+                # ตรวจว่า transaction มีอยู่จริง
                 if agent._DB_IS_POSTGRES:
                     import psycopg2.extras as _pge
                     with conn.cursor(cursor_factory=_pge.RealDictCursor) as cur:
-                        cur.execute(f"SELECT type, gold_weight, price_per_unit FROM transactions WHERE id={ph}", (txn_id,))
+                        cur.execute(f"SELECT id FROM transactions WHERE id={ph}", (txn_id,))
                         row = cur.fetchone()
-                        row = dict(row) if row else None
                 else:
                     row = conn.execute(
-                        f"SELECT type, gold_weight, price_per_unit FROM transactions WHERE id={ph}", (txn_id,)
+                        f"SELECT id FROM transactions WHERE id={ph}", (txn_id,)
                     ).fetchone()
-                    row = dict(row) if row else None
 
                 if not row:
                     return jsonify({"ok": False, "error": "ไม่พบรายการ"}), 404
 
-                txn_value  = float(row["gold_weight"]) * float(row["price_per_unit"])
-                cash_delta = txn_value if row["type"] == "BUY" else -txn_value  # reverse effect
-
+                # ลบ transaction
                 if agent._DB_IS_POSTGRES:
                     with conn.cursor() as cur:
                         cur.execute(f"DELETE FROM transactions WHERE id={ph}", (txn_id,))
-                        cur.execute(
-                            f"UPDATE portfolio_config SET cash_balance = GREATEST(0, cash_balance + {ph}) WHERE id = 1",
-                            (cash_delta,)
-                        )
                 else:
                     conn.execute(f"DELETE FROM transactions WHERE id={ph}", (txn_id,))
-                    conn.execute(
-                        f"UPDATE portfolio_config SET cash_balance = MAX(0, cash_balance + {ph}) WHERE id = 1",
-                        (cash_delta,)
-                    )
                 conn.commit()
             finally:
                 conn.close()
+
+        # Recalculate cash จาก transactions ที่เหลือทั้งหมด
+        # cash = initial_cash - sum(BUY) + sum(SELL)
+        # ใช้ fetch_portfolio() แล้วคำนวณจาก total_cost ที่ถูกต้อง
+        pf = agent.fetch_portfolio()
+        # อ่าน initial cash จาก env หรือใช้ 1500 เป็น default
+        import os as _os
+        initial_cash = float(_os.getenv("INITIAL_CASH", "1500"))
+        new_cash = initial_cash - pf["total_cost"]
+        new_cash = max(0.0, round(new_cash, 2))
+        agent.save_cash_balance(new_cash)
 
         return jsonify({"ok": True})
     except Exception as e:
@@ -505,6 +504,20 @@ def api_get_cash():
     try:
         pf = agent.fetch_portfolio()
         return jsonify({"ok": True, "data": {"cash_balance": pf["cash_balance"]}})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/portfolio/cash", methods=["POST"])
+def api_set_cash():
+    """ตั้งค่า cash balance โดยตรง (ใช้แก้ไขยอดที่ผิดพลาด)"""
+    try:
+        body    = request.get_json(force=True)
+        amount  = float(body.get("cash_balance", 0))
+        if amount < 0:
+            return jsonify({"ok": False, "error": "cash_balance ต้องเป็นค่าบวก"}), 400
+        agent.save_cash_balance(amount)
+        return jsonify({"ok": True, "data": {"cash_balance": amount}})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
