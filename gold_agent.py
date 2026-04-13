@@ -1795,7 +1795,17 @@ def call_llm_with_retry(
                 last_error = e
                 print(f"[LLM] Phase2 attempt {attempt} failed: {e}")
 
-    raise RuntimeError(f"LLM ล้มเหลวทุก attempt — error ล่าสุด: {last_error}")
+    # ล้มเหลวทุก attempt → return HOLD พร้อมเหตุผล แทนที่จะ raise error
+    reason = str(last_error) if last_error else "LLM ล้มเหลวทุก attempt"
+    print(f"[LLM] All attempts failed — forcing HOLD: {reason}")
+    return {
+        "action":            "HOLD",
+        "trade_amount_thb":  0,
+        "stop_loss_price":   0,
+        "take_profit_price": 0,
+        "confidence_score":  0,
+        "reasoning":         f"LLM ล้มเหลว — บังคับ HOLD เหตุผล: {reason}",
+    }
 
 
 # ==========================================
