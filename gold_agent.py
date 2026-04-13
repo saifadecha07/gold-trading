@@ -727,20 +727,23 @@ def get_current_session(now: datetime = None) -> dict:
         session_start = now.replace(hour=s["start_h"], minute=s["start_m"], second=0,  microsecond=0)
         session_end   = now.replace(hour=s["end_h"],   minute=s["end_m"],   second=59, microsecond=999999)
         if session_start <= now <= session_end:
-            total_secs    = (session_end  - session_start).total_seconds()
-            elapsed_secs  = (now          - session_start).total_seconds()
-            remaining_min = (session_end  - now).total_seconds() / 60
-            progress_pct  = elapsed_secs / max(total_secs, 1)
-
-            phase           = "alpha" if progress_pct < 0.6 else "quota"
-            score_threshold = ALPHA_SCORE_THRESHOLD if phase == "alpha" else QUOTA_SCORE_THRESHOLD
-            is_emergency    = remaining_min < EMERGENCY_MINUTES
-
             # คำนวณ quota_start/quota_end สำหรับ quota_group (นับข้าม sub-session)
             quota_group = s.get("quota_group", s["name"])
             group_sessions = [x for x in sessions if x.get("quota_group", x["name"]) == quota_group]
             quota_start = now.replace(hour=group_sessions[0]["start_h"], minute=group_sessions[0]["start_m"], second=0, microsecond=0)
             quota_end   = now.replace(hour=group_sessions[-1]["end_h"],  minute=group_sessions[-1]["end_m"],  second=59, microsecond=999999)
+
+            # phase และ progress คำนวณจาก quota window ทั้งกลุ่ม (ไม่ใช่ sub-session)
+            quota_total_secs   = (quota_end - quota_start).total_seconds()
+            quota_elapsed_secs = max(0, (now - quota_start).total_seconds())
+            quota_progress_pct = quota_elapsed_secs / max(quota_total_secs, 1)
+
+            phase           = "alpha" if quota_progress_pct < 0.6 else "quota"
+            score_threshold = ALPHA_SCORE_THRESHOLD if phase == "alpha" else QUOTA_SCORE_THRESHOLD
+
+            # Emergency ดูจากเวลาที่เหลือถึง quota_end (ไม่ใช่ session_end ของ sub-session)
+            quota_remaining_min = (quota_end - now).total_seconds() / 60
+            is_emergency        = quota_remaining_min < EMERGENCY_MINUTES
 
             return {
                 "name":            s["name"],
@@ -753,29 +756,31 @@ def get_current_session(now: datetime = None) -> dict:
                 "is_weekend":      is_weekend,
                 "phase":           phase,
                 "score_threshold": score_threshold,
-                "progress_pct":    round(progress_pct * 100, 1),
-                "elapsed_min":     round(elapsed_secs / 60, 1),
-                "remaining_min":   round(remaining_min, 1),
+                "progress_pct":    round(quota_progress_pct * 100, 1),
+                "elapsed_min":     round(quota_elapsed_secs / 60, 1),
+                "remaining_min":   round(quota_remaining_min, 1),
                 "is_emergency":    is_emergency,
             }
     return None
 
 
 def get_session_trade_count(session_start: datetime, session_end: datetime) -> int:
-    """นับเฉพาะ BUY/SELL ใน session (ไม่นับ HOLD เพราะ HOLD ไม่ใช่การเทรดจริง)"""
+    """นับ BUY/SELL จาก transactions จริง (ไม่ใช่ signal) ใน quota window
+    ใช้ transactions table เพื่อให้ตรงกับการเทรดจริงที่ user บันทึก
+    """
     conn = _get_db()
     ph   = "%s" if _DB_IS_POSTGRES else "?"
     try:
         if _DB_IS_POSTGRES:
             with conn.cursor() as cur:
                 cur.execute(
-                    f"SELECT COUNT(*) FROM trades WHERE timestamp >= {ph} AND timestamp <= {ph} AND action != 'HOLD'",
+                    f"SELECT COUNT(*) FROM transactions WHERE timestamp >= {ph} AND timestamp <= {ph}",
                     (session_start.isoformat(), session_end.isoformat()),
                 )
                 return cur.fetchone()[0]
         else:
             row = conn.execute(
-                f"SELECT COUNT(*) FROM trades WHERE timestamp >= {ph} AND timestamp <= {ph} AND action != 'HOLD'",
+                f"SELECT COUNT(*) FROM transactions WHERE timestamp >= {ph} AND timestamp <= {ph}",
                 (session_start.isoformat(), session_end.isoformat()),
             ).fetchone()
             return row[0] if row else 0
