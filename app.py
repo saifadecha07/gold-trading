@@ -419,15 +419,25 @@ def api_delete_transaction(txn_id):
             finally:
                 conn.close()
 
-        # Recalculate cash จาก transactions ที่เหลือทั้งหมด
-        # cash = initial_cash - sum(BUY) + sum(SELL)
-        # ใช้ fetch_portfolio() แล้วคำนวณจาก total_cost ที่ถูกต้อง
-        pf = agent.fetch_portfolio()
-        # อ่าน initial cash จาก env หรือใช้ 1500 เป็น default
+        # Recalculate cash = initial_cash - sum(BUY value) + sum(SELL value)
         import os as _os
         initial_cash = float(_os.getenv("INITIAL_CASH", "1500"))
-        new_cash = initial_cash - pf["total_cost"]
-        new_cash = max(0.0, round(new_cash, 2))
+        conn2 = agent._get_db()
+        try:
+            if agent._DB_IS_POSTGRES:
+                with conn2.cursor() as cur:
+                    cur.execute("SELECT type, gold_weight, price_per_unit FROM transactions")
+                    rows = cur.fetchall()
+            else:
+                rows = conn2.execute("SELECT type, gold_weight, price_per_unit FROM transactions").fetchall()
+        finally:
+            conn2.close()
+
+        net = 0.0
+        for r in rows:
+            val = float(r[1]) * float(r[2])
+            net += val if r[0] == "SELL" else -val
+        new_cash = max(0.0, round(initial_cash + net, 2))
         agent.save_cash_balance(new_cash)
 
         return jsonify({"ok": True})
