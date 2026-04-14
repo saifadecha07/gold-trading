@@ -68,8 +68,11 @@ QUOTA_MIN_TRADES      = int(os.getenv("QUOTA_MIN_TRADES",      "2"))    # จำ
 ALPHA_SCORE_THRESHOLD  = int(os.getenv("ALPHA_SCORE_THRESHOLD",  "3"))    # Phase 1: Alpha Hunter
 QUOTA_SCORE_THRESHOLD  = int(os.getenv("QUOTA_SCORE_THRESHOLD",  "2"))    # Phase 2: Quota Filler
 SPREAD_LIMIT_THB       = int(os.getenv("SPREAD_LIMIT_THB",       "125"))  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
-EMERGENCY_MINUTES      = int(os.getenv("EMERGENCY_MINUTES",      "15"))   # นาทีที่เหลือที่จะ trigger emergency
+EMERGENCY_MINUTES      = int(os.getenv("EMERGENCY_MINUTES",      "30"))   # นาทีที่เหลือที่จะ trigger emergency
 EMERGENCY_SCORE_THRESHOLD = int(os.getenv("EMERGENCY_SCORE_THRESHOLD", "2"))  # threshold ลดลงเมื่อ emergency + ขาด quota
+EMERGENCY_MIN_SCORE    = int(os.getenv("EMERGENCY_MIN_SCORE",    "-2"))   # ถ้า score แย่กว่านี้ → ไม่ force trade แม้ emergency
+MIN_SL_DISTANCE_THB    = int(os.getenv("MIN_SL_DISTANCE_THB",    "500"))  # ระยะขั้นต่ำของ SL จากราคาซื้อ (บาท)
+MIN_TP_DISTANCE_THB    = int(os.getenv("MIN_TP_DISTANCE_THB",    "750"))  # ระยะขั้นต่ำของ TP จากราคาซื้อ (บาท) → R:R ≥ 1:1.5
 TIME_EXIT_MINUTES      = int(os.getenv("TIME_EXIT_MINUTES",      "60"))   # นาทีที่ถือ position แล้วควรปิดหาก TP ไม่มา
 TRAILING_STOP_PCT      = float(os.getenv("TRAILING_STOP_PCT",    "0.5"))  # ขยับ SL มา breakeven เมื่อกำไรถึง 50% ของ TP distance
 
@@ -876,14 +879,15 @@ def compute_sl_tp(action: str, price: float, atr: float, session_name: str = Non
     """
     คำนวณ SL และ TP จาก ATR ตาม session
     คืน (stop_loss_price, take_profit_price)
+    SL จะถูก enforce ให้ห่างจาก entry อย่างน้อย MIN_SL_DISTANCE_THB บาท
     """
     sl_mult, tp_mult = _SL_TP_BY_SESSION.get(session_name, _SL_TP_DEFAULT)
     if action == "BUY":
-        sl = round(price - atr * sl_mult, 2)
-        tp = round(price + atr * tp_mult, 2)
+        sl = round(price - max(atr * sl_mult, MIN_SL_DISTANCE_THB), 2)
+        tp = round(price + max(atr * tp_mult, MIN_TP_DISTANCE_THB), 2)
     elif action == "SELL":
-        sl = round(price + atr * sl_mult, 2)
-        tp = round(price - atr * tp_mult, 2)
+        sl = round(price + max(atr * sl_mult, MIN_SL_DISTANCE_THB), 2)
+        tp = round(price - max(atr * tp_mult, MIN_TP_DISTANCE_THB), 2)
     else:
         sl, tp = 0.0, 0.0
     return sl, tp
@@ -2018,6 +2022,8 @@ def _tg_escape(text: str) -> str:
 # ==========================================
 _tp_sl_alert_sent: dict = {}   # { "TP" | "SL": timestamp ที่ส่งล่าสุด }
 _emergency_fired_session: str = ""  # quota_group+date ที่ยิง emergency run_agent() แล้ว
+_emergency_last_fire_time: datetime = None  # เวลาที่ยิง emergency ครั้งล่าสุด
+EMERGENCY_REFIRE_MINUTES = 10  # ยิงซ้ำได้ทุก N นาทีถ้า quota ยังไม่ครบ
 
 def _fetch_xauusd_price() -> float:
     """ดึงราคา XAU/USD ปัจจุบัน — 1 API call (Twelve Data /price endpoint)"""
@@ -2060,25 +2066,34 @@ def check_tp_sl_alert() -> None:
     - ถ้า Emergency + ขาด quota + ยังไม่เคยยิง → trigger run_agent() ทันที
     spam guard: แต่ละ event ส่งซ้ำได้ทุก 30 นาที
     """
-    global _emergency_fired_session
+    global _emergency_fired_session, _emergency_last_fire_time
 
-    # 0. Emergency check — ยิง run_agent() ครั้งเดียวถ้าใกล้จบ session แล้วยังขาด quota
+    # 0. Emergency check — ยิง run_agent() ทุก EMERGENCY_REFIRE_MINUTES นาทีจนกว่า quota จะครบ
     session_now = get_current_session()
     if session_now and session_now["is_emergency"]:
         quota_group = session_now["quota_group"]
         date_str    = now_thai().strftime("%Y-%m-%d")
-        fire_key    = f"{quota_group}_{date_str}_{session_now['name']}"
+        fire_key    = f"{quota_group}_{date_str}"
         trade_count = get_session_trade_count(
             session_now["quota_start"], session_now["quota_end"]
         )
-        if trade_count < QUOTA_MIN_TRADES and _emergency_fired_session != fire_key:
-            _emergency_fired_session = fire_key
-            print(f"[EMERGENCY] {quota_group} เหลือ {session_now['remaining_min']:.0f} นาที quota {trade_count}/{QUOTA_MIN_TRADES} — trigger run_agent()")
-            try:
-                run_agent()
-            except Exception as e:
-                print(f"[EMERGENCY] run_agent() failed: {e}")
-            return  # run_agent() จัดการ TP/SL ด้วยตัวเองแล้ว
+        if trade_count < QUOTA_MIN_TRADES:
+            now_t = now_thai()
+            # ยิงซ้ำได้ทุก EMERGENCY_REFIRE_MINUTES นาที (หรือถ้ายังไม่เคยยิง session นี้)
+            can_refire = (
+                _emergency_fired_session != fire_key
+                or _emergency_last_fire_time is None
+                or (now_t - _emergency_last_fire_time).total_seconds() >= EMERGENCY_REFIRE_MINUTES * 60
+            )
+            if can_refire:
+                _emergency_fired_session = fire_key
+                _emergency_last_fire_time = now_t
+                print(f"[EMERGENCY] {quota_group} เหลือ {session_now['remaining_min']:.0f} นาที quota {trade_count}/{QUOTA_MIN_TRADES} — trigger run_agent()")
+                try:
+                    run_agent()
+                except Exception as e:
+                    print(f"[EMERGENCY] run_agent() failed: {e}")
+                return  # run_agent() จัดการ TP/SL ด้วยตัวเองแล้ว
 
     # 1. ตรวจว่ามี open position ไหม
     try:
@@ -2559,6 +2574,25 @@ def run_agent() -> dict:
         total_gold=portfolio.get("total_gold", 0.0),
         score_threshold=(EMERGENCY_SCORE_THRESHOLD if is_emergency else session["score_threshold"]) if session else 3,
     )
+
+    # --- Emergency HOLD override: quota ไม่ครบ + LLM ยัง HOLD → บังคับ BUY/SELL ---
+    _total_gold = portfolio.get("total_gold", 0.0)
+    if (
+        is_emergency
+        and session is not None
+        and trade_count < QUOTA_MIN_TRADES
+        and decision.get("action", "HOLD") == "HOLD"
+    ):
+        _forced = "SELL" if _total_gold > 1e-6 else "BUY"
+        _derived_score = _derive_signal_score(row, macro)
+        print(f"[EMERGENCY] LLM returned HOLD แต่ quota ไม่ครบ ({trade_count}/{QUOTA_MIN_TRADES}) score={_derived_score:+d} — บังคับ {_forced}")
+        decision["action"]           = _forced
+        decision["trade_amount_thb"] = MIN_TRADE_AMOUNT_THB
+        decision["confidence_score"] = 0.6
+        decision["reasoning"]        = (
+            f"EMERGENCY override: quota {trade_count}/{QUOTA_MIN_TRADES} ไม่ครบ "
+            f"เหลือ {session['remaining_min']:.0f} นาที score={_derived_score:+d} — บังคับ {_forced} เพื่อให้ครบ quota"
+        )
 
     # --- Override SL/TP ด้วยการคำนวณจาก ATR ตาม session ---
     _action = decision.get("action", "HOLD")
