@@ -65,12 +65,13 @@ GEMINI_FALLBACK_MODEL  = os.getenv("GEMINI_FALLBACK_MODEL",  "gemini-3-flash-pre
 
 # --- Quota & Session ---
 QUOTA_MIN_TRADES      = int(os.getenv("QUOTA_MIN_TRADES",      "2"))    # จำนวนการเทรดขั้นต่ำต่อ session
-ALPHA_SCORE_THRESHOLD  = int(os.getenv("ALPHA_SCORE_THRESHOLD",  "3"))    # Phase 1: Alpha Hunter
+ALPHA_SCORE_THRESHOLD  = int(os.getenv("ALPHA_SCORE_THRESHOLD",  "2"))    # Phase 1: Alpha Hunter (ลดจาก 3 → 2)
 QUOTA_SCORE_THRESHOLD  = int(os.getenv("QUOTA_SCORE_THRESHOLD",  "2"))    # Phase 2: Quota Filler
 SPREAD_LIMIT_THB       = int(os.getenv("SPREAD_LIMIT_THB",       "125"))  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
-EMERGENCY_MINUTES      = int(os.getenv("EMERGENCY_MINUTES",      "30"))   # นาทีที่เหลือที่จะ trigger emergency
+EMERGENCY_MINUTES      = int(os.getenv("EMERGENCY_MINUTES",      "30"))   # นาทีที่เหลือที่จะ trigger soft emergency
+HARD_EMERGENCY_MINUTES = int(os.getenv("HARD_EMERGENCY_MINUTES", "15"))   # นาทีที่เหลือที่จะ trigger hard emergency (force ทุกกรณี)
 EMERGENCY_SCORE_THRESHOLD = int(os.getenv("EMERGENCY_SCORE_THRESHOLD", "2"))  # threshold ลดลงเมื่อ emergency + ขาด quota
-EMERGENCY_MIN_SCORE    = int(os.getenv("EMERGENCY_MIN_SCORE",    "-2"))   # ถ้า score แย่กว่านี้ → ไม่ force trade แม้ emergency
+EMERGENCY_MIN_SCORE    = int(os.getenv("EMERGENCY_MIN_SCORE",    "1"))    # soft emergency: force เฉพาะ score ≥ 1
 MIN_SL_DISTANCE_THB    = int(os.getenv("MIN_SL_DISTANCE_THB",    "500"))  # ระยะขั้นต่ำของ SL จากราคาซื้อ (บาท)
 MIN_TP_DISTANCE_THB    = int(os.getenv("MIN_TP_DISTANCE_THB",    "750"))  # ระยะขั้นต่ำของ TP จากราคาซื้อ (บาท) → R:R ≥ 1:1.5
 TIME_EXIT_MINUTES      = int(os.getenv("TIME_EXIT_MINUTES",      "60"))   # นาทีที่ถือ position แล้วควรปิดหาก TP ไม่มา
@@ -267,14 +268,16 @@ def _td_rate_guard() -> None:
     """
     เรียกก่อนทุก Twelve Data request
     ถ้าใน 60 วินาทีที่ผ่านมามี call ครบ 8 แล้ว → sleep จนครบ 1 นาที แล้วค่อยดำเนินการต่อ
-    ใช้ Lock เพื่อป้องกัน race condition ระหว่าง scheduler thread และ HTTP request thread
-    Sleep ต้องอยู่นอก lock เพื่อไม่บล็อก thread อื่น
+    Claim slot ภายใน lock เดียวกันแบบ atomic (while-loop) เพื่อป้องกัน race condition
+    ระหว่าง parallel threads ที่รันใน ThreadPoolExecutor
     """
-    wait = 0.0
-    with _td_lock:
-        now_ts = time.time()
-        _td_call_times[:] = [t for t in _td_call_times if now_ts - t < 60]
-        if len(_td_call_times) >= 8:
+    while True:
+        with _td_lock:
+            now_ts = time.time()
+            _td_call_times[:] = [t for t in _td_call_times if now_ts - t < 60]
+            if len(_td_call_times) < 8:
+                _td_call_times.append(now_ts)
+                return
             wait = 60 - (now_ts - _td_call_times[0]) + 0.2
             if wait > TD_MAX_WAIT_SEC:
                 raise RuntimeError(
@@ -282,14 +285,7 @@ def _td_rate_guard() -> None:
                     "— API อาจ down หรือ quota หมด"
                 )
             print(f"[RATE LIMIT] Twelve Data 8/min reached — waiting {wait:.1f}s ...")
-
-    if wait > 0:
         time.sleep(wait)
-
-    with _td_lock:
-        now_ts = time.time()
-        _td_call_times[:] = [t for t in _td_call_times if now_ts - t < 60]
-        _td_call_times.append(now_ts)
 
 
 def _td_indicator(endpoint: str, interval: str, **params) -> dict: ### Checked
@@ -299,28 +295,44 @@ def _td_indicator(endpoint: str, interval: str, **params) -> dict: ### Checked
     ไม่จำเป็นต้องดึงข้อมูลราคามาคำนวณเองในโปรแกรม
     - endpoint : เช่น "rsi", "ema", "macd", "bbands", "atr", "roc"
     - interval : Twelve Data format เช่น "1day", "4h", "1h", "30min"
+    Retry สูงสุด 3 ครั้ง (backoff 2s, 4s) สำหรับ transient error
     """
-    
-    _td_rate_guard()
-    p = {
-        "symbol":     "XAU/USD",
-        "interval":   interval,
-        "outputsize": 1,
-        "apikey":     TWELVE_DATA_API_KEY,
-        **params,
-    }
-    resp = requests.get(f"https://api.twelvedata.com/{endpoint}", params=p, timeout=15)
-    resp.raise_for_status()
-    data = resp.json()
-    if data.get("status") == "error":
-        msg = data.get("message", "")
-        if any(k in msg.lower() for k in ("api key", "invalid key", "unauthorized", "forbidden", "access denied")):
-            raise RuntimeError(f"Twelve Data API key error (permanent): {msg}")
-        raise ValueError(f"Twelve Data [{endpoint}]: {msg}")
-    values = data.get("values")
-    if not values:
-        raise ValueError(f"Twelve Data [{endpoint}]: empty values in response")
-    return values[0]
+    _TD_RETRIES = 3
+    last_err: Exception = None
+    for attempt in range(_TD_RETRIES):
+        _td_rate_guard()
+        p = {
+            "symbol":     "XAU/USD",
+            "interval":   interval,
+            "outputsize": 1,
+            "apikey":     TWELVE_DATA_API_KEY,
+            **params,
+        }
+        resp = requests.get(f"https://api.twelvedata.com/{endpoint}", params=p, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("status") == "error":
+            msg = data.get("message", "")
+            if any(k in msg.lower() for k in ("api key", "invalid key", "unauthorized", "forbidden", "access denied")):
+                raise RuntimeError(f"Twelve Data API key error (permanent): {msg}")
+            last_err = ValueError(f"Twelve Data [{endpoint}]: {msg}")
+            if attempt < _TD_RETRIES - 1:
+                wait = 2 ** (attempt + 1)
+                print(f"[RETRY {attempt+1}/{_TD_RETRIES}] Twelve Data [{endpoint}] error — retry in {wait}s: {msg}")
+                time.sleep(wait)
+                continue
+            raise last_err
+        values = data.get("values")
+        if not values:
+            last_err = ValueError(f"Twelve Data [{endpoint}]: empty values in response")
+            if attempt < _TD_RETRIES - 1:
+                wait = 2 ** (attempt + 1)
+                print(f"[RETRY {attempt+1}/{_TD_RETRIES}] Twelve Data [{endpoint}] empty — retry in {wait}s")
+                time.sleep(wait)
+                continue
+            raise last_err
+        return values[0]
+    raise last_err
 
 
 def _td_ohlcv(interval: str, outputsize: int = 50) -> pd.DataFrame: ### Checked
@@ -337,26 +349,37 @@ def _td_ohlcv(interval: str, outputsize: int = 50) -> pd.DataFrame: ### Checked
         "order":      "ASC",
         "apikey":     TWELVE_DATA_API_KEY,
     }
-    resp = requests.get("https://api.twelvedata.com/time_series", params=p, timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
-    if data.get("status") == "error":
-        msg = data.get("message", "")
-        if any(k in msg.lower() for k in ("api key", "invalid key", "unauthorized", "forbidden", "access denied")):
-            raise RuntimeError(f"Twelve Data API key error (permanent): {msg}")
-        raise ValueError(f"Twelve Data time_series: {msg}")
-    values = data.get("values", [])
-    if not values:
-        return pd.DataFrame()
-    df = pd.DataFrame(values)
-    if "datetime" not in df.columns:
-        raise ValueError("Twelve Data time_series: missing 'datetime' column in response")
-    df.index = pd.to_datetime(df["datetime"])
-    df       = df.drop(columns=["datetime"])
-    for col in df.columns:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df.columns = [c.capitalize() for c in df.columns]
-    return df
+    _TD_RETRIES = 3
+    last_err: Exception = None
+    for attempt in range(_TD_RETRIES):
+        resp = requests.get("https://api.twelvedata.com/time_series", params=p, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("status") == "error":
+            msg = data.get("message", "")
+            if any(k in msg.lower() for k in ("api key", "invalid key", "unauthorized", "forbidden", "access denied")):
+                raise RuntimeError(f"Twelve Data API key error (permanent): {msg}")
+            last_err = ValueError(f"Twelve Data time_series: {msg}")
+            if attempt < _TD_RETRIES - 1:
+                wait = 2 ** (attempt + 1)
+                print(f"[RETRY {attempt+1}/{_TD_RETRIES}] Twelve Data time_series error — retry in {wait}s: {msg}")
+                time.sleep(wait)
+                _td_rate_guard()
+                continue
+            raise last_err
+        values = data.get("values", [])
+        if not values:
+            return pd.DataFrame()
+        df = pd.DataFrame(values)
+        if "datetime" not in df.columns:
+            raise ValueError("Twelve Data time_series: missing 'datetime' column in response")
+        df.index = pd.to_datetime(df["datetime"])
+        df       = df.drop(columns=["datetime"])
+        for col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        df.columns = [c.capitalize() for c in df.columns]
+        return df
+    raise last_err
 
 
 def fetch_indicators(interval: str = "1d", outputsize: int = 60) -> tuple: ### Checked
@@ -745,24 +768,28 @@ def get_current_session(now: datetime = None) -> dict:
             score_threshold = ALPHA_SCORE_THRESHOLD if phase == "alpha" else QUOTA_SCORE_THRESHOLD
 
             # Emergency ดูจากเวลาที่เหลือถึง quota_end (ไม่ใช่ session_end ของ sub-session)
-            quota_remaining_min = (quota_end - now).total_seconds() / 60
-            is_emergency        = quota_remaining_min < EMERGENCY_MINUTES
+            quota_remaining_min  = (quota_end - now).total_seconds() / 60
+            is_soft_emergency    = HARD_EMERGENCY_MINUTES <= quota_remaining_min < EMERGENCY_MINUTES
+            is_hard_emergency    = quota_remaining_min < HARD_EMERGENCY_MINUTES
+            is_emergency         = is_soft_emergency or is_hard_emergency
 
             return {
-                "name":            s["name"],
-                "style":           s["style"],
-                "start":           session_start,
-                "end":             session_end,
-                "quota_start":     quota_start,
-                "quota_end":       quota_end,
-                "quota_group":     quota_group,
-                "is_weekend":      is_weekend,
-                "phase":           phase,
-                "score_threshold": score_threshold,
-                "progress_pct":    round(quota_progress_pct * 100, 1),
-                "elapsed_min":     round(quota_elapsed_secs / 60, 1),
-                "remaining_min":   round(quota_remaining_min, 1),
-                "is_emergency":    is_emergency,
+                "name":               s["name"],
+                "style":              s["style"],
+                "start":              session_start,
+                "end":                session_end,
+                "quota_start":        quota_start,
+                "quota_end":          quota_end,
+                "quota_group":        quota_group,
+                "is_weekend":         is_weekend,
+                "phase":              phase,
+                "score_threshold":    score_threshold,
+                "progress_pct":       round(quota_progress_pct * 100, 1),
+                "elapsed_min":        round(quota_elapsed_secs / 60, 1),
+                "remaining_min":      round(quota_remaining_min, 1),
+                "is_emergency":       is_emergency,
+                "is_soft_emergency":  is_soft_emergency,
+                "is_hard_emergency":  is_hard_emergency,
             }
     return None
 
@@ -2412,7 +2439,7 @@ def run_agent() -> dict:
             f"[SESSION] {session['name']} (group: {session['quota_group']}) | {session['phase'].upper()} | "
             f"Quota {trade_count}/{QUOTA_MIN_TRADES} | "
             f"{session['remaining_min']:.0f} min left"
-            + (" | ⚠️  EMERGENCY" if session["is_emergency"] else "")
+            + (" | 🔴 HARD EMERGENCY" if session.get("is_hard_emergency") else " | ⚠️  SOFT EMERGENCY" if session.get("is_soft_emergency") else "")
         )
         is_emergency = session["is_emergency"] and (trade_count < QUOTA_MIN_TRADES)
         quota_met    = trade_count >= QUOTA_MIN_TRADES
@@ -2576,23 +2603,34 @@ def run_agent() -> dict:
     )
 
     # --- Emergency HOLD override: quota ไม่ครบ + LLM ยัง HOLD → บังคับ BUY/SELL ---
-    _total_gold = portfolio.get("total_gold", 0.0)
+    # Soft emergency (30-15 นาที): force เฉพาะ score ≥ EMERGENCY_MIN_SCORE
+    # Hard emergency (15-0 นาที):  force ทุกกรณีเพื่อให้ครบ quota
+    _total_gold        = portfolio.get("total_gold", 0.0)
+    _is_soft_emergency = session.get("is_soft_emergency", False) if session else False
+    _is_hard_emergency = session.get("is_hard_emergency", False) if session else False
     if (
-        is_emergency
-        and session is not None
+        session is not None
         and trade_count < QUOTA_MIN_TRADES
         and decision.get("action", "HOLD") == "HOLD"
+        and (_is_soft_emergency or _is_hard_emergency)
     ):
-        _forced = "SELL" if _total_gold > 1e-6 else "BUY"
+        _forced        = "SELL" if _total_gold > 1e-6 else "BUY"
         _derived_score = _derive_signal_score(row, macro)
-        print(f"[EMERGENCY] LLM returned HOLD แต่ quota ไม่ครบ ({trade_count}/{QUOTA_MIN_TRADES}) score={_derived_score:+d} — บังคับ {_forced}")
-        decision["action"]           = _forced
-        decision["trade_amount_thb"] = MIN_TRADE_AMOUNT_THB
-        decision["confidence_score"] = 0.6
-        decision["reasoning"]        = (
-            f"EMERGENCY override: quota {trade_count}/{QUOTA_MIN_TRADES} ไม่ครบ "
-            f"เหลือ {session['remaining_min']:.0f} นาที score={_derived_score:+d} — บังคับ {_forced} เพื่อให้ครบ quota"
-        )
+        if _is_soft_emergency and _derived_score < EMERGENCY_MIN_SCORE:
+            print(
+                f"[SOFT EMERGENCY] score={_derived_score:+d} < EMERGENCY_MIN_SCORE={EMERGENCY_MIN_SCORE} "
+                f"— ไม่ force trade เพราะสัญญาณแย่เกินไป"
+            )
+        else:
+            tier = "HARD" if _is_hard_emergency else "SOFT"
+            print(f"[{tier} EMERGENCY] LLM returned HOLD แต่ quota ไม่ครบ ({trade_count}/{QUOTA_MIN_TRADES}) score={_derived_score:+d} — บังคับ {_forced}")
+            decision["action"]           = _forced
+            decision["trade_amount_thb"] = MIN_TRADE_AMOUNT_THB
+            decision["confidence_score"] = 0.6
+            decision["reasoning"]        = (
+                f"{tier} EMERGENCY override: quota {trade_count}/{QUOTA_MIN_TRADES} ไม่ครบ "
+                f"เหลือ {session['remaining_min']:.0f} นาที score={_derived_score:+d} — บังคับ {_forced} เพื่อให้ครบ quota"
+            )
 
     # --- Override SL/TP ด้วยการคำนวณจาก ATR ตาม session ---
     _action = decision.get("action", "HOLD")

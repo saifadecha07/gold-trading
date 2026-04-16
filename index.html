@@ -1021,7 +1021,7 @@ async function loadHistory() {
         // วันธรรมดา — ปิด 02:01-05:59
         return !(min >= 121 && min <= 359);
       } catch(e) { return true; }
-    }).slice().reverse();
+    });
     _historyExpanded = false;
     const showMore = document.getElementById("historyShowMore");
     const btn = document.getElementById("historyToggleBtn");
@@ -1108,6 +1108,9 @@ async function loadLatestDecision() {
       return;
     }
     if (agent_status?.state === "error") {
+      const badge = document.getElementById("recBadge");
+      badge.textContent = "HOLD";
+      badge.className   = "rec-badge rec-HOLD";
       document.getElementById("recSub").innerHTML =
         `<span style="color:#dc2626;">❌ Gemini ตอบไม่สำเร็จ</span>`;
       recUpdatedEl.textContent = agent_status.error ?? "";
