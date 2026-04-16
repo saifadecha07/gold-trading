@@ -265,6 +265,23 @@ def api_debug_market():
         return jsonify({"ok": False, "error": str(e), "trace": tb}), 500
 
 
+@app.route("/api/run", methods=["POST"])
+def api_force_run():
+    """Manual trigger สำหรับ debug — force run_agent() ทันที แล้วคืน last_run_data summary"""
+    import traceback as _tb
+    try:
+        agent.run_agent()
+        last = agent._last_run_data
+        return jsonify({
+            "ok": True,
+            "fetched_at": str(last.get("fetched_at", "")),
+            "indicators": {k: str(v)[:30] for k, v in last.get("row", {}).items()},
+            "macro": {k: str(v)[:20] for k, v in last.get("macro", {}).items()},
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e), "trace": _tb.format_exc()}), 500
+
+
 @app.route("/api/macro-sparklines")
 def api_macro_sparklines():
     """30-day sparkline data for macro indicators."""
