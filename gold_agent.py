@@ -65,7 +65,7 @@ GEMINI_FALLBACK_MODEL  = os.getenv("GEMINI_FALLBACK_MODEL",  "gemini-3-flash-pre
 
 # --- Quota & Session ---
 QUOTA_MIN_TRADES      = int(os.getenv("QUOTA_MIN_TRADES",      "2"))    # จำนวนการเทรดขั้นต่ำต่อ session
-ALPHA_SCORE_THRESHOLD  = int(os.getenv("ALPHA_SCORE_THRESHOLD",  "2"))    # Phase 1: Alpha Hunter (ลดจาก 3 → 2)
+ALPHA_SCORE_THRESHOLD  = int(os.getenv("ALPHA_SCORE_THRESHOLD",  "3"))    # Phase 1: Alpha Hunter — ต้องการ confluence ที่แข็งแกร่ง
 QUOTA_SCORE_THRESHOLD  = int(os.getenv("QUOTA_SCORE_THRESHOLD",  "2"))    # Phase 2: Quota Filler
 SPREAD_LIMIT_THB       = int(os.getenv("SPREAD_LIMIT_THB",       "125"))  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
 EMERGENCY_MINUTES      = int(os.getenv("EMERGENCY_MINUTES",      "30"))   # นาทีที่เหลือที่จะ trigger soft emergency
@@ -79,8 +79,12 @@ EMERGENCY_SL_THB       = int(os.getenv("EMERGENCY_SL_THB",       "250"))  # SL �
 EMERGENCY_TP_THB       = int(os.getenv("EMERGENCY_TP_THB",       "375"))  # TP สำหรับ hard emergency (15-5 นาที) → R:R 1:1.5
 FINAL_SL_THB           = int(os.getenv("FINAL_SL_THB",           "50"))   # SL สำหรับ final emergency (5 นาทีสุดท้าย) — ปิดเร็ว
 FINAL_TP_THB           = int(os.getenv("FINAL_TP_THB",           "50"))   # TP สำหรับ final emergency (5 นาทีสุดท้าย) — ปิดเร็ว
-TIME_EXIT_MINUTES      = int(os.getenv("TIME_EXIT_MINUTES",      "90"))   # นาทีที่ถือ position แล้วควรปิดหาก TP ไม่มา
+TIME_EXIT_MINUTES      = int(os.getenv("TIME_EXIT_MINUTES",      "150"))  # นาทีพื้นฐานที่ถือแล้วควรพิจารณาออก
+TIME_EXIT_EXTEND_MIN   = int(os.getenv("TIME_EXIT_EXTEND_MIN",   "180"))  # ยืดเวลาได้สูงสุด (ถ้าขาดทุนน้อย < 40% ของ SL)
+TIME_EXIT_LOSS_PCT     = float(os.getenv("TIME_EXIT_LOSS_PCT",   "40"))   # ถ้าขาดทุน ≥ N% ของ SL distance → ออกที่ TIME_EXIT_MINUTES
 TRAILING_STOP_PCT      = float(os.getenv("TRAILING_STOP_PCT",    "0.5"))  # ขยับ SL มา breakeven เมื่อกำไรถึง 50% ของ TP distance
+SL_COOLDOWN_MINUTES    = int(os.getenv("SL_COOLDOWN_MINUTES",    "60"))   # cooldown หลัง SL โดน — ห้าม BUY ใหม่ N นาที
+RISK_PER_TRADE_PCT     = float(os.getenv("RISK_PER_TRADE_PCT",   "3.0"))  # % ของเงินที่ยอมเสียต่อ trade (ATR-based sizing)
 
 # SL/TP multiplier ต่อ session (คูณกับ ATR_14)
 _SL_TP_BY_SESSION = {
@@ -1037,8 +1041,8 @@ def generate_htf_state(htf: dict) -> str:
     bias_emoji = "📈" if bias == "BULLISH" else "📉" if bias == "BEARISH" else "➡️"
 
     lines = [f"# 0. HIGHER TIMEFRAME BIAS (Directional Filter) {bias_emoji} {bias}"]
-    lines.append("ถ้า HTF Bias = BEARISH → ห้าม BUY ยกเว้น score ≥ +5 หรืออยู่ใน EMERGENCY mode")
-    lines.append("ถ้า HTF Bias = BULLISH → ห้าม SELL ยกเว้น score ≤ -5 หรืออยู่ใน EMERGENCY mode")
+    lines.append("ถ้า HTF Bias = BEARISH → ห้าม BUY ยกเว้น score ≥ +7 หรืออยู่ใน EMERGENCY mode")
+    lines.append("ถ้า HTF Bias = BULLISH → ห้าม SELL ยกเว้น score ≤ -7 หรืออยู่ใน EMERGENCY mode")
     lines.append("")
 
     for tf in ("4h", "1d"):
@@ -1057,18 +1061,48 @@ def generate_htf_state(htf: dict) -> str:
 # ==========================================
 # 5. STATE GENERATORS — Prompt Sections
 # ==========================================
+def _detect_market_regime(row) -> str:
+    """
+    ตรวจสอบ market regime จาก BB width + EMA spread
+    TRENDING : BB กว้าง (> 1% ของราคา) หรือ EMA ห่างกัน (> 0.3%) — ใช้ EMA+MACD นำ
+    RANGING  : BB แคบ + EMA ใกล้กัน — ใช้ RSI+BB นำ
+    """
+    price    = float(row.get("Close")    or 0)
+    bb_upper = float(row.get("BB_Upper") or 0)
+    bb_lower = float(row.get("BB_Lower") or 0)
+    ema14    = float(row.get("EMA_14")   or 0)
+    ema30    = float(row.get("EMA_30")   or 0)
+
+    if price <= 0:
+        return "UNKNOWN"
+
+    bb_width_pct  = (bb_upper - bb_lower) / price * 100 if (bb_upper > 0 and bb_lower > 0) else 0
+    ema_spread_pct = abs(ema14 - ema30) / ema30 * 100 if ema30 > 0 else 0
+
+    if bb_width_pct > 1.0 or ema_spread_pct > 0.3:
+        return "TRENDING"
+    return "RANGING"
+
+
 def generate_tech_state(row):
     def _f(key, default=0.0): return float(row.get(key) or default)
     spread     = _f("Spread")
     avg_spread = _f("Avg_Spread")
     spread_label = "WIDE" if (avg_spread > 0 and spread > avg_spread * 1.5) else "Normal"
     ma_label     = "GoldenCross" if row.get("MA_Signal") == 1 else "DeathCross"
+    regime       = _detect_market_regime(row)
+    regime_hint  = (
+        "→ ใช้ EMA+MACD นำ (trend following)" if regime == "TRENDING"
+        else "→ ใช้ RSI+BB นำ (mean reversion)" if regime == "RANGING"
+        else ""
+    )
     return f"""# 1. TECHNICAL STATE (30m)
 Price={_f('Close'):.2f} RSI={_f('RSI'):.2f} MA={ma_label}
 EMA14={_f('EMA_14'):.2f} EMA30={_f('EMA_30'):.2f} MACDhist={_f('MACD_Histogram'):.4f}
 BB_Upper={_f('BB_Upper'):.2f} BB_Lower={_f('BB_Lower'):.2f} ATR={_f('ATR_14'):.2f}
 Fibo50={_f('Fibo_50'):.2f} Fibo61.8={_f('Fibo_61_8'):.2f}
-Spread={spread:.2f} AvgSpread={avg_spread:.2f} [{spread_label}]""".strip()
+Spread={spread:.2f} AvgSpread={avg_spread:.2f} [{spread_label}]
+Regime={regime} {regime_hint}""".strip()
 
 
 
@@ -1319,15 +1353,29 @@ MAX_SESSION_LOSS_THB  = int(os.getenv("MAX_SESSION_LOSS_THB", "50"))
 def create_master_prompt(tech_state, macro_state, news_state, history_state="", portfolio_state="", session_state="", htf_state=""):
     return f"""You are Thailand's top gold trading expert with 25+ years of experience in both Thai physical gold (96.5% purity, บาททอง) and international XAU/USD futures markets. You have deep expertise in Thai gold market mechanics, YLG/Hua Seng Heng spread dynamics, USD/THB impact on local gold prices, and how global macro events (Fed policy, DXY, geopolitical risks) translate into Thai baht gold price movements. Your decisions are purely data-driven, disciplined, and capital-preserving. Use provided data only. BUY/SELL requires score ≥ 2.
 
-# SCORING (-8 to +8)
+# SCORING (-10 to +10)
+## Tech (-7 to +7)
 EMA14>30:+2/-2 | MACDhist>0:+2/-2 | RSI<30:+2,>70:-2,<40:+1,>60:-1
-USDTHB_ROC>0:+1/-1 | DXY_ROC<0:+1/>0:-1 | VIX>20:+1/<15:-1
+BB_Lower touch (price≤BB_Lower):+1 | BB_Upper touch (price≥BB_Upper):-1
+
+## Macro (-3 to +3)
+DXY_ROC<0:+2/>0:-2  ← primary driver (ราคาทองไทย = XAU × USDTHB — DXY คือตัวขับเคลื่อนหลัก)
+USDTHB_ROC>0:+1/<0:-1 | VIX>20:+1/<15:-1
+
+## News/Catalyst (-2 to +2)
 News Bullish:+1/Bearish:-1 | Major catalyst(Fed/CPI/NFP/war) Bullish:+1/Bearish:-1
+
 score≥+2=BUY, ≤-2=SELL, else=HOLD
-BUY ต้องการ EMA และ MACD ยืนยันพร้อมกัน (ทั้งคู่บวก) จึงจะได้ score ≥+4
+Alpha phase ต้องการ score ≥+3 (หรือ ≤-3) — ต้องมี confluence จากหลายกลุ่มสัญญาณ
+
+ตัวอย่าง BUY ที่ดี: EMA(+2)+MACD(+2)=+4 ✓ | EMA(+2)+DXY_weak(+2)=+4 ✓ | RSI_oversold(+2)+DXY_weak(+2)=+4 ✓
+ตัวอย่าง BUY ที่ควรหลีกเลี่ยง: EMA(+2) อย่างเดียว แต่ DXY_rising(-2) และ BB_upper(-1) = -1 → HOLD
 
 **Spread Override**: Spread>1.5×AvgSpread → note slippage risk.
 **Fibonacci Override**: Price at Fibo resistance ±0.5% → -1 for BUY; at support → +1 for SELL.
+**Market Regime** (ดูจาก Regime= ใน TECHNICAL STATE):
+  TRENDING → ให้น้ำหนัก EMA+MACD มากกว่า RSI | อย่า counter-trend ด้วย RSI oversold เพียงอย่างเดียว
+  RANGING  → ให้น้ำหนัก RSI+BB มากกว่า EMA | EMA crossover ใน range มักเป็น false signal
 **WINDOW**: Optimal execution 19:00–23:00 Thai Time.
 
 # POSITION SIZING RULES (บังคับใช้เสมอ)
@@ -1371,33 +1419,68 @@ class LLMValidationError(Exception):
     pass
 
 
-def _derive_signal_score(row, macro: dict = None) -> int:
-    """คำนวณ score จาก indicator + macro เพื่อ cross-check กับ LLM"""
+def _derive_signal_score(row, macro: dict = None, news_score: int = 0) -> int:
+    """
+    คำนวณ score จาก indicator + macro + news เพื่อ cross-check กับ LLM
+    Range: -13 ถึง +13
+
+    Tech (-8 ถึง +8):
+      EMA14>30:         ±2
+      MACDhist>0:       ±2
+      RSI extreme:      ±3 (< 30 หรือ > 70) ← primary signal
+      RSI moderate:     ±1 (< 40 หรือ > 60)
+      BB band touch:    ±1 (ราคาชน lower/upper band)
+
+    Macro (-3 ถึง +3):
+      DXY_ROC:          ±1  (secondary filter — ลดจาก ±2 เพื่อไม่ให้ cancel tech signal)
+      USDTHB_ROC:       ±1
+      VIX:              ±1
+
+    News (-2 ถึง +2):
+      news_score: net sentiment score จาก fetch_news_with_sentiment()
+                  clamp ไว้ที่ ±2 เพื่อไม่ให้ข่าวครอบงำสัญญาณ tech/macro
+    """
     score = 0
 
-    # Tech indicators
+    # Tech — trend + momentum
     score += 2 if float(row["EMA_14"]) > float(row["EMA_30"]) else -2
     score += 2 if float(row["MACD_Histogram"]) > 0 else -2
+
+    # Tech — RSI mean reversion (extreme zones ±3, mild zones ±1)
     rsi = float(row["RSI"])
-    if rsi > 70:    score -= 2
-    elif rsi < 30:  score += 2
+    if rsi > 70:    score -= 3   # overbought extreme → strong SELL signal
+    elif rsi < 30:  score += 3   # oversold extreme  → strong BUY signal
     elif rsi > 60:  score -= 1
     elif rsi < 40:  score += 1
 
-    # Macro indicators
-    if macro:
-        roc_usdthb = macro.get("ROC_USD_THB")
-        if isinstance(roc_usdthb, (int, float)):
-            score += 1 if roc_usdthb > 0 else -1
+    # Tech — Bollinger Band position (ราคาอยู่ที่ไหนของ range)
+    bb_upper = float(row.get("BB_Upper") or 0)
+    bb_lower = float(row.get("BB_Lower") or 0)
+    price    = float(row.get("Close")    or 0)
+    if bb_upper > 0 and bb_lower > 0 and price > 0:
+        if price <= bb_lower:
+            score += 1   # oversold zone — BUY zone
+        elif price >= bb_upper:
+            score -= 1   # overbought zone — ห้ามซื้อ
 
+    # Macro — DXY เป็น primary driver ของทอง (inverse correlation แข็งแกร่ง)
+    if macro:
         roc_dxy = macro.get("ROC_DXY")
         if isinstance(roc_dxy, (int, float)):
-            score += 1 if roc_dxy < 0 else -1
+            score += 1 if roc_dxy < 0 else -1   # DXY ลด → ทองขึ้น (±1, secondary filter)
+
+        roc_usdthb = macro.get("ROC_USD_THB")
+        if isinstance(roc_usdthb, (int, float)):
+            score += 1 if roc_usdthb > 0 else -1  # USD/THB สูง → ทองไทยแพงขึ้น (±1)
 
         vix = macro.get("VIX")
         if isinstance(vix, (int, float)):
-            if vix > 20:    score += 1
-            elif vix < 15:  score -= 1
+            if vix > 20:    score += 1   # risk-off → demand ทอง
+            elif vix < 15:  score -= 1   # risk-on → ลด safe-haven demand
+
+    # News/Catalyst — clamp ±2 เพื่อไม่ให้ข่าวครอบงำ tech/macro
+    if news_score != 0:
+        score += max(-2, min(2, news_score))
 
     return score
 
@@ -1418,6 +1501,7 @@ def validate_llm_decision(
     is_emergency: bool = False, # True = bypass spread limit (end-of-session emergency)
     total_gold: float = 0.0,   # น้ำหนักทองที่ถืออยู่ — ใช้ enforce position stacking rule
     score_threshold: int = 2,  # ขั้นต่ำของ derived score ที่อนุญาตให้ BUY/SELL
+    news_score: int = 0,       # net sentiment score จาก fetch_news_with_sentiment()
 ) -> dict:
     errors, warnings = [], []
 
@@ -1554,7 +1638,7 @@ def validate_llm_decision(
             warnings.append(f"ราคาอยู่ใกล้ Fibonacci 61.8% support ({fibo_618:.2f})")
 
     # Cross-check with derived score + enforce score_threshold
-    derived        = _derive_signal_score(row, macro)
+    derived        = _derive_signal_score(row, macro, news_score)
     derived_action = _score_to_action(derived)
     if action == "BUY" and derived < score_threshold and not is_emergency:
         errors.append(
@@ -1803,6 +1887,7 @@ def call_llm_with_retry(
     is_emergency: bool = False,
     total_gold: float = 0.0,
     score_threshold: int = 2,
+    news_score: int = 0,
 ) -> dict:
     """ยิง Gemini พร้อม exponential backoff และ fallback model
     Phase 1: Pro → Pro → Flash (LLM_MAX_RETRIES ครั้ง)
@@ -1818,6 +1903,7 @@ def call_llm_with_retry(
             decision, row, current_price, macro, cash_balance,
             gold_price=gold_price, is_emergency=is_emergency,
             total_gold=total_gold, score_threshold=score_threshold,
+            news_score=news_score,
         )
 
     # --- Phase 1: Pro → Pro → Flash ---
@@ -2094,6 +2180,7 @@ def _tg_escape(text: str) -> str:
 _tp_sl_alert_sent: dict = {}   # { "TP" | "SL": timestamp ที่ส่งล่าสุด }
 _emergency_fired_session: str = ""  # quota_group+date ที่ยิง emergency run_agent() แล้ว
 _emergency_last_fire_time: datetime = None  # เวลาที่ยิง emergency ครั้งล่าสุด
+_sl_cooldown_until: datetime = None  # ห้าม BUY จนถึงเวลานี้ (set เมื่อ SL โดน)
 EMERGENCY_REFIRE_MINUTES = int(os.getenv("EMERGENCY_REFIRE_MINUTES", "10"))  # ยิงซ้ำได้ทุก N นาทีถ้า quota ยังไม่ครบ
 
 def _fetch_xauusd_price() -> float:
@@ -2232,9 +2319,12 @@ def check_tp_sl_alert() -> None:
             print(f"[TP/SL] Telegram failed: {e}")
 
     elif price <= sl and _should_alert("SL"):
+        global _sl_cooldown_until
         _tp_sl_alert_sent["SL"] = now_ts
+        _sl_cooldown_until = now_thai() + timedelta(minutes=SL_COOLDOWN_MINUTES)
         reason = f"SL HIT: ราคาทองไทย {price:,.2f} ≤ SL {sl:,.2f} THB — mini-check auto SELL signal"
         _save_mini_sell(reason, price, sl, tp)
+        print(f"[SL COOLDOWN] ห้าม BUY ใหม่จนถึง {_sl_cooldown_until.strftime('%H:%M')} ({SL_COOLDOWN_MINUTES} นาที)")
         try:
             _tg_send(
                 f"🛑 <b>SL HIT — SELL Signal สร้างแล้ว</b>\n"
@@ -2244,6 +2334,7 @@ def check_tp_sl_alert() -> None:
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
                 f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
+                f"⏳ Cooldown: ห้าม BUY ใหม่ {SL_COOLDOWN_MINUTES} นาที (ถึง {_sl_cooldown_until.strftime('%H:%M')})\n"
                 f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
             )
             print("[TP/SL] 🛑 SL hit — SELL signal saved + alert sent")
@@ -2269,13 +2360,17 @@ def check_tp_sl_alert() -> None:
         effective_time_exit = float(TIME_EXIT_MINUTES)
 
     # ประมาณจุดเข้าจาก midpoint ของ SL-TP (ใช้ร่วมกันทั้ง TIME_EXIT และ Trailing Stop)
-    entry_est = (sl + tp) / 2
-    is_profit = price > entry_est
+    entry_est  = (sl + tp) / 2
+    is_profit  = price > entry_est
+    _sl_dist_m = abs(entry_est - sl)
+    _loss_now_m   = max(0.0, entry_est - price) if not is_profit else 0
+    _loss_pct_sl_m = (_loss_now_m / _sl_dist_m * 100) if _sl_dist_m > 0 else 0
+    _small_loss_m  = _loss_pct_sl_m < TIME_EXIT_LOSS_PCT  # ขาดทุนน้อย < 40% SL
 
     if position_age_mini >= effective_time_exit and _should_alert("TIME_EXIT"):
 
         if is_emergency_exit:
-            # ตรวจว่า quota ครบหรือยัง เพื่อให้ reason ถูกต้อง
+            # Emergency → SELL ทุกกรณีเพื่อนับ quota
             _quota_now  = get_session_trade_count(session_now["quota_start"], session_now["quota_end"])
             _quota_need = _quota_now < QUOTA_MIN_TRADES
             _sell_reason_th = (
@@ -2308,23 +2403,31 @@ def check_tp_sl_alert() -> None:
             return  # ไม่ต้องเช็ค Trailing Stop แล้ว
 
         elif is_profit:
-            # กำลังกำไร → ข้าม TIME-EXIT รอ TP ต่อ
-            print(f"[TP/SL] ⏱️ TIME-EXIT skipped — age={position_age_mini:.0f}m but price {price:,.2f} > entry_est {entry_est:,.2f} (profit) → รอ TP")
+            # กำลังกำไร → รอ TP ต่อ
+            print(f"[TP/SL] ⏱️ TIME-EXIT skipped — age={position_age_mini:.0f}m price {price:,.2f} > entry {entry_est:,.2f} (กำไร) → รอ TP")
+
+        elif _small_loss_m and position_age_mini < TIME_EXIT_EXTEND_MIN:
+            # ขาดทุนน้อย + ยังไม่ถึง extend limit → รอต่อ
+            print(
+                f"[TP/SL] ⏱️ TIME-EXIT ยืด — age={position_age_mini:.0f}m "
+                f"ขาดทุน {_loss_now_m:,.0f} THB ({_loss_pct_sl_m:.0f}% SL) < {TIME_EXIT_LOSS_PCT:.0f}% → รอถึง {TIME_EXIT_EXTEND_MIN} นาที"
+            )
 
         else:
-            # ขาดทุน/เท่าทุน → SELL ดัดขาดทุน
+            # ขาดทุนมาก หรือถึง extend limit → SELL
+            _exit_label = f"{TIME_EXIT_EXTEND_MIN} นาที (extend)" if position_age_mini >= TIME_EXIT_EXTEND_MIN else f"{effective_time_exit:.0f} นาที"
             _tp_sl_alert_sent["TIME_EXIT"] = now_ts
             reason = (
-                f"TIME-EXIT (mini-check): ถือ position {position_age_mini:.0f} นาที "
-                f"(≥ {effective_time_exit:.0f} นาที) + ขาดทุน/เท่าทุน — SELL ดัดขาดทุน"
+                f"TIME-EXIT (mini-check): ถือ {position_age_mini:.0f} นาที "
+                f"ขาดทุน {_loss_now_m:,.0f} THB ({_loss_pct_sl_m:.0f}% ของ SL) — SELL"
             )
             _save_mini_sell(reason, price, sl, tp)
             try:
                 _tg_send(
                     f"⏱️ <b>TIME-EXIT — SELL Signal สร้างแล้ว</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⏱️ ถือ position: <b>{position_age_mini:.0f} นาที</b> (≥ {effective_time_exit:.0f} นาที)\n"
-                    f"📉 ราคา <b>{price:,.2f} THB</b> ≤ entry est. <b>{entry_est:,.2f}</b> (ขาดทุน/เท่าทุน)\n"
+                    f"⏱️ ถือ position: <b>{position_age_mini:.0f} นาที</b> (≥ {_exit_label})\n"
+                    f"📉 ขาดทุน <b>{_loss_now_m:,.0f} THB</b> ({_loss_pct_sl_m:.0f}% ของ SL)\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
                     f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
                     f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
@@ -2487,7 +2590,31 @@ def run_agent() -> dict:
         )
         is_emergency = session["is_emergency"] and (trade_count < QUOTA_MIN_TRADES)
         quota_met    = trade_count >= QUOTA_MIN_TRADES
-    else:
+
+    # --- SL Cooldown guard ---
+    # หลัง SL โดน → ห้าม BUY ใหม่ SL_COOLDOWN_MINUTES นาที (ยกเว้น hard/final emergency)
+    _portfolio_quick = fetch_portfolio()
+    _in_cooldown = (
+        _sl_cooldown_until is not None
+        and now_thai() < _sl_cooldown_until
+        and _portfolio_quick.get("total_gold", 0) <= 1e-6  # ไม่มี position = ห้าม BUY
+        and not (session and session.get("is_hard_emergency"))  # hard/final emergency ยังซื้อได้
+        and not (session and session.get("is_final_emergency"))
+    )
+    if _in_cooldown:
+        remaining_cd = (_sl_cooldown_until - now_thai()).total_seconds() / 60
+        print(f"[SL COOLDOWN] ยังอยู่ใน cooldown — เหลือ {remaining_cd:.0f} นาที (ถึง {_sl_cooldown_until.strftime('%H:%M')}) — HOLD")
+        decision = {
+            "action": "HOLD", "trade_amount_thb": 0,
+            "stop_loss_price": 0, "take_profit_price": 0,
+            "confidence_score": 0.2,
+            "reasoning": f"SL Cooldown: เพิ่งโดน SL — รอ {remaining_cd:.0f} นาทีก่อน BUY ใหม่ (ถึง {_sl_cooldown_until.strftime('%H:%M')})",
+        }
+        if session:
+            save_trade(decision)
+        return decision
+
+    if session is None:
         print("[SESSION] Outside all trading sessions — ตลาดปิด ไม่สร้าง signal")
         return {
             "action": "HOLD", "trade_amount_thb": 0,
@@ -2497,8 +2624,7 @@ def run_agent() -> dict:
         }
 
     # --- Dual loss guard: session + daily ---
-    # fetch portfolio ก่อนเพื่อเอา avg_cost ไปคำนวณ realized P&L
-    _portfolio_for_guard = fetch_portfolio()
+    _portfolio_for_guard = _portfolio_quick  # reuse จาก SL cooldown check ด้านบน
     _avg_cost_for_guard  = _portfolio_for_guard.get("avg_cost", 0.0)
     daily_pnl   = get_daily_pnl(avg_cost=_avg_cost_for_guard)
     # ใช้ quota_start แทน session["start"] เพื่อให้ครอบคลุมทุก sub-session ใน quota group
@@ -2529,36 +2655,61 @@ def run_agent() -> dict:
 
     print(f"[RISK] Session P&L: {session_pnl:+,.0f} บาท (limit: -{MAX_SESSION_LOSS_THB:,} บาท) | Daily: {daily_pnl:+,.0f} บาท (limit: -{MAX_DAILY_LOSS_THB:,} บาท)")
 
-    # --- TIME-EXIT hard rule ---
-    # สอดคล้องกับ check_tp_sl_alert(): ถ้ากำลังกำไรให้รอ TP ต่อ, SELL เฉพาะขาดทุน/เท่าทุน
-    # ยกเว้น Emergency — force SELL ทุกกรณีเพื่อนับ quota
+    # --- TIME-EXIT rule ---
+    # กำไร             → รอ TP ต่อเสมอ (ไม่มี time limit)
+    # ขาดทุนน้อย       → ยืดถึง TIME_EXIT_EXTEND_MIN (ราคายังไม่วิ่งถึง TP แต่ก็ไม่ได้เสียมาก)
+    # ขาดทุน ≥ 40% SL  → ออกที่ TIME_EXIT_MINUTES (เสียพอสมควร ไม่คุ้มรอต่อ)
+    # Emergency        → force SELL ทุกกรณีเพื่อนับ quota
     position_age_min = get_open_position_age()
     if position_age_min >= TIME_EXIT_MINUTES and _portfolio_for_guard.get("total_gold", 0) > 1e-6:
         _last_buy_for_exit = next(
             (t for t in fetch_recent_trades(days=7) if str(t.get("action", "")).upper() == "BUY"), None
         )
-        _sl_exit  = float(_last_buy_for_exit.get("stop_loss_price", 0))  if _last_buy_for_exit else 0
-        _tp_exit  = float(_last_buy_for_exit.get("take_profit_price", 0)) if _last_buy_for_exit else 0
+        _sl_exit    = float(_last_buy_for_exit.get("stop_loss_price",   0)) if _last_buy_for_exit else 0
+        _tp_exit    = float(_last_buy_for_exit.get("take_profit_price", 0)) if _last_buy_for_exit else 0
         _entry_exit = (_sl_exit + _tp_exit) / 2 if (_sl_exit > 0 and _tp_exit > 0) else _portfolio_for_guard.get("avg_cost", 0.0)
         _is_exit_emergency = session and session["remaining_min"] <= EMERGENCY_MINUTES
 
         try:
-            _gold_now_exit = fetch_current_gold_price()
+            _gold_now_exit  = fetch_current_gold_price()
             _price_now_exit = _gold_now_exit["buy"]
         except Exception:
             _price_now_exit = 0.0
 
         _is_profit_exit = _price_now_exit > _entry_exit if (_price_now_exit > 0 and _entry_exit > 0) else False
 
+        # คำนวณ loss % เทียบ SL distance
+        _sl_dist_exit  = abs(_entry_exit - _sl_exit) if (_entry_exit > 0 and _sl_exit > 0) else 0
+        _loss_now      = max(0.0, _entry_exit - _price_now_exit) if _price_now_exit > 0 else 0
+        _loss_pct_sl   = (_loss_now / _sl_dist_exit * 100) if _sl_dist_exit > 0 else 0
+        _small_loss    = _loss_pct_sl < TIME_EXIT_LOSS_PCT  # ขาดทุนน้อยกว่า 40% ของ SL
+
         if not _is_exit_emergency and _is_profit_exit:
-            # กำลังกำไร + ไม่ใช่ emergency → รอ TP ต่อ
-            print(f"[TIME-EXIT] age={position_age_min:.0f}m ≥ {TIME_EXIT_MINUTES}m แต่ราคา {_price_now_exit:,.0f} > entry {_entry_exit:,.0f} (กำไร) → รอ TP ต่อ")
-        else:
-            _exit_reason = (
-                f"TIME-EXIT Emergency: ถือ {position_age_min:.0f} นาที + session เหลือ {session['remaining_min']:.0f} นาที — Force SELL"
-                if _is_exit_emergency else
-                f"TIME-EXIT: ถือ position นาน {position_age_min:.0f} นาที (≥ {TIME_EXIT_MINUTES} นาที) + ขาดทุน/เท่าทุน — ปิด position"
+            # กำลังกำไร → รอ TP ต่อไม่มีกำหนด
+            print(f"[TIME-EXIT] age={position_age_min:.0f}m แต่ราคา {_price_now_exit:,.0f} > entry {_entry_exit:,.0f} (กำไร) → รอ TP")
+        elif not _is_exit_emergency and _small_loss and position_age_min < TIME_EXIT_EXTEND_MIN:
+            # ขาดทุนน้อย (< 40% SL) + ยังไม่ถึง extend limit → รอต่อ
+            print(
+                f"[TIME-EXIT] age={position_age_min:.0f}m ขาดทุน {_loss_now:,.0f} THB "
+                f"({_loss_pct_sl:.0f}% ของ SL) — น้อย ยืดถึง {TIME_EXIT_EXTEND_MIN} นาที"
             )
+        else:
+            # ออก: ขาดทุนมาก / ถึง extend limit / emergency
+            if _is_exit_emergency:
+                _exit_reason = (
+                    f"TIME-EXIT Emergency: ถือ {position_age_min:.0f} นาที "
+                    f"+ session เหลือ {session['remaining_min']:.0f} นาที — Force SELL"
+                )
+            elif position_age_min >= TIME_EXIT_EXTEND_MIN:
+                _exit_reason = (
+                    f"TIME-EXIT: ถือ {position_age_min:.0f} นาที ≥ {TIME_EXIT_EXTEND_MIN} นาที (extend limit) "
+                    f"ขาดทุน {_loss_now:,.0f} THB — ปิด position"
+                )
+            else:
+                _exit_reason = (
+                    f"TIME-EXIT: ถือ {position_age_min:.0f} นาที ขาดทุน {_loss_now:,.0f} THB "
+                    f"({_loss_pct_sl:.0f}% ของ SL ≥ {TIME_EXIT_LOSS_PCT:.0f}%) — ไม่คุ้มรอต่อ"
+                )
             print(f"[TIME-EXIT] {_exit_reason}")
             decision = {
                 "action": "SELL",
@@ -2573,9 +2724,9 @@ def run_agent() -> dict:
                 _tg_send(
                     f"⏱️ <b>TIME-EXIT</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"ถือ position มา <b>{position_age_min:.0f} นาที</b> — TP/SL ยังไม่ถึง\n"
+                    f"ถือ position มา <b>{position_age_min:.0f} นาที</b>\n"
                     + (f"⚠️ Emergency: session เหลือ {session['remaining_min']:.0f} นาที\n" if _is_exit_emergency else
-                       f"📉 ขาดทุน/เท่าทุน (ราคา {_price_now_exit:,.0f} ≤ entry {_entry_exit:,.0f})\n")
+                       f"📉 ขาดทุน {_loss_now:,.0f} THB ({_loss_pct_sl:.0f}% ของ SL)\n")
                     + f"⚠️ ควร <b>SELL</b> เพื่อปิด position\n"
                     f"⏰ {now.strftime('%Y-%m-%d %H:%M:%S')}"
                 )
@@ -2675,6 +2826,7 @@ def run_agent() -> dict:
         gold_price=gold_thb, is_emergency=is_emergency,
         total_gold=portfolio.get("total_gold", 0.0),
         score_threshold=(EMERGENCY_SCORE_THRESHOLD if is_emergency else session["score_threshold"]) if session else 3,
+        news_score=news.get("sentiment_score", 0) if news else 0,
     )
 
     # --- Emergency HOLD override: quota ไม่ครบ + LLM ยัง HOLD → บังคับ BUY/SELL ---
@@ -2691,7 +2843,7 @@ def run_agent() -> dict:
         and (_is_soft_emergency or _is_hard_emergency or _is_final_emergency)
     ):
         _forced        = "SELL" if _total_gold > 1e-6 else "BUY"
-        _derived_score = _derive_signal_score(row, macro)
+        _derived_score = _derive_signal_score(row, macro, news.get("sentiment_score", 0) if news else 0)
         _position_age  = get_open_position_age()
         _fresh_position = _total_gold > 1e-6 and _position_age < EMERGENCY_MINUTES
 
@@ -2754,6 +2906,19 @@ def run_agent() -> dict:
         print(f"[SL/TP] Entry={_entry_thb:,.0f} → SL={_sl:,.0f} TP={_tp:,.0f} THB")
         decision["stop_loss_price"]   = _sl
         decision["take_profit_price"] = _tp
+
+        # --- ATR-based Position Sizing ---
+        # trade size = (cash × RISK_PCT) / SL_distance — ไม่ใช้ confidence-based อีกต่อไป
+        # ตลาด volatile (SL ไกล) → trade เล็กลง, ตลาดนิ่ง (SL ใกล้) → trade ใหญ่ขึ้น
+        _sl_dist = abs(_entry_thb - _sl)
+        if _sl_dist > 0 and _entry_thb > 0:
+            _available_for_size = max(0.0, cash_balance - CASH_BUFFER_THB)
+            _risk_thb = _available_for_size * (RISK_PER_TRADE_PCT / 100)
+            _gold_wt_risk = _risk_thb / _sl_dist                          # บาทน้ำหนักที่ควรซื้อ
+            _atr_trade_amount = round((_gold_wt_risk * _entry_thb) / 100) * 100  # ปัดเป็น 100 บาท
+            _atr_trade_amount = max(MIN_TRADE_AMOUNT_THB, min(_atr_trade_amount, _available_for_size))
+            decision["trade_amount_thb"] = _atr_trade_amount
+            print(f"[SIZING] risk={_risk_thb:,.0f} บาท | SL_dist={_sl_dist:,.0f} | gold={_gold_wt_risk:.4f} บาทน้ำหนัก → trade={_atr_trade_amount:,.0f} บาท")
 
     print(f"\n{'-'*55}")
     print(f"  Session     : {session['name'] if session else 'N/A'} | "
