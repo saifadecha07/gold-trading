@@ -821,9 +821,10 @@ def get_session_trade_count(session_start: datetime, session_end: datetime) -> i
     """นับ BUY/SELL จาก transactions จริง (ไม่ใช่ signal) ใน quota window
     ใช้ transactions table เพื่อให้ตรงกับการเทรดจริงที่ user บันทึก
     """
-    conn = _get_db()
+    conn = None
     ph   = "%s" if _DB_IS_POSTGRES else "?"
     try:
+        conn = _get_db()
         if _DB_IS_POSTGRES:
             with conn.cursor() as cur:
                 cur.execute(
@@ -841,7 +842,8 @@ def get_session_trade_count(session_start: datetime, session_end: datetime) -> i
         print(f"[WARN] get_session_trade_count: {e}")
         return 0
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 
 def check_spread_limit(gold_price: dict) -> tuple:
@@ -862,8 +864,9 @@ def get_session_pnl(session_start_iso: str, avg_cost: float = 0.0) -> float:
     นับเฉพาะ SELL transactions — BUY คือเปิด position ยังไม่ใช่ขาดทุน
     realized_pnl = (sell_price - avg_cost) × gold_weight สำหรับทุก SELL
     """
-    conn = _get_db()
+    conn = None
     try:
+        conn = _get_db()
         if _DB_IS_POSTGRES:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
@@ -880,7 +883,8 @@ def get_session_pnl(session_start_iso: str, avg_cost: float = 0.0) -> float:
         print(f"[WARN] get_session_pnl: {e}")
         return 0.0
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
     pnl = 0.0
     for r in rows:
@@ -897,8 +901,9 @@ def get_daily_pnl(avg_cost: float = 0.0) -> float:
     realized_pnl = (sell_price - avg_cost) × gold_weight สำหรับทุก SELL วันนี้
     """
     today_start = now_thai().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-    conn = _get_db()
+    conn = None
     try:
+        conn = _get_db()
         if _DB_IS_POSTGRES:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
@@ -915,7 +920,8 @@ def get_daily_pnl(avg_cost: float = 0.0) -> float:
         print(f"[WARN] get_daily_pnl: {e}")
         return 0.0
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
     pnl = 0.0
     for r in rows:
@@ -952,8 +958,9 @@ def get_open_position_age() -> float:
     portfolio = fetch_portfolio()
     if portfolio.get("total_gold", 0) <= 0:
         return 0.0
-    conn = _get_db()
+    conn = None
     try:
+        conn = _get_db()
         if _DB_IS_POSTGRES:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
@@ -971,7 +978,8 @@ def get_open_position_age() -> float:
     except Exception as e:
         print(f"[WARN] get_open_position_age: {e}")
     finally:
-        conn.close()
+        if conn:
+            conn.close()
     return 0.0
 
 
@@ -1671,9 +1679,10 @@ def fetch_transaction_pnl(days: int = 3) -> str:
     ช่วยให้ LLM รู้ว่า trade ที่ผ่านมา WIN หรือ LOSS จริง (ไม่ใช่แค่ signal)
     """
     cutoff = (now_thai() - timedelta(days=days)).isoformat()
-    conn   = _get_db()
+    conn   = None
     rows   = []
     try:
+        conn = _get_db()
         if _DB_IS_POSTGRES:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
@@ -1689,7 +1698,8 @@ def fetch_transaction_pnl(days: int = 3) -> str:
     except Exception as e:
         print(f"[WARN] fetch_transaction_pnl: {e}")
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
     if not rows:
         return ""
@@ -1739,8 +1749,9 @@ def fetch_transaction_pnl(days: int = 3) -> str:
 
 def fetch_recent_trades(days: int = 3) -> list:
     cutoff = (now_thai() - timedelta(days=days)).isoformat()
-    conn   = _get_db()
+    conn   = None
     try:
+        conn = _get_db()
         if _DB_IS_POSTGRES:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
@@ -1759,7 +1770,8 @@ def fetch_recent_trades(days: int = 3) -> list:
         print(f"[WARN] fetch_recent_trades: {e}")
         rows = []
     finally:
-        conn.close()
+        if conn:
+            conn.close()
     return rows
 
 
@@ -1788,10 +1800,11 @@ def fetch_portfolio() -> dict:
     """คำนวณ portfolio ปัจจุบันจาก transactions (Weighted Average Cost)
     ใช้ connection เดียวสำหรับทั้ง transactions และ cash_balance เพื่อป้องกัน resource leak
     """
-    conn = _get_db()
+    conn = None
     rows = []
     cash_balance = 0.0
     try:
+        conn = _get_db()
         if _DB_IS_POSTGRES:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute("SELECT type, gold_weight, price_per_unit FROM transactions ORDER BY id ASC")
@@ -1812,7 +1825,8 @@ def fetch_portfolio() -> dict:
     except Exception as e:
         print(f"[WARN] fetch_portfolio: {e}")
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
     total_gold = 0.0
     total_cost = 0.0
@@ -1846,9 +1860,10 @@ def fetch_portfolio() -> dict:
 
 
 def save_cash_balance(amount: float):
-    conn = _get_db()
+    conn = None
     ph   = "%s" if _DB_IS_POSTGRES else "?"
     try:
+        conn = _get_db()
         if _DB_IS_POSTGRES:
             with conn.cursor() as cur:
                 cur.execute(
@@ -1864,13 +1879,15 @@ def save_cash_balance(amount: float):
         conn.commit()
     except Exception as e:
         print(f"[ERROR] save_cash_balance failed: {e}")
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         raise
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 
 def generate_portfolio_state(portfolio: dict, current_gold_thb: float = None, daily_pnl: float = 0.0, session_pnl: float = 0.0) -> str:
@@ -2046,8 +2063,9 @@ def call_llm_with_retry(
 # 9. TRADE LOGGER
 # ==========================================
 def load_history():
-    conn = _get_db()
+    conn = None
     try:
+        conn = _get_db()
         if _DB_IS_POSTGRES:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute("SELECT * FROM trades ORDER BY id DESC")
@@ -2057,8 +2075,12 @@ def load_history():
                 "SELECT * FROM trades ORDER BY id DESC"
             ).fetchall()]
         return {"trades": rows}
+    except Exception as e:
+        print(f"[WARN] load_history: {e}")
+        return {"trades": []}
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 
 def send_trade_log(decision: dict) -> dict | None:
@@ -2122,7 +2144,7 @@ def send_trade_log(decision: dict) -> dict | None:
 
 
 def save_trade(decision: dict):
-    conn = _get_db()
+    conn = None
     ph   = "%s" if _DB_IS_POSTGRES else "?"
     sql  = f"""
         INSERT INTO trades
@@ -2140,6 +2162,7 @@ def save_trade(decision: dict):
         decision.get("reasoning"),
     )
     try:
+        conn = _get_db()
         if _DB_IS_POSTGRES:
             with conn.cursor() as cur:
                 cur.execute(sql, params)
@@ -2150,13 +2173,15 @@ def save_trade(decision: dict):
         send_trade_log(decision)
     except Exception as e:
         print(f"[ERROR] save_trade failed — signal NOT saved: {e}")
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         raise
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 
 def execute_trade(decision: dict, gold_price: dict, portfolio: dict = None) -> bool:
@@ -2207,9 +2232,10 @@ def execute_trade(decision: dict, gold_price: dict, portfolio: dict = None) -> b
         price_unit     = price_buy
         note           = f"SELL {gold_weight:.4f} บาทน้ำหนัก @ {price_buy:,.0f} THB (revenue {actual_revenue:,.0f} บาท)"
 
-    conn = _get_db()
+    conn = None
     ph   = "%s" if _DB_IS_POSTGRES else "?"
     try:
+        conn = _get_db()
         # 1. บันทึก transaction
         tx_sql = (
             f"INSERT INTO transactions (timestamp, type, gold_weight, price_per_unit, note)"
@@ -2239,7 +2265,8 @@ def execute_trade(decision: dict, gold_price: dict, portfolio: dict = None) -> b
         print(f"[EXEC] ❌ execute_trade failed: {e}")
         return False
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 
 def _tg_escape(text: str) -> str:
