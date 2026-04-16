@@ -1315,7 +1315,8 @@ def generate_session_state(session: dict, trade_count: int, position_age_min: fl
                 "Override spread rules. Quota compliance required."
             )
     elif session["phase"] == "quota":
-        lines.append("QuotaFill : Use 5m scalping signals — RSI Oversold/Overbought + BB band touch")
+        lines.append("QuotaFill : Agent รันทุก 30 นาที — ใช้ 5m data ใน prompt เพื่อดู momentum ล่าสุด แต่ไม่ใช่ scalping จริง")
+        lines.append("           ตัดสินใจบน 30m candle เป็นหลัก | ใช้ 5m RSI/BB เป็น entry timing context เท่านั้น")
         lines.append(
             "           For quota-forced trades: as soon as any profit appears, "
             "move SL to breakeven immediately (Breakeven Trailing)."
@@ -1422,7 +1423,7 @@ class LLMValidationError(Exception):
 def _derive_signal_score(row, macro: dict = None, news_score: int = 0) -> int:
     """
     คำนวณ score จาก indicator + macro + news เพื่อ cross-check กับ LLM
-    Range: -13 ถึง +13
+    Range: -14 ถึง +14
 
     Tech (-8 ถึง +8):
       EMA14>30:         ±2
@@ -1431,8 +1432,8 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0) -> int:
       RSI moderate:     ±1 (< 40 หรือ > 60)
       BB band touch:    ±1 (ราคาชน lower/upper band)
 
-    Macro (-3 ถึง +3):
-      DXY_ROC:          ±1  (secondary filter — ลดจาก ±2 เพื่อไม่ให้ cancel tech signal)
+    Macro (-4 ถึง +4):
+      DXY_ROC:          ±2  (primary driver — ตรงกับ prompt scoring)
       USDTHB_ROC:       ±1
       VIX:              ±1
 
@@ -1467,7 +1468,7 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0) -> int:
     if macro:
         roc_dxy = macro.get("ROC_DXY")
         if isinstance(roc_dxy, (int, float)):
-            score += 1 if roc_dxy < 0 else -1   # DXY ลด → ทองขึ้น (±1, secondary filter)
+            score += 2 if roc_dxy < 0 else -2   # DXY ลด → ทองขึ้น (±2, primary driver — ตรงกับ prompt)
 
         roc_usdthb = macro.get("ROC_USD_THB")
         if isinstance(roc_usdthb, (int, float)):
@@ -1594,23 +1595,24 @@ def validate_llm_decision(
         if tp >= current_price: errors.append(f"SELL: TP ({tp:.2f}) ต้องต่ำกว่าราคา ({current_price:.2f})")
 
     # ATR bounds + Stop Loss % ของ trade amount
+    # หมายเหตุ: ตรวจเป็น warning เท่านั้น เพราะ run_agent() จะ override SL/TP ด้วย ATR-based อยู่แล้ว
     if atr > 0 and action != "HOLD":
         sl_d = abs(current_price - sl)
         tp_d = abs(tp - current_price)
-        if sl_d < atr * 0.3: errors.append(f"SL ใกล้เกินไป: {sl_d:.2f} < 0.3×ATR ({atr*0.3:.2f})")
+        if sl_d < atr * 0.3: warnings.append(f"SL ใกล้เกินไป: {sl_d:.2f} < 0.3×ATR ({atr*0.3:.2f}) — จะถูก override ด้วย ATR")
         if sl_d > atr * 8:   warnings.append(f"SL ไกลผิดปกติ: {sl_d:.2f} > 8×ATR ({atr*8:.2f}) — อาจ high volatility")
         if tp_d > atr * 20:  warnings.append(f"TP กว้างมาก: {tp_d:.2f} > 20×ATR ({atr*20:.2f}) — ตรวจสอบความสมเหตุสมผล")
         if sl_d > 0 and tp_d < sl_d:
             warnings.append(f"R:R ต่ำกว่า 1:1 ({tp_d/sl_d:.2f}) — TP < SL distance")
 
-    # Stop Loss ต้องไม่เกิน 5% ของ trade_amount_thb
+    # Stop Loss % ของ trade amount — warning เท่านั้น (SL จะถูก override ด้วย ATR)
     if action in ("BUY", "SELL") and trade_amt > 0 and current_price > 0:
         sl_pct_of_trade = (abs(current_price - sl) / current_price) * trade_amt
         max_sl_loss_thb = trade_amt * 0.05
         if sl_pct_of_trade > max_sl_loss_thb:
-            errors.append(
-                f"SL ทำให้ขาดทุนได้ถึง {sl_pct_of_trade:,.0f} บาท "
-                f"เกิน 5% ของ trade amount ({max_sl_loss_thb:,.0f} บาท)"
+            warnings.append(
+                f"SL (LLM) ทำให้ขาดทุนได้ถึง {sl_pct_of_trade:,.0f} บาท "
+                f"เกิน 5% ของ trade amount ({max_sl_loss_thb:,.0f} บาท) — จะถูก override"
             )
 
     # Confidence range
@@ -1662,6 +1664,77 @@ def validate_llm_decision(
 
     print(f"[VALIDATOR] PASSED — action={action}, amount={trade_amt:,.0f}฿, score={derived:+d}, conf={conf:.0%}, SL={sl:.2f}, TP={tp:.2f}")
     return decision
+
+
+def fetch_transaction_pnl(days: int = 3) -> str:
+    """คืน string สรุป realized P&L จาก transactions ล่าสุด สำหรับแนบใน history prompt
+    ช่วยให้ LLM รู้ว่า trade ที่ผ่านมา WIN หรือ LOSS จริง (ไม่ใช่แค่ signal)
+    """
+    cutoff = (now_thai() - timedelta(days=days)).isoformat()
+    conn   = _get_db()
+    rows   = []
+    try:
+        if _DB_IS_POSTGRES:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT type, gold_weight, price_per_unit, timestamp FROM transactions "
+                    "WHERE timestamp >= %s ORDER BY id ASC", (cutoff,)
+                )
+                rows = [dict(r) for r in cur.fetchall()]
+        else:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT type, gold_weight, price_per_unit, timestamp FROM transactions "
+                "WHERE timestamp >= ? ORDER BY id ASC", (cutoff,)
+            ).fetchall()]
+    except Exception as e:
+        print(f"[WARN] fetch_transaction_pnl: {e}")
+    finally:
+        conn.close()
+
+    if not rows:
+        return ""
+
+    # จับคู่ BUY→SELL แบบ FIFO เพื่อคำนวณ realized P&L
+    buy_stack = []   # [{"weight": float, "price": float, "ts": str}]
+    realized  = []   # [{"buy_ts", "sell_ts", "weight", "buy_price", "sell_price", "pnl"}]
+
+    for t in rows:
+        wt = float(t["gold_weight"])
+        px = float(t["price_per_unit"])
+        ts = str(t["timestamp"])[:16]
+        if t["type"] == "BUY":
+            buy_stack.append({"weight": wt, "price": px, "ts": ts})
+        elif t["type"] == "SELL" and buy_stack:
+            remaining = wt
+            for buy in buy_stack[:]:
+                if remaining <= 0:
+                    break
+                matched   = min(buy["weight"], remaining)
+                pnl       = matched * (px - buy["price"])
+                realized.append({
+                    "buy_ts": buy["ts"], "sell_ts": ts,
+                    "buy_price": buy["price"], "sell_price": px, "pnl": pnl,
+                })
+                remaining        -= matched
+                buy["weight"]    -= matched
+                if buy["weight"] < 1e-9:
+                    buy_stack.remove(buy)
+
+    if not realized:
+        return ""
+
+    lines     = ["# 4b. REALIZED P&L (actual trade outcomes)"]
+    total_pnl = 0.0
+    for r in realized[-5:]:   # แสดงสูงสุด 5 รายการล่าสุด
+        outcome = "WIN" if r["pnl"] >= 0 else "LOSS"
+        lines.append(
+            f"  {r['buy_ts']} BUY@{r['buy_price']:,.0f} → "
+            f"{r['sell_ts']} SELL@{r['sell_price']:,.0f} | "
+            f"P&L: {r['pnl']:+,.0f} บาท [{outcome}]"
+        )
+        total_pnl += r["pnl"]
+    lines.append(f"  Total realized ({days}d): {total_pnl:+,.0f} บาท")
+    return "\n".join(lines)
 
 
 def fetch_recent_trades(days: int = 3) -> list:
@@ -2803,6 +2876,9 @@ def run_agent() -> dict:
     macro_state     = generate_macro_state(macro)
     news_state      = generate_news_state(news)
     history_state   = generate_history_state(fetch_recent_trades(days=3))
+    _pnl_summary    = fetch_transaction_pnl(days=3)
+    if _pnl_summary:
+        history_state += "\n\n" + _pnl_summary
 
     # เพิ่ม 5m scalping data ต่อท้าย tech_state ถ้ามี
     if row_5m:
