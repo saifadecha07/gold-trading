@@ -2846,7 +2846,7 @@ def run_agent() -> dict:
         raise
 
     row_5m = None
-    if session and session["phase"] == "quota" and not quota_met:
+    if not is_emergency and session and session["phase"] == "quota" and not quota_met:
         print("[1b]  Fetching 5m scalping indicators (RSI+BB+OHLCV = 3 calls)...")
         try:
             row_5m = fetch_indicators_scalping("5m")
@@ -2889,14 +2889,19 @@ def run_agent() -> dict:
     cash_balance  = portfolio.get("cash_balance", 0.0)
 
     # Higher Timeframe Bias — ดึงแบบ best-effort (ไม่ block ถ้า fail)
+    # Emergency run: ใช้ stale cache แทนการยิง API ใหม่ (ประหยัด 6 calls)
     htf_state = "# 0. HIGHER TIMEFRAME BIAS\nN/A — ไม่สามารถดึงข้อมูลได้"  # default ก่อน try
-    print("[5a]  Fetching HTF bias (4h / 1d)...")
-    try:
-        htf       = fetch_htf_bias()
-        htf_state = generate_htf_state(htf)
-        print(f"[HTF] Bias = {htf.get('bias','N/A')}")
-    except Exception as e:
-        print(f"[WARN] HTF bias failed: {e}")
+    if is_emergency and _htf_cache["data"] is not None:
+        print("[5a]  HTF bias — using stale cache (emergency mode, skip 6 API calls)")
+        htf_state = generate_htf_state(_htf_cache["data"])
+    else:
+        print("[5a]  Fetching HTF bias (4h / 1d)...")
+        try:
+            htf       = fetch_htf_bias()
+            htf_state = generate_htf_state(htf)
+            print(f"[HTF] Bias = {htf.get('bias','N/A')}")
+        except Exception as e:
+            print(f"[WARN] HTF bias failed: {e}")
 
     portfolio_state = generate_portfolio_state(portfolio, current_gold_thb, daily_pnl, session_pnl)
     tech_state      = generate_tech_state(row)
