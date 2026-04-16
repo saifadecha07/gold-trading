@@ -145,6 +145,24 @@ def _build_market_snapshot():
     close_vals = [_safe(v) for v in ohlcv["Close"]] if not ohlcv.empty else []
     timestamps = [str(t)[:16] for t in ohlcv.index] if not ohlcv.empty else []
 
+    # คำนวณ EMA และ Bollinger Bands บน historical OHLCV เพื่อวาด chart lines
+    def _series(s):
+        return [_safe(v, 3) for v in s]
+
+    if not ohlcv.empty:
+        _close = ohlcv["Close"]
+        _ema14  = _close.ewm(span=14, adjust=False).mean()
+        _ema30  = _close.ewm(span=30, adjust=False).mean()
+        _bb_mid = _close.rolling(window=20).mean()
+        _bb_std = _close.rolling(window=20).std()
+        chart_ema14    = _series(_ema14)
+        chart_ema30    = _series(_ema30)
+        chart_bb_mid   = _series(_bb_mid)
+        chart_bb_upper = _series(_bb_mid + 2 * _bb_std)
+        chart_bb_lower = _series(_bb_mid - 2 * _bb_std)
+    else:
+        chart_ema14 = chart_ema30 = chart_bb_mid = chart_bb_upper = chart_bb_lower = []
+
     return {
         "updated_at": datetime.now(_TZ_THAI).strftime("%H:%M:%S"),
         "timeframe":  "30M",   # ข้อมูลจาก run_agent() ซึ่งใช้ 30m เสมอ
@@ -186,11 +204,11 @@ def _build_market_snapshot():
         "chart": {
             "timestamps": timestamps,
             "close":      close_vals,
-            "ema14":      [None] * len(close_vals),
-            "ema30":      [None] * len(close_vals),
-            "bb_upper":   [None] * len(close_vals),
-            "bb_lower":   [None] * len(close_vals),
-            "bb_mid":     [None] * len(close_vals),
+            "ema14":      chart_ema14,
+            "ema30":      chart_ema30,
+            "bb_upper":   chart_bb_upper,
+            "bb_lower":   chart_bb_lower,
+            "bb_mid":     chart_bb_mid,
         },
     }
 
