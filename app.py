@@ -149,7 +149,7 @@ def _build_market_snapshot(tf="4H"):
     timestamps = [str(t)[:16] for t in ohlcv.index] if not ohlcv.empty else []
 
     return {
-        "updated_at": datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=7))).strftime("%H:%M:%S"),
+        "updated_at": datetime.now(ZoneInfo("Asia/Bangkok")).strftime("%H:%M:%S"),
         "timeframe":  tf,
         "prices": {
             "xauusd":        _safe(price),
