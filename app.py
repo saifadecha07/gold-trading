@@ -81,7 +81,9 @@ MACRO_SYMBOLS = {
 
 def _safe(v, digits=3):
     try:
-        return round(float(v), digits)
+        f = float(v)
+        import math
+        return None if not math.isfinite(f) else round(f, digits)
     except Exception:
         return None
 
