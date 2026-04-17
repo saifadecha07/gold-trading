@@ -1178,8 +1178,8 @@ document.getElementById("decisionOverlay").addEventListener("click", function(e)
   loadNews();
   loadHistory();
   loadLatestDecision();
-  // Auto-refresh market every 30 seconds
-  setInterval(loadMarket, 1_800_000);
+  // Auto-refresh market every 60 seconds
+  setInterval(loadMarket, 60_000);
   setInterval(loadNews, 1_800_000);
   setInterval(loadLatestDecision, 120_000);
 })();
