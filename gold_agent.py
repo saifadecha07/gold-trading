@@ -2467,7 +2467,7 @@ def check_tp_sl_alert() -> None:
     _loss_pct_sl_m = (_loss_now_m / _sl_dist_m * 100) if _sl_dist_m > 0 else 0
     _small_loss_m  = _loss_pct_sl_m < TIME_EXIT_LOSS_PCT  # ขาดทุนน้อย < 40% SL
 
-    if position_age_mini >= effective_time_exit and _should_alert("TIME_EXIT"):
+    if position_age_mini >= effective_time_exit and _should_alert("TIME_EXIT") and session_now is not None:
 
         if is_emergency_exit:
             # Emergency → SELL ทุกกรณีเพื่อนับ quota
