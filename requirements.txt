@@ -4,7 +4,7 @@ yfinance
 pandas
 numpy
 requests
-google-genai
+google-genai>=1.51
 python-dotenv
 APScheduler
 psycopg2-binary
