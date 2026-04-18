@@ -1362,12 +1362,13 @@ MAX_SESSION_LOSS_THB  = int(os.getenv("MAX_SESSION_LOSS_THB", "50"))
 def create_master_prompt(tech_state, macro_state, news_state, history_state="", portfolio_state="", session_state="", htf_state=""):
     return f"""You are Thailand's top gold trading expert with 25+ years of experience in both Thai physical gold (96.5% purity, บาททอง) and international XAU/USD futures markets. You have deep expertise in Thai gold market mechanics, YLG/Hua Seng Heng spread dynamics, USD/THB impact on local gold prices, and how global macro events (Fed policy, DXY, geopolitical risks) translate into Thai baht gold price movements. Your decisions are purely data-driven, disciplined, and capital-preserving. Use provided data only. BUY/SELL requires score ≥ 2.
 
-# SCORING (-10 to +10)
-## Tech (-7 to +7)
-EMA14>30:+2/-2 | MACDhist>0:+2/-2 | RSI<30:+2,>70:-2,<40:+1,>60:-1
+# SCORING (-14 to +14)
+## Tech (-8 to +8)
+EMA14>EMA30:+2/EMA14<EMA30:-2 | MACDhist>0:+2/MACDhist<0:-2
+RSI<30:+3,>70:-3,<40:+1,>60:-1  ← extreme(±3) และ moderate(±1) ใช้ได้แค่อันเดียวต่อครั้ง
 BB_Lower touch (price≤BB_Lower):+1 | BB_Upper touch (price≥BB_Upper):-1
 
-## Macro (-3 to +3)
+## Macro (-4 to +4)
 DXY_ROC<0:+2/>0:-2  ← primary driver (ราคาทองไทย = XAU × USDTHB — DXY คือตัวขับเคลื่อนหลัก)
 USDTHB_ROC>0:+1/<0:-1 | VIX>20:+1/<15:-1
 
@@ -1377,7 +1378,7 @@ News Bullish:+1/Bearish:-1 | Major catalyst(Fed/CPI/NFP/war) Bullish:+1/Bearish:
 score≥+2=BUY, ≤-2=SELL, else=HOLD
 Alpha phase ต้องการ score ≥+3 (หรือ ≤-3) — ต้องมี confluence จากหลายกลุ่มสัญญาณ
 
-ตัวอย่าง BUY ที่ดี: EMA(+2)+MACD(+2)=+4 ✓ | EMA(+2)+DXY_weak(+2)=+4 ✓ | RSI_oversold(+2)+DXY_weak(+2)=+4 ✓
+ตัวอย่าง BUY ที่ดี: EMA(+2)+MACD(+2)=+4 ✓ | EMA(+2)+DXY_weak(+2)=+4 ✓ | RSI_oversold(+3)+DXY_weak(+2)=+5 ✓
 ตัวอย่าง BUY ที่ควรหลีกเลี่ยง: EMA(+2) อย่างเดียว แต่ DXY_rising(-2) และ BB_upper(-1) = -1 → HOLD
 
 **Spread Override**: Spread>1.5×AvgSpread → note slippage risk.
