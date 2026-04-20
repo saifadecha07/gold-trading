@@ -1461,7 +1461,7 @@ MAX_SESSION_LOSS_THB  = int(os.getenv("MAX_SESSION_LOSS_THB", "50"))
 
 
 def create_master_prompt(tech_state, macro_state, news_state, history_state="", portfolio_state="", session_state="", htf_state=""):
-    return f"""You are Thailand's top gold trading expert with 25+ years of experience in both Thai physical gold (96.5% purity, บาททอง) and international XAU/USD futures markets. You have deep expertise in Thai gold market mechanics, YLG/Hua Seng Heng spread dynamics, USD/THB impact on local gold prices, and how global macro events (Fed policy, DXY, geopolitical risks) translate into Thai baht gold price movements. Your decisions are purely data-driven, disciplined, and capital-preserving. Use provided data only. BUY/SELL requires score ≥ 2.
+    return f"""Thai gold trading AI. Data-driven, capital-preserving. Use provided data only. BUY/SELL requires score ≥ 2.
 
 # SCORING (-14 to +14)
 ## Tech (-8 to +8)
@@ -1479,9 +1479,6 @@ News Bullish:+1/Bearish:-1 | Major catalyst(Fed/CPI/NFP/war) Bullish:+1/Bearish:
 score≥+2=BUY, ≤-2=SELL, else=HOLD
 Alpha phase ต้องการ score ≥+3 (หรือ ≤-3) — ต้องมี confluence จากหลายกลุ่มสัญญาณ
 
-ตัวอย่าง BUY ที่ดี: EMA(+2)+MACD(+2)=+4 ✓ | EMA(+2)+DXY_weak(+2)=+4 ✓ | RSI_oversold(+3)+DXY_weak(+2)=+5 ✓
-ตัวอย่าง BUY ที่ควรหลีกเลี่ยง: EMA(+2) อย่างเดียว แต่ DXY_rising(-2) และ BB_upper(-1) = -1 → HOLD
-
 **Spread Override**: Spread>1.5×AvgSpread → note slippage risk.
 **Fibonacci Override**: Price at Fibo resistance ±0.5% → -1 for BUY; at support → +1 for SELL.
 **Market Regime** (ดูจาก Regime= ใน TECHNICAL STATE):
@@ -1492,15 +1489,10 @@ Alpha phase ต้องการ score ≥+3 (หรือ ≤-3) — ต้อ
 **Consecutive SL Guard**: ถ้าโดน SL ติดกัน ≥2 ครั้งใน session เดียวกัน → ระบบขึ้น threshold เป็น score ≥ +5 (หรือ ≤ -5) — reset เมื่อชนะ 1 ครั้ง หรือ session ใหม่เริ่ม
 **WINDOW**: Optimal execution 19:00–01:59 Thai Time (US session, crosses midnight).
 
-# POSITION SIZING RULES (บังคับใช้เสมอ)
-- ซื้อ/ขายขั้นต่ำต่อครั้ง: {MIN_TRADE_AMOUNT_THB:,} บาท
-- สำรองเงินสดขั้นต่ำ (buffer): {CASH_BUFFER_THB:,} บาท (ห้ามใช้เงินส่วนนี้)
-- เงินสดที่ใช้ได้จริง = cash_balance - {CASH_BUFFER_THB:,} บาท
-- ถ้าเงินสดที่ใช้ได้จริง < {MIN_TRADE_AMOUNT_THB:,} บาท → trade_amount_thb = 0, action = HOLD
-- Stop Loss และ Take Profit: ระบบคำนวณจาก ATR ให้อัตโนมัติ — ใส่ค่าประมาณใน JSON ได้ ระบบจะ override
-- ห้ามเปิด position ซ้อนกัน (ถ้า total_gold > 0 และยังไม่ปิด → ห้าม BUY เพิ่ม ยกเว้นมี signal แข็งแกร่งมาก confidence ≥ 0.8)
-
-**หมายเหตุ trade_amount_thb**: ระบบจะ override ด้วย ATR-based sizing อัตโนมัติ — ให้ใส่ {MIN_TRADE_AMOUNT_THB:,} เป็น placeholder ได้เลย
+# POSITION SIZING (บังคับใช้เสมอ)
+- ขั้นต่ำ: {MIN_TRADE_AMOUNT_THB:,} บาท | buffer: {CASH_BUFFER_THB:,} บาท | available = cash_balance - {CASH_BUFFER_THB:,}
+- ถ้า available < {MIN_TRADE_AMOUNT_THB:,} บาท → action = HOLD | SL/TP: ระบบ override อัตโนมัติ
+- ห้าม BUY ซ้อน (total_gold > 0) ยกเว้น confidence ≥ 0.8
 
 {htf_state}
 
