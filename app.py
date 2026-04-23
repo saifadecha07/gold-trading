@@ -11,6 +11,7 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 _TZ_THAI = ZoneInfo("Asia/Bangkok")
 from apscheduler.schedulers.background import BackgroundScheduler
+from zoneinfo import ZoneInfo
 
 # load .env when running locally (ignored if vars already set)
 try:
