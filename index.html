@@ -627,9 +627,9 @@
           <!-- น้ำหนัก -->
           <div style="flex:1; min-width:140px;">
             <label style="font-size:11px; font-weight:700; color:#555; display:block; margin-bottom:4px;">น้ำหนักทอง</label>
-            <input type="number" id="txnWeight" class="txn-input" placeholder="บาทน้ำหนัก" min="0.0001" step="0.01"
+            <input type="number" id="txnWeight" class="txn-input" placeholder="กรัม" min="0.0001" step="0.0001"
               style="width:100%;" oninput="txnCalcFrom('weight')">
-            <div style="font-size:10px; color:#aaa; margin-top:3px;">บาทน้ำหนัก</div>
+            <div style="font-size:10px; color:#aaa; margin-top:3px;">กรัม (จากออม Now)</div>
           </div>
 
           <div style="color:#ccc; font-size:20px; padding-top:12px;">×</div>
@@ -1253,34 +1253,36 @@ function autoFillPrice() {
 }
 
 // คำนวณ field ที่สามจาก 2 field ที่มี
+const _GRAMS_PER_BAHT = 15.244;
+
 function txnCalcFrom(changedField) {
-  const wEl = document.getElementById("txnWeight");
-  const pEl = document.getElementById("txnPrice");
-  const tEl = document.getElementById("txnTotal");
+  const wEl  = document.getElementById("txnWeight");
+  const pEl  = document.getElementById("txnPrice");
+  const tEl  = document.getElementById("txnTotal");
   const sumEl = document.getElementById("txnSummary");
 
-  const w = parseFloat(wEl.value);
-  const p = parseFloat(pEl.value);
-  const t = parseFloat(tEl.value);
+  const wGrams = parseFloat(wEl.value);   // กรัม
+  const p      = parseFloat(pEl.value);   // บาท/บาทน้ำหนัก
+  const t      = parseFloat(tEl.value);   // บาท
 
-  if (changedField === "weight" && !isNaN(w) && !isNaN(p) && p > 0) {
-    tEl.value = Math.round(w * p);
+  if (changedField === "weight" && !isNaN(wGrams) && !isNaN(p) && p > 0) {
+    tEl.value = Math.round(wGrams / _GRAMS_PER_BAHT * p);
   } else if (changedField === "total" && !isNaN(t) && !isNaN(p) && p > 0) {
-    wEl.value = (t / p).toFixed(4);
+    wEl.value = (t / p * _GRAMS_PER_BAHT).toFixed(4);
   } else if (changedField === "price") {
-    if (!isNaN(w) && w > 0) {
-      tEl.value = Math.round(w * p);
+    if (!isNaN(wGrams) && wGrams > 0) {
+      tEl.value = Math.round(wGrams / _GRAMS_PER_BAHT * p);
     } else if (!isNaN(t) && t > 0 && !isNaN(p) && p > 0) {
-      wEl.value = (t / p).toFixed(4);
+      wEl.value = (t / p * _GRAMS_PER_BAHT).toFixed(4);
     }
   }
 
-  // อัปเดต summary
-  const wFinal = parseFloat(wEl.value);
-  const pFinal = parseFloat(pEl.value);
-  const tFinal = parseFloat(tEl.value);
-  if (!isNaN(wFinal) && !isNaN(pFinal) && !isNaN(tFinal) && wFinal > 0 && pFinal > 0) {
-    sumEl.innerHTML = `<span style="color:#c8a84b; font-weight:700;">${wFinal.toFixed(4)} บาทน้ำหนัก</span> × <span style="font-weight:600;">${pFinal.toLocaleString("th-TH")} บาท</span> = <span style="color:#1a1a2e; font-weight:800;">${Math.round(tFinal).toLocaleString("th-TH")} บาท</span>`;
+  const wGFinal = parseFloat(wEl.value);
+  const pFinal  = parseFloat(pEl.value);
+  const tFinal  = parseFloat(tEl.value);
+  if (!isNaN(wGFinal) && !isNaN(pFinal) && !isNaN(tFinal) && wGFinal > 0 && pFinal > 0) {
+    const bahtWeight = (wGFinal / _GRAMS_PER_BAHT).toFixed(4);
+    sumEl.innerHTML = `<span style="color:#c8a84b; font-weight:700;">${wGFinal.toFixed(4)} กรัม</span> (${bahtWeight} บาทน้ำหนัก) × <span style="font-weight:600;">${pFinal.toLocaleString("th-TH")} บาท</span> = <span style="color:#1a1a2e; font-weight:800;">${Math.round(tFinal).toLocaleString("th-TH")} บาท</span>`;
   } else {
     sumEl.textContent = "";
   }
@@ -1311,7 +1313,7 @@ async function loadTransactions() {
       return `<tr>
         <td>${ts}</td>
         <td><span class="${cls}">${label}</span></td>
-        <td>${t.gold_weight}</td>
+        <td>${(t.gold_weight * _GRAMS_PER_BAHT).toFixed(4)} g</td>
         <td>${Number(t.price_per_unit).toLocaleString("th-TH")}</td>
         <td>${total}</td>
         <td>${t.note || "—"}</td>
@@ -1324,8 +1326,9 @@ async function loadTransactions() {
 async function submitTransaction() {
   const ts     = document.getElementById("txnTimestamp").value;
   const type   = document.getElementById("txnType").value;
-  const weight = parseFloat(document.getElementById("txnWeight").value);
-  const price  = parseFloat(document.getElementById("txnPrice").value);
+  const weightGrams = parseFloat(document.getElementById("txnWeight").value);
+  const weight      = weightGrams / _GRAMS_PER_BAHT;   // แปลงเป็นบาทน้ำหนักก่อนส่ง API
+  const price       = parseFloat(document.getElementById("txnPrice").value);
   const note   = document.getElementById("txnNote").value.trim();
   const msgEl  = document.getElementById("txnFormMsg");
 
@@ -1334,7 +1337,7 @@ async function submitTransaction() {
     msgEl.textContent = "กรุณาเลือกวันที่/เวลาครับ";
     return;
   }
-  if (isNaN(weight) || weight <= 0) {
+  if (isNaN(weightGrams) || weightGrams <= 0) {
     msgEl.style.color = "#ef4444";
     msgEl.textContent = "กรุณากรอกน้ำหนักทองให้ถูกต้องครับ";
     return;
