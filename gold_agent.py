@@ -1059,7 +1059,7 @@ def get_open_position_age() -> float:
 
 # TTL cache: 4h bias เปลี่ยนช้า — cache 30 นาที เพื่อประหยัด 6 API calls ต่อ run
 _htf_cache: dict = {"data": None, "expires": None}
-_HTF_CACHE_TTL_MIN = int(os.getenv("HTF_CACHE_TTL_MIN", "30"))
+_HTF_CACHE_TTL_MIN = int(os.getenv("HTF_CACHE_TTL_MIN", "60"))
 
 
 def fetch_htf_bias() -> dict:
