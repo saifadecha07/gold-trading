@@ -40,6 +40,7 @@ TRADE_LOG_API_KEY     = os.getenv("TRADE_LOG_API_KEY")    or ""
 TRADE_LOG_BASE_URL    = (os.getenv("TRADE_LOG_BASE_URL") or "https://goldtrade-logs-api.poonnatuch.workers.dev").rstrip("/")
 TRADE_LOG_TIMEOUT_SEC = max(3, int(os.getenv("TRADE_LOG_TIMEOUT_SEC", "10")))
 TRADE_LOG_ENABLED     = os.getenv("TRADE_LOG_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+GOLD_AGENT_OFFLINE_MODE = os.getenv("GOLD_AGENT_OFFLINE_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
 
 # ตรวจสอบ API keys ที่จำเป็น — crash เร็วพร้อมข้อความชัดเจน แทนที่จะ fail ลึกใน code
 _missing = [k for k, v in [
@@ -47,8 +48,12 @@ _missing = [k for k, v in [
     ("FINNHUB_API_KEY", FINNHUB_API_KEY),
     ("TWELVE_DATA_API_KEY", TWELVE_DATA_API_KEY),
 ] if not v]
-if _missing:
+if _missing and not GOLD_AGENT_OFFLINE_MODE:
     raise EnvironmentError(f"Missing required environment variables: {', '.join(_missing)}")
+if _missing and GOLD_AGENT_OFFLINE_MODE:
+    print(
+        f"[WARN] GOLD_AGENT_OFFLINE_MODE active — skipping live API env check: {', '.join(_missing)}"
+    )
 
 # Telegram เป็น optional — แจ้งเตือนตอน startup แทนที่จะ fail เงียบๆ ตอน runtime
 if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
