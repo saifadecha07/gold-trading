@@ -2,10 +2,14 @@
 backtest_engine.py
 ------------------
 Backtest engine สำหรับ gold trading system
-ใช้ prompt templates จาก backtest_prompts.py ส่งให้ Gemini ตัดสิน BUY/SELL/HOLD
+ใช้ prompt templates จาก backtest_prompts.py ส่งให้ LLM ตัดสิน BUY/SELL/HOLD
 
 TRAIN : ม.ค. 68 – ธ.ค. 68 (2025)  → few-shot examples
 TEST  : ม.ค. 69 – เม.ย. 69 (2026)  → LLM ตัดสินทีละแท่ง
+
+Backend:
+  LLM_BACKEND=ollama  (default) → ใช้ Ollama local
+  LLM_BACKEND=gemini            → ใช้ Gemini API
 
 รัน: python backtest_engine.py
 """
@@ -17,12 +21,10 @@ import json
 import math
 import os
 import re
+import requests
 import sqlite3
 from dataclasses import dataclass, field
 from typing import Optional
-
-from google import genai
-from google.genai import types
 
 from backtest_prompts import SYSTEM_PROMPT, build_train_prompt, build_test_prompt
 
@@ -32,9 +34,17 @@ MACRO_DB     = "macro_history.db"
 INDICATOR_DB = "indicator_history.db"
 NEWS_DB      = "new_history.db"
 
-GEMINI_API_KEY   = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL     = os.getenv("GEMINI_BACKTEST_MODEL",   "gemini-2.5-flash")
-THINKING_LEVEL   = os.getenv("GEMINI_BACKTEST_THINKING", "low")
+# LLM backend: "ollama" หรือ "gemini"
+LLM_BACKEND    = os.getenv("LLM_BACKEND", "ollama").lower()
+
+# Ollama
+OLLAMA_URL     = os.getenv("OLLAMA_URL",   "http://localhost:11434/api/generate")
+OLLAMA_MODEL   = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+
+# Gemini (ใช้เมื่อ LLM_BACKEND=gemini)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL   = os.getenv("GEMINI_BACKTEST_MODEL",   "gemini-2.5-flash")
+THINKING_LEVEL = os.getenv("GEMINI_BACKTEST_THINKING", "low")
 
 SL_ATR_MULT  = 1.0
 TP_ATR_MULT  = 1.5
@@ -262,23 +272,39 @@ def _build_train_examples(
 
 # ─── LLM call ─────────────────────────────────────────────────────────────────
 
-def _call_llm(full_prompt: str) -> dict:
-    """ยิง Gemini ด้วย prompt จาก backtest_prompts → parse JSON"""
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    resp   = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=full_prompt,
-        config=types.GenerateContentConfig(
-            temperature=0,
-            thinking_config=types.ThinkingConfig(thinking_level=THINKING_LEVEL),
-            http_options=types.HttpOptions(timeout=120000),
-        ),
-    )
-    raw = (resp.text or "").strip()
+def _parse_json(raw: str) -> dict:
+    raw = raw.strip()
     match = re.search(r'```(?:json)?\s*([\s\S]*?)```', raw)
     if match:
         raw = match.group(1).strip()
     return json.loads(raw)
+
+
+def _call_llm(full_prompt: str) -> dict:
+    """ยิง LLM ตาม LLM_BACKEND (ollama/gemini) → parse JSON"""
+    if LLM_BACKEND == "gemini":
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        resp   = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=full_prompt,
+            config=types.GenerateContentConfig(
+                temperature=0,
+                thinking_config=types.ThinkingConfig(thinking_level=THINKING_LEVEL),
+                http_options=types.HttpOptions(timeout=120000),
+            ),
+        )
+        return _parse_json(resp.text or "")
+
+    # Ollama (default)
+    resp = requests.post(
+        OLLAMA_URL,
+        json={"model": OLLAMA_MODEL, "prompt": full_prompt, "stream": False},
+        timeout=180,
+    )
+    resp.raise_for_status()
+    return _parse_json(resp.json()["response"])
 
 
 # ─── Trade data structures ────────────────────────────────────────────────────
@@ -392,8 +418,9 @@ def run(
     blind_mode: bool  = True,
     export_csv: bool  = True,
 ) -> dict:
-    if not GEMINI_API_KEY:
+    if LLM_BACKEND == "gemini" and not GEMINI_API_KEY:
         raise EnvironmentError("GEMINI_API_KEY not set")
+    print(f"LLM backend: {LLM_BACKEND} | model: {OLLAMA_MODEL if LLM_BACKEND == 'ollama' else GEMINI_MODEL}")
 
     print("Loading indicators...", flush=True)
     candles = _load_indicators()
@@ -495,7 +522,8 @@ def run(
     m = _metrics(closed)
 
     print(f"\n{'='*52}")
-    print(f"BACKTEST RESULTS  [{GEMINI_MODEL}]")
+    active_model = OLLAMA_MODEL if LLM_BACKEND == "ollama" else GEMINI_MODEL
+    print(f"BACKTEST RESULTS  [{LLM_BACKEND.upper()} / {active_model}]")
     print(f"  LLM calls   : {llm_calls:,}")
     print(f"  Trades      : {m.get('trades', 0)}")
     print(f"  Win rate    : {m.get('win_rate', 0)}%")
