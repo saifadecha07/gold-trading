@@ -1,0 +1,68 @@
+{
+  "db_file": "macro_history.db",
+  "table": "macro_history",
+  "interval": "30min",
+  "range": "2025-01-01 -> present",
+  "timezone": "Asia/Bangkok",
+  "source": {
+    "USD_THB": "Twelve Data API USD/THB 30m (chunked 3mo/call)",
+    "ROC_USD_THB": "computed pct_change(1) from USD_THB",
+    "DXY": "yfinance DX-Y.NYB 1h resampled ffill -> 30m",
+    "ROC_DXY": "computed pct_change(1) from DXY",
+    "VIX": "yfinance ^VIX 1h resampled ffill -> 30m",
+    "US_10Y_Yield": "yfinance ^TNX 1h resampled ffill -> 30m"
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type": "INTEGER",
+      "pk": true,
+      "nullable": false
+    },
+    {
+      "name": "timestamp",
+      "type": "TEXT",
+      "nullable": false,
+      "format": "YYYY-MM-DD HH:MM:SS",
+      "timezone": "Asia/Bangkok"
+    },
+    {
+      "name": "DXY",
+      "type": "REAL",
+      "nullable": true,
+      "description": "US Dollar Index"
+    },
+    {
+      "name": "ROC_DXY",
+      "type": "REAL",
+      "nullable": true,
+      "description": "DXY % change vs previous 30m bar"
+    },
+    {
+      "name": "VIX",
+      "type": "REAL",
+      "nullable": true,
+      "description": "CBOE Volatility Index"
+    },
+    {
+      "name": "US_10Y_Yield",
+      "type": "REAL",
+      "nullable": true,
+      "description": "US 10-Year Treasury Yield (%)"
+    },
+    {
+      "name": "USD_THB",
+      "type": "REAL",
+      "nullable": true,
+      "description": "USD/THB exchange rate"
+    },
+    {
+      "name": "ROC_USD_THB",
+      "type": "REAL",
+      "nullable": true,
+      "description": "USD/THB % change vs previous 30m bar"
+    }
+  ],
+  "index": "idx_ts ON timestamp",
+  "query_helper": "SELECT * FROM macro_history WHERE timestamp <= ? ORDER BY timestamp DESC LIMIT 1"
+}
