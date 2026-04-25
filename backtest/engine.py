@@ -1096,18 +1096,22 @@ def run(
         "HOLD": train_decisions["HOLD"] + test_decisions["HOLD"],
     }
 
+    def _acc(wins: int, losses: int) -> str:
+        total = wins + losses
+        return f"{round(wins / total * 100, 1)}%" if total > 0 else "N/A"
+
     print(f"\n{'='*52}")
     print(f"BACKTEST RESULTS  [{LLM_BACKEND.upper()} / {active_model}]")
     print("  --- TRAIN 2025 ---")
     print(f"  LLM calls   : {train_calls:,}  |  Fallbacks: {train_fallbacks:,}")
     print(f"  Signals     : BUY={train_decisions['BUY']} SELL={train_decisions['SELL']} HOLD={train_decisions['HOLD']}")
-    print(f"  Trades      : {mt.get('trades', 0)}  |  Win rate: {mt.get('win_rate', 0)}%")
+    print(f"  Trades      : {mt.get('trades', 0)}  |  Accuracy: {_acc(mt.get('wins', 0), mt.get('losses', 0))}")
     print(f"  Wins/Losses : {mt.get('wins', 0)}/{mt.get('losses', 0)}")
     print(f"  Total P&L   : {mt.get('total_pnl', 0)} USD")
     print("  --- TEST 2026 ---")
     print(f"  LLM calls   : {test_calls:,}  |  Fallbacks: {test_fallbacks:,}")
     print(f"  Signals     : BUY={test_decisions['BUY']} SELL={test_decisions['SELL']} HOLD={test_decisions['HOLD']}")
-    print(f"  Trades      : {m.get('trades', 0)}  |  Win rate: {m.get('win_rate', 0)}%")
+    print(f"  Trades      : {m.get('trades', 0)}  |  Accuracy: {_acc(m.get('wins', 0), m.get('losses', 0))}")
     print(f"  Wins/Losses : {m.get('wins', 0)}/{m.get('losses', 0)}")
     print(f"  Total P&L   : {m.get('total_pnl', 0)} USD")
     print(f"  Avg P&L     : {m.get('avg_pnl', 0)} USD")
