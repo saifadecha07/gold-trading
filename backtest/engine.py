@@ -192,9 +192,18 @@ def _fmt_num(value: float) -> str:
     return f"{float(value):,.2f}"
 
 
+_LOG_HANDLE = None
+
+
+def _flog(msg: str) -> None:
+    if _LOG_HANDLE is not None:
+        _LOG_HANDLE.write(msg + "\n")
+        _LOG_HANDLE.flush()
+
+
 def _debug_log(msg: str) -> None:
     if VERBOSE_LOG:
-        print(msg)
+        _flog(msg)
 
 
 # ─── ATR calculation ──────────────────────────────────────────────────────────
@@ -420,7 +429,7 @@ def _call_llm(full_prompt: str) -> dict:
     if not raw.strip():
         raise ValueError("Ollama returned empty response (prompt may exceed context window)")
     if OLLAMA_THINK and data.get("thinking"):
-        print(f"    [think] {str(data['thinking'])[:120]}...")
+        _flog(f"    [think] {str(data['thinking'])[:120]}...")
     return _parse_json(raw)
 
 
@@ -519,7 +528,7 @@ def _get_decision(
             return final_result
         except Exception as e:
             errors.append(str(e))
-            print(f"  LLM attempt {attempt}/{MAX_LLM_RETRIES + 1} failed: {e}")
+            _flog(f"  LLM attempt {attempt}/{MAX_LLM_RETRIES + 1} failed: {e}")
 
     fallback = {
         "action": _rule_action(derived_score, regime),
@@ -817,7 +826,7 @@ def _run_walk_forward(
                     exit_tag = f"{hit} HIT → {tp_sl.result} pnl={tp_sl.pnl_usd:+.4f}"
                     m[f"{'tp' if hit=='TP' else 'sl'}_hit"] += 1
                     total_stats[f"{'tp' if hit=='TP' else 'sl'}_hit"] += 1
-                    print(f"  *** [{ts}] {exit_tag} (was {open_trade.direction}@{open_trade.entry_price:.2f})")
+                    _flog(f"  *** [{ts}] {exit_tag} (was {open_trade.direction}@{open_trade.entry_price:.2f})")
                     open_trade = None
 
             macro      = _lookup_macro(ts, mac_ts, mac_data)
@@ -828,7 +837,7 @@ def _run_walk_forward(
             if not macro:
                 m["no_macro"] += 1
                 total_stats["no_macro"] += 1
-                print(f"  [{ts}] NO_MACRO | {pos_tag}" + (f" | {exit_tag}" if exit_tag else ""))
+                _flog(f"  [{ts}] NO_MACRO | {pos_tag}" + (f" | {exit_tag}" if exit_tag else ""))
                 continue
 
             try:
@@ -931,7 +940,7 @@ def _run_walk_forward(
                         total_stats["no_entry"] += 1
 
                 # ── 3. Log ทุกแท่ง ──────────────────────────────────────────
-                print(
+                _flog(
                     f"  [{ts}] s={derived:+d} {regime[:4]} | {pos_tag}"
                     f" | llm={action}({confidence:.2f}) [{source[:3]}]"
                     f" | {taken}"
@@ -940,7 +949,7 @@ def _run_walk_forward(
             except Exception as e:
                 m["errors"] += 1
                 total_stats["errors"] += 1
-                print(f"  [{ts}] ERROR: {e}")
+                _flog(f"  [{ts}] ERROR: {e}")
                 continue
 
         new_examples = _examples_from_decisions(month_decisions, candles_period)
@@ -1001,10 +1010,14 @@ def run(
     export_csv: bool = True,
     temperature: float = 0.0,
 ) -> dict:
-    global OLLAMA_TEMPERATURE
+    global OLLAMA_TEMPERATURE, _LOG_HANDLE
     OLLAMA_TEMPERATURE = temperature
     if LLM_BACKEND == "gemini" and not GEMINI_API_KEY:
         raise EnvironmentError("GEMINI_API_KEY not set")
+
+    log_path = PROJECT_ROOT / f"backtest_log_temp{temperature:.1f}.txt"
+    _LOG_HANDLE = open(log_path, "w", encoding="utf-8")
+    print(f"Log รายละเอียด → {log_path}")
     print(f"LLM backend: {LLM_BACKEND} | model: {OLLAMA_MODEL if LLM_BACKEND == 'ollama' else GEMINI_MODEL}")
 
     print("Loading indicators...", flush=True)
@@ -1092,6 +1105,10 @@ def run(
             w.writeheader()
             w.writerows(dataclasses.asdict(t) for t in all_trades)
         print(f"  trades saved -> {fname} ({len(train_closed)} train + {len(test_closed)} test)")
+
+    if _LOG_HANDLE:
+        _LOG_HANDLE.close()
+        _LOG_HANDLE = None
 
     return {
         **m,
