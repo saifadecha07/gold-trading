@@ -784,7 +784,9 @@ def _run_walk_forward(
     llm_fallbacks = 0
     live_examples: list[dict] = []
     decision_counts = {"BUY": 0, "SELL": 0, "HOLD": 0}
-    # stats รวมตลอด period
+    total_days_done = 0
+    cum_tp = 0
+    cum_sl = 0
     total_stats = {
         "candles": 0, "no_macro": 0, "errors": 0,
         "no_entry": 0, "hold_pos": 0, "exit_early": 0,
@@ -795,13 +797,12 @@ def _run_walk_forward(
         combined = _select_examples(initial_examples + live_examples)
         ex_w = sum(1 for e in combined if e["outcome"] == "WIN")
         ex_l = sum(1 for e in combined if e["outcome"] == "LOSS")
-        ex_scores = [abs(e["score"]) for e in combined]
-        ex_score_avg = round(sum(ex_scores) / len(ex_scores), 1) if ex_scores else 0
-        print(f"\n{'─'*60}")
-        print(f"[{period_label}] {month_key}  examples={len(combined)} "
-              f"W={ex_w} L={ex_l} avg|score|={ex_score_avg}  "
-              f"(pool: base={len(initial_examples)} live={len(live_examples)})")
-        print(f"{'─'*60}")
+        unique_days_in_month = len(set(
+            candles_period[i]["timestamp"][:10] for i in month_groups[month_key]
+        ))
+        print(f"\n[{period_label}] {month_key}  {unique_days_in_month} วัน | "
+              f"examples={len(combined)} W={ex_w} L={ex_l} | "
+              f"ผ่านมาแล้ว {total_days_done} วัน")
 
         month_decisions: list[dict] = []
         m = {"candles": 0, "no_macro": 0, "errors": 0,
@@ -968,23 +969,33 @@ def _run_walk_forward(
         ll = sum(1 for e in new_examples if e["outcome"] == "LOSS")
         ln = sum(1 for e in new_examples if e["outcome"] == "NEUTRAL")
 
-        # score distribution สรุป
+        total_days_done += unique_days_in_month
+        cum_tp += m["tp_hit"]
+        cum_sl += m["sl_hit"]
+
+        # บันทึกรายละเอียดลง log file
         pos_scores = sum(v for k, v in score_dist.items() if k > 0)
         neg_scores = sum(v for k, v in score_dist.items() if k < 0)
         zero_scores = score_dist.get(0, 0)
         score_min = min(score_dist.keys()) if score_dist else 0
         score_max = max(score_dist.keys()) if score_dist else 0
-
-        print(f"\n  ┌─ [{month_key}] MONTH SUMMARY ─────────────────────────────")
-        print(f"  │ candles={m['candles']} no_macro={m['no_macro']} errors={m['errors']}")
-        print(f"  │ signals  BUY={m['BUY']} SELL={m['SELL']} HOLD={m['HOLD']}")
-        print(f"  │ actions  open={m['BUY']+m['SELL']-m['exit_early']} no_entry={m['no_entry']} "
+        _flog(f"\n  [{month_key}] candles={m['candles']} no_macro={m['no_macro']} errors={m['errors']}")
+        _flog(f"  signals  BUY={m['BUY']} SELL={m['SELL']} HOLD={m['HOLD']}")
+        _flog(f"  actions  open={m['BUY']+m['SELL']-m['exit_early']} no_entry={m['no_entry']} "
               f"hold_pos={m['hold_pos']} exit_early={m['exit_early']}")
-        print(f"  │ exits    TP={m['tp_hit']} SL={m['sl_hit']}")
-        print(f"  │ scores   +={pos_scores} 0={zero_scores} -={neg_scores} "
-              f"range=[{score_min:+d},{score_max:+d}]")
-        print(f"  │ labeled  {len(new_examples)} new examples  W={lw} L={ll} N={ln}")
-        print(f"  └─────────────────────────────────────────────────────────")
+        _flog(f"  exits    TP={m['tp_hit']} SL={m['sl_hit']}")
+        _flog(f"  scores   +={pos_scores} 0={zero_scores} -={neg_scores} range=[{score_min:+d},{score_max:+d}]")
+        _flog(f"  labeled  {len(new_examples)} new examples  W={lw} L={ll} N={ln}")
+
+        # แสดงสรุปรายเดือนใน terminal
+        month_exits = m["tp_hit"] + m["sl_hit"]
+        month_acc = round(m["tp_hit"] / month_exits * 100, 1) if month_exits > 0 else 0.0
+        cum_exits = cum_tp + cum_sl
+        cum_acc = round(cum_tp / cum_exits * 100, 1) if cum_exits > 0 else 0.0
+        print(f"  → B={m['BUY']} S={m['SELL']} H={m['HOLD']} | "
+              f"TP={m['tp_hit']} SL={m['sl_hit']} Acc={month_acc}% | "
+              f"รวม TP={cum_tp} SL={cum_sl} Acc={cum_acc}% | "
+              f"ผ่าน {total_days_done} วัน")
 
     # ปิด trade ค้างสิ้นสุด period
     if open_trade and candles_period:
