@@ -201,20 +201,24 @@ def _debug_log(msg: str) -> None:
 
 def _add_atr(candles: list[dict]) -> None:
     """คำนวณ ATR14 แบบ Wilder's smoothing แล้วใส่ใน candle dict in-place"""
+    trs: list[float] = []
     prev_atr: Optional[float] = None
     for i, c in enumerate(candles):
         if i == 0:
-            c["ATR_14"] = c["High"] - c["Low"]
-            prev_atr = c["ATR_14"]
-            continue
-        hi, lo, pc = c["High"], c["Low"], candles[i - 1]["Close"]
-        tr = max(hi - lo, abs(hi - pc), abs(lo - pc))
-        if i < ATR_PERIOD:
-            atr = tr
+            tr = c["High"] - c["Low"]
         else:
-            atr = (prev_atr * (ATR_PERIOD - 1) + tr) / ATR_PERIOD
-        c["ATR_14"] = round(atr, 4)
-        prev_atr = atr
+            hi, lo, pc = c["High"], c["Low"], candles[i - 1]["Close"]
+            tr = max(hi - lo, abs(hi - pc), abs(lo - pc))
+        trs.append(tr)
+
+        if i < ATR_PERIOD - 1:
+            c["ATR_14"] = round(tr, 4)
+        elif i == ATR_PERIOD - 1:
+            prev_atr = sum(trs) / ATR_PERIOD
+            c["ATR_14"] = round(prev_atr, 4)
+        else:
+            prev_atr = (prev_atr * (ATR_PERIOD - 1) + tr) / ATR_PERIOD
+            c["ATR_14"] = round(prev_atr, 4)
 
 
 def _add_spread_stats(candles: list[dict]) -> None:
