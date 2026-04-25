@@ -455,15 +455,11 @@ def _apply_live_trade_overrides(
         )
         return decision
 
-    if atr > 0 and current_price > 0:
-        sl, tp = live_agent.compute_sl_tp(action, current_price, atr, None)
-        decision["stop_loss_price"] = sl
-        decision["take_profit_price"] = tp
-        _debug_log(
-            f"    [OVERRIDE] ATR SL/TP {action} @ {_fmt_num(current_price)} ATR={_fmt_num(atr)} | "
-            f"SL {_fmt_num(before_sl)} -> {_fmt_num(sl)} | TP {_fmt_num(before_tp)} -> {_fmt_num(tp)}"
-        )
-
+    # SL/TP ไม่ override ที่นี่ — _open_trade() คำนวณจาก ATR * sl_mult/tp_mult เองตอนเปิด trade
+    _debug_log(
+        f"    [OVERRIDE] {action} @ {_fmt_num(current_price)} ATR={_fmt_num(atr)} | "
+        f"SL/TP will be set by _open_trade (LLM suggested sl={_fmt_num(before_sl)} tp={_fmt_num(before_tp)})"
+    )
     return decision
 
 
