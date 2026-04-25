@@ -1168,7 +1168,7 @@ def main() -> None:
     print("=== DB Status ===")
     check_dbs()
 
-    TEMPERATURES = [0.0, 0.4]
+    TEMPERATURES = [0.0]
     summary: list[dict] = []
 
     for temp in TEMPERATURES:
