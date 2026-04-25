@@ -846,6 +846,16 @@ def _run_walk_forward(
                 atr     = candle.get("ATR_14") or candle["Close"] * 0.001
                 score_dist[derived] = score_dist.get(derived, 0) + 1
 
+                # ── Fast path: skip LLM เมื่อ score = 0 เป๊ะ (ไม่มีทาง BUY/SELL) ──
+                if not open_trade and derived == 0:
+                    taken = "NO_ENTRY"
+                    m["no_entry"] += 1
+                    total_stats["no_entry"] += 1
+                    decision_counts["HOLD"] = decision_counts.get("HOLD", 0) + 1
+                    m["HOLD"] = m.get("HOLD", 0) + 1
+                    _flog(f"  [{ts}] s=0 {regime[:4]} | {pos_tag} | skip | NO_ENTRY")
+                    continue
+
                 full_prompt = assemble_full_prompt(combined, {
                     "t_index":       i,
                     "close":         candle["Close"],
