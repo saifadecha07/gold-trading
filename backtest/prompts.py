@@ -43,11 +43,13 @@ News/Catalyst (-2 to +2):
   Major catalyst (same direction) → ±1 additional
 
 Decision rule:
-  score ≥ +2 → BUY  |  score ≤ -2 → SELL  |  else → HOLD
+  score ≥ +2 → BUY
+  score ≤ -2 → SELL
+  score between -1 and +1 (inclusive) → HOLD
 
 Regime adjustment:
-  TRENDING → standard threshold ±2
-  RANGING  → stricter threshold ±4  (EMA crossover in range = false signal)
+  TRENDING → BUY if score ≥ +2 | SELL if score ≤ -2 | else HOLD
+  RANGING  → BUY if score ≥ +4 | SELL if score ≤ -4 | else HOLD  (stricter: EMA crossover in range = false signal)
 """
 
 
@@ -155,14 +157,17 @@ News:
   (+1=bullish | -1=bearish | 0=neutral)
 
 Pre-calculated score (verify this): {derived_score:+d}
-Required threshold for this candle: |score| ≥ {threshold} ({regime})
+Required threshold for this candle ({regime}):
+  → BUY  only if total score ≥ +{threshold}
+  → SELL only if total score ≤ -{threshold}
+  → HOLD if score is from -{threshold - 1} to +{threshold - 1} (inclusive)
 
 ──────────────────────────────────────
 REASONING CHAIN (ทำตามลำดับ):
 
 STEP 1 — คำนวณ score ทีละกลุ่ม แล้วยืนยัน/แก้ไข derived score
-STEP 2 — ตรวจ regime threshold: {regime} → ต้องการ |score| ≥ {threshold}
-STEP 3 — ตัดสินใจ: ผ่าน threshold → BUY/SELL | ไม่ผ่าน → HOLD
+STEP 2 — ตรวจ threshold: BUY ถ้า score ≥ +{threshold} | SELL ถ้า score ≤ -{threshold} | HOLD ถ้า score อยู่ระหว่าง -{threshold - 1} ถึง +{threshold - 1}
+STEP 3 — ตัดสินใจ: ระบุ action ที่ชัดเจน พร้อมเหตุผล
 
 Return ONLY valid JSON:
 {{"action":"BUY"|"SELL"|"HOLD","confidence_score":<0.1-1.0>,"score_breakdown":{{"tech":<int>,"macro":<int>,"news":<int>,"total":<int>}},"reasoning":"[S1 score] [S2 threshold check] [S3 decision]"}}"""
