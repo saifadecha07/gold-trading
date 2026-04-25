@@ -632,17 +632,29 @@ def _open_trade(
 
 
 def _check_exit(trade: OpenTrade, candle: dict) -> Optional[ClosedTrade]:
-    hi, lo, ts = candle["High"], candle["Low"], candle["timestamp"]
+    hi, lo, op, ts = candle["High"], candle["Low"], candle["Open"], candle["timestamp"]
     if trade.direction == "BUY":
-        if lo <= trade.sl:
+        if op <= trade.sl:
+            # gap down ทะลุ SL ตั้งแต่เปิด — fill ที่ Open จริง (แย่กว่า SL)
+            raw_exit_px, result = op, "LOSS"
+        elif lo <= trade.sl:
             raw_exit_px, result = trade.sl, "LOSS"
+        elif op >= trade.tp:
+            # gap up ทะลุ TP ตั้งแต่เปิด — fill ที่ Open จริง (ดีกว่า TP)
+            raw_exit_px, result = op, "WIN"
         elif hi >= trade.tp:
             raw_exit_px, result = trade.tp, "WIN"
         else:
             return None
     else:
-        if hi >= trade.sl:
+        if op >= trade.sl:
+            # gap up ทะลุ SL ตั้งแต่เปิด — fill ที่ Open จริง
+            raw_exit_px, result = op, "LOSS"
+        elif hi >= trade.sl:
             raw_exit_px, result = trade.sl, "LOSS"
+        elif op <= trade.tp:
+            # gap down ทะลุ TP ตั้งแต่เปิด — fill ที่ Open จริง
+            raw_exit_px, result = op, "WIN"
         elif lo <= trade.tp:
             raw_exit_px, result = trade.tp, "WIN"
         else:
