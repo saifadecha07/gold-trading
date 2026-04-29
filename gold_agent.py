@@ -97,9 +97,9 @@ GEMINI_FALLBACK_THINKING_LEVEL = os.getenv(
 )  # low/minimal — สำหรับ flash fallback
 
 # --- Quota & Session ---
-QUOTA_MIN_TRADES = int(os.getenv("QUOTA_MIN_TRADES", "2"))  # จำนวนการเทรดขั้นต่ำต่อ session
+QUOTA_MIN_TRADES = int(os.getenv("QUOTA_MIN_TRADES", "2"))  # จำนวนเทรดขั้นต่ำต่อ session (1 เทรด = BUY+SELL 1 คู่)
 ALPHA_SCORE_THRESHOLD = int(
-    os.getenv("ALPHA_SCORE_THRESHOLD", "3")
+    os.getenv("ALPHA_SCORE_THRESHOLD", "4")
 )  # Phase 1: Alpha Hunter — ต้องการ confluence ที่แข็งแกร่ง
 QUOTA_SCORE_THRESHOLD = int(
     os.getenv("QUOTA_SCORE_THRESHOLD", "2")
@@ -108,13 +108,13 @@ SPREAD_LIMIT_THB = int(
     os.getenv("SPREAD_LIMIT_THB", "125")
 )  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
 EMERGENCY_MINUTES = int(
-    os.getenv("EMERGENCY_MINUTES", "30")
-)  # นาทีที่เหลือที่จะ trigger soft emergency
+    os.getenv("EMERGENCY_MINUTES", "60")
+)  # นาทีที่เหลือที่จะ trigger soft emergency (เพิ่มเป็น 60 เพราะ quota = 2 round trips)
 HARD_EMERGENCY_MINUTES = int(
-    os.getenv("HARD_EMERGENCY_MINUTES", "15")
+    os.getenv("HARD_EMERGENCY_MINUTES", "30")
 )  # นาทีที่เหลือที่จะ trigger hard emergency (force ทุกกรณี) + tight SL/TP
 FINAL_EMERGENCY_MINUTES = int(
-    os.getenv("FINAL_EMERGENCY_MINUTES", "5")
+    os.getenv("FINAL_EMERGENCY_MINUTES", "10")
 )  # นาทีสุดท้าย: force + SL/TP แคบมาก ปิดเร็ว
 EMERGENCY_SCORE_THRESHOLD = int(
     os.getenv("EMERGENCY_SCORE_THRESHOLD", "2")
@@ -1098,26 +1098,37 @@ def get_current_session(now: datetime = None) -> dict:
 
 
 def get_session_trade_count(session_start: datetime, session_end: datetime) -> int:
-    """นับ BUY/SELL จาก transactions จริง (ไม่ใช่ signal) ใน quota window
-    ใช้ transactions table เพื่อให้ตรงกับการเทรดจริงที่ user บันทึก
+    """นับจำนวนเทรดสมบูรณ์ใน quota window
+    1 เทรด = BUY + SELL 1 คู่ → คืน min(BUY_count, SELL_count)
+    ป้องกันกรณี BUY/SELL ไม่สมดุล เช่น BUY,SELL,SELL → นับแค่ 1 รอบ
     """
     conn = None
     ph = "%s" if _DB_IS_POSTGRES else "?"
     try:
         conn = _get_db()
+        s, e = session_start.isoformat(), session_end.isoformat()
         if _DB_IS_POSTGRES:
             with conn.cursor() as cur:
                 cur.execute(
-                    f"SELECT COUNT(*) FROM transactions WHERE timestamp >= {ph} AND timestamp <= {ph}",
-                    (session_start.isoformat(), session_end.isoformat()),
+                    f"SELECT COUNT(*) FROM transactions WHERE timestamp >= {ph} AND timestamp <= {ph} AND type = 'BUY'",
+                    (s, e),
                 )
-                return cur.fetchone()[0]
+                buy_count = cur.fetchone()[0]
+                cur.execute(
+                    f"SELECT COUNT(*) FROM transactions WHERE timestamp >= {ph} AND timestamp <= {ph} AND type = 'SELL'",
+                    (s, e),
+                )
+                sell_count = cur.fetchone()[0]
         else:
-            row = conn.execute(
-                f"SELECT COUNT(*) FROM transactions WHERE timestamp >= {ph} AND timestamp <= {ph}",
-                (session_start.isoformat(), session_end.isoformat()),
-            ).fetchone()
-            return row[0] if row else 0
+            buy_count = conn.execute(
+                f"SELECT COUNT(*) FROM transactions WHERE timestamp >= {ph} AND timestamp <= {ph} AND type = 'BUY'",
+                (s, e),
+            ).fetchone()[0]
+            sell_count = conn.execute(
+                f"SELECT COUNT(*) FROM transactions WHERE timestamp >= {ph} AND timestamp <= {ph} AND type = 'SELL'",
+                (s, e),
+            ).fetchone()[0]
+        return min(buy_count, sell_count)
     except Exception as e:
         print(f"[WARN] get_session_trade_count: {e}")
         return 0
@@ -1289,7 +1300,7 @@ def fetch_htf_bias() -> dict:
     คืน dict: { "4h": {...}, "1d": {...}, "bias": "BULLISH"|"BEARISH"|"NEUTRAL" }
 
     API calls: 3 calls × 2 timeframes = 6 calls
-    Cache TTL: HTF_CACHE_TTL_MIN (default 30 นาที) → ลด 6 calls เหลือ 0 ใน run ถัดไป
+    Cache TTL: HTF_CACHE_TTL_MIN (default 120 นาที) → ลด 6 calls เหลือ 0 ใน run ถัดไป
     """
     global _htf_cache
     if (
@@ -1659,13 +1670,18 @@ def generate_session_state(
         fresh_pos = has_position and position_age_min < EMERGENCY_MINUTES
 
         if is_final:
-            # 5 นาทีสุดท้าย — force ทุกกรณี SL/TP แคบมาก ปิดเร็ว
-            forced_action = "SELL (close position)" if has_position else "BUY"
-            lines.append(
-                f"🔴 FINAL EMERGENCY: {remaining:.0f} min left, quota {trade_count}/{QUOTA_MIN_TRADES}. "
-                f"MUST {forced_action} NOW. System will apply SL={FINAL_SL_THB} THB / TP={FINAL_TP_THB} THB "
-                "(ultra-tight, closes within minutes from noise). Override all rules."
-            )
+            if has_position:
+                # มี position อยู่ → force SELL ปิดก่อน session จบ
+                lines.append(
+                    f"🔴 FINAL EMERGENCY: {remaining:.0f} min left, quota {trade_count}/{QUOTA_MIN_TRADES}. "
+                    f"MUST SELL NOW to close position. SL={FINAL_SL_THB} THB / TP={FINAL_TP_THB} THB. Override all rules."
+                )
+            else:
+                # ไม่มี position → ไม่เปิด BUY ใหม่ใน 10 นาทีสุดท้าย เพราะ SELL ไม่ทันก่อน session จบ
+                lines.append(
+                    f"🔴 FINAL EMERGENCY: {remaining:.0f} min left, quota {trade_count}/{QUOTA_MIN_TRADES}. "
+                    f"No open position — HOLD (ไม่เปิด BUY ใหม่เพราะเวลาไม่พอทำ round trip ก่อน session จบ)."
+                )
         elif fresh_pos:
             # เพิ่งซื้อใน session นี้ — รอ tight SL/TP ทำงาน
             lines.append(
@@ -1753,7 +1769,7 @@ USDTHB_ROC>0:+1/<0:-1 | VIX>20:+1/<15:-1
 News Bullish:+1/Bearish:-1 | Major catalyst(Fed/CPI/NFP/war) Bullish:+1/Bearish:-1
 
 score≥+2=BUY, ≤-2=SELL, else=HOLD
-Alpha phase ต้องการ score ≥+3 (หรือ ≤-3) — ต้องมี confluence จากหลายกลุ่มสัญญาณ
+Alpha phase ต้องการ score ≥+4 (หรือ ≤-4) — ต้องมี confluence จากหลายกลุ่มสัญญาณ
 
 **Spread Override**: Spread>1.5×AvgSpread → note slippage risk.
 **Fibonacci Override**: Price at Fibo resistance ±0.5% → -1 for BUY; at support → +1 for SELL.
@@ -3464,9 +3480,15 @@ def run_agent() -> dict:
         else daily_pnl
     )
 
-    if daily_pnl <= -abs(MAX_DAILY_LOSS_THB):
+    # daily loss limit = 2 SL hits worth (cash × RISK_PCT × 2) หรือ MAX_DAILY_LOSS_THB ขั้นต่ำ
+    _daily_cash = _portfolio_quick.get("cash_balance", 0.0)
+    _daily_loss_limit = max(
+        MAX_DAILY_LOSS_THB,
+        _daily_cash * RISK_PER_TRADE_PCT / 100 * 2,
+    )
+    if daily_pnl <= -abs(_daily_loss_limit):
         print(
-            f"[RISK] Daily loss {daily_pnl:+,.0f} บาท ≤ -{MAX_DAILY_LOSS_THB:,} บาท — HOLD ทั้งวัน"
+            f"[RISK] Daily loss {daily_pnl:+,.0f} บาท ≤ -{_daily_loss_limit:,.0f} บาท — HOLD ทั้งวัน"
         )
         decision = {
             "action": "HOLD",
@@ -3474,14 +3496,20 @@ def run_agent() -> dict:
             "stop_loss_price": 0,
             "take_profit_price": 0,
             "confidence_score": 0.1,
-            "reasoning": f"ขาดทุนสะสมวันนี้ {daily_pnl:+,.0f} บาท เกินขีดจำกัด {MAX_DAILY_LOSS_THB:,} บาท — ระงับการเทรดทั้งวัน",
+            "reasoning": f"ขาดทุนสะสมวันนี้ {daily_pnl:+,.0f} บาท เกินขีดจำกัด {_daily_loss_limit:,.0f} บาท (cash {_daily_cash:,.0f} × {RISK_PER_TRADE_PCT}% × 2) — ระงับการเทรดทั้งวัน",
         }
         save_trade(decision)
         return decision
 
-    if session and session_pnl <= -abs(MAX_SESSION_LOSS_THB):
+    # session loss limit = 1 SL hit worth (cash × RISK_PCT) หรือ MAX_SESSION_LOSS_THB ขั้นต่ำ
+    _session_cash = _portfolio_quick.get("cash_balance", 0.0)
+    _session_loss_limit = max(
+        MAX_SESSION_LOSS_THB,
+        _session_cash * RISK_PER_TRADE_PCT / 100,
+    )
+    if session and session_pnl <= -abs(_session_loss_limit):
         print(
-            f"[RISK] Session loss {session_pnl:+,.0f} บาท ≤ -{MAX_SESSION_LOSS_THB:,} บาท — HOLD session นี้"
+            f"[RISK] Session loss {session_pnl:+,.0f} บาท ≤ -{_session_loss_limit:,.0f} บาท — HOLD session นี้"
         )
         decision = {
             "action": "HOLD",
@@ -3489,13 +3517,13 @@ def run_agent() -> dict:
             "stop_loss_price": 0,
             "take_profit_price": 0,
             "confidence_score": 0.1,
-            "reasoning": f"ขาดทุน session {session['name']} {session_pnl:+,.0f} บาท เกินขีดจำกัด {MAX_SESSION_LOSS_THB:,} บาท — รอ session ถัดไป",
+            "reasoning": f"ขาดทุน session {session['name']} {session_pnl:+,.0f} บาท เกินขีดจำกัด {_session_loss_limit:,.0f} บาท (cash {_session_cash:,.0f} × {RISK_PER_TRADE_PCT}%) — รอ session ถัดไป",
         }
         save_trade(decision)
         return decision
 
     print(
-        f"[RISK] Session P&L: {session_pnl:+,.0f} บาท (limit: -{MAX_SESSION_LOSS_THB:,} บาท) | Daily: {daily_pnl:+,.0f} บาท (limit: -{MAX_DAILY_LOSS_THB:,} บาท)"
+        f"[RISK] Session P&L: {session_pnl:+,.0f} บาท (limit: -{_session_loss_limit:,.0f} บาท) | Daily: {daily_pnl:+,.0f} บาท (limit: -{_daily_loss_limit:,.0f} บาท)"
     )
 
     # --- Item 5: News Blackout — ไม่เทรดก่อนข่าวสำคัญ 30 นาที ---
@@ -3839,8 +3867,9 @@ def run_agent() -> dict:
     )
 
     # --- Emergency HOLD override: quota ไม่ครบ + LLM ยัง HOLD → บังคับ BUY/SELL ---
-    # Soft emergency (30-15 นาที): force เฉพาะ score ≥ EMERGENCY_MIN_SCORE
-    # Hard emergency (15-0 นาที):  force ทุกกรณีเพื่อให้ครบ quota
+    # Soft emergency (60-30 นาที): force เฉพาะ score ≥ EMERGENCY_MIN_SCORE
+    # Hard emergency (30-10 นาที): force ทุกกรณีเพื่อให้ครบ quota
+    # Final emergency (<10 นาที):  force SELL ถ้ามี position, HOLD ถ้าไม่มี
     _total_gold = portfolio.get("total_gold", 0.0)
     _is_soft_emergency = session.get("is_soft_emergency", False) if session else False
     _is_hard_emergency = session.get("is_hard_emergency", False) if session else False
@@ -3858,7 +3887,12 @@ def run_agent() -> dict:
         _position_age = get_open_position_age()
         _fresh_position = _total_gold > 1e-6 and _position_age < EMERGENCY_MINUTES
 
-        if _fresh_position and _forced == "SELL" and not _is_final_emergency:
+        if _is_final_emergency and _total_gold <= 1e-6:
+            # Final + ไม่มี position → ไม่เปิด BUY ใหม่เพราะเวลาไม่พอทำ round trip ก่อน session จบ
+            print(
+                "[FINAL EMERGENCY] ไม่มี position — HOLD (ไม่เปิด BUY ใหม่เพราะเวลาไม่พอ round trip)"
+            )
+        elif _fresh_position and _forced == "SELL" and not _is_final_emergency:
             # เพิ่งซื้อใน session นี้ + ยังไม่ถึง final → รอ tight SL/TP ปิดเอง
             print(
                 f"[EMERGENCY] ข้าม force SELL — position อายุ {_position_age:.0f} นาที < {EMERGENCY_MINUTES} นาที "
