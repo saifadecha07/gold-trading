@@ -105,11 +105,13 @@ def _daily_reset():
 
 
 _now_bkk = datetime.now(ZoneInfo("Asia/Bangkok"))
-_reset_run_time = _now_bkk.replace(hour=2, minute=0, second=0, microsecond=0)
-if _now_bkk >= _reset_run_time:
-    _reset_run_time += timedelta(days=1)
-scheduler.add_job(_daily_reset, "date", run_date=_reset_run_time, id="daily_reset")
-print(f"[RESET] Scheduled one-time reset at {_reset_run_time.strftime('%Y-%m-%d %H:%M:%S')} Bangkok time", flush=True)
+_reset_run_time = datetime(2026, 4, 30, 5, 55, 0, tzinfo=ZoneInfo("Asia/Bangkok"))
+
+if _now_bkk < _reset_run_time:
+    scheduler.add_job(_daily_reset, "date", run_date=_reset_run_time, id="daily_reset")
+    print(f"[RESET] Scheduled one-time reset at {_reset_run_time.strftime('%Y-%m-%d %H:%M:%S')} Bangkok time", flush=True)
+else:
+    print(f"[RESET] Skip scheduling: {_reset_run_time.strftime('%Y-%m-%d %H:%M:%S')} has already passed.", flush=True)
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
 
