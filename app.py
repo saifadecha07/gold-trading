@@ -70,7 +70,7 @@ _job = scheduler.get_job("signal_agent")
 if _job and _job.next_run_time:
     _next_run_at = _job.next_run_time
 
-# ─── One-time 02:00 Bangkok reset ───────────────────────────────────────────
+# ─── One-time 05:55 Bangkok reset (April 30, 2026) ──────────────────────────
 
 _reset_status = {"state": "pending", "ran_at": None, "error": None}
 
@@ -105,11 +105,14 @@ def _daily_reset():
 
 
 _now_bkk = datetime.now(ZoneInfo("Asia/Bangkok"))
-_reset_run_time = _now_bkk.replace(hour=2, minute=0, second=0, microsecond=0)
+_reset_run_time = datetime(2026, 4, 30, 5, 55, 0, tzinfo=ZoneInfo("Asia/Bangkok"))
+
 if _now_bkk >= _reset_run_time:
-    _reset_run_time += timedelta(days=1)
-scheduler.add_job(_daily_reset, "date", run_date=_reset_run_time, id="daily_reset")
-print(f"[RESET] Scheduled one-time reset at {_reset_run_time.strftime('%Y-%m-%d %H:%M:%S')} Bangkok time", flush=True)
+    print("[RESET] Skip scheduling: target time has already passed.", flush=True)
+    _reset_status["state"] = "skipped"
+else:
+    scheduler.add_job(_daily_reset, "date", run_date=_reset_run_time, id="daily_reset")
+    print(f"[RESET] Scheduled one-time reset at {_reset_run_time.strftime('%Y-%m-%d %H:%M:%S')} Bangkok time", flush=True)
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
 
