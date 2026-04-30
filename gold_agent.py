@@ -867,10 +867,17 @@ def get_finnhub_market_news(limit=3):  ### Checked
         url = f"https://finnhub.io/api/v1/news?category=general&token={FINNHUB_API_KEY}"
         resp = requests.get(url, timeout=10)
         if resp.status_code != 200:
-            print(f"[WARN] Finnhub: {resp.status_code}")
+            print(f"[WARN] Finnhub: HTTP {resp.status_code} — {resp.text[:200]}")
+            return []
+        body = resp.json()
+        if not isinstance(body, list):
+            print(f"[WARN] Finnhub: ได้รับ response ที่ไม่ใช่ list — {str(body)[:200]}")
+            return []
+        if not body:
+            print("[WARN] Finnhub: API คืน list ว่าง (อาจ key หมดอายุ หรือ quota เต็ม)")
             return []
         results = []
-        for item in resp.json()[:limit]:
+        for item in body[:limit]:
             unix_ts = item.get("datetime")
             pub_dt = (
                 datetime.fromtimestamp(unix_ts, tz=_TZ_THAI).replace(tzinfo=None)
