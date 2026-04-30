@@ -3523,6 +3523,54 @@ def run_agent() -> dict:
         f"[RISK] Session P&L: {session_pnl:+,.0f} บาท (limit: -{_session_loss_limit:,.0f} บาท) | Daily: {daily_pnl:+,.0f} บาท (limit: -{_daily_loss_limit:,.0f} บาท)"
     )
 
+    # --- 1. Indicators (ดึงก่อน guards เพื่อให้ Dashboard มีข้อมูลเสมอ) ---
+    print("[1/5] Fetching indicators from Twelve Data (XAU/USD 30m)...")
+    try:
+        row, _ohlcv = fetch_indicators("30m")
+        price = float(row["Close"])
+    except Exception as e:
+        print(f"[FATAL] ดึง indicator ล้มเหลว — หยุดทำงาน: {e}")
+        send_telegram_error(f"FETCH INDICATORS FATAL: {e}")
+        raise
+
+    row_5m = None
+    if not is_emergency and session and session["phase"] == "quota" and not quota_met:
+        print("[1b]  Fetching 5m scalping indicators (RSI+BB+OHLCV = 3 calls)...")
+        try:
+            row_5m = fetch_indicators_scalping("5m")
+        except Exception as e:
+            print(f"[WARN] 5m scalping indicators failed: {e}")
+
+    # --- 2. Thai gold price ---
+    print("[2/5] Fetching current Thai gold price (Hua Seng Heng 96.5%)...")
+    gold_thb = None
+    current_gold_thb = None
+    try:
+        gold_thb = fetch_current_gold_price()
+        current_gold_thb = gold_thb["sell"]
+    except Exception as e:
+        print(f"[WARN] Cannot fetch Thai gold price: {e}")
+
+    # --- 3. Macro ---
+    print("[3/5] Fetching macro data...")
+    macro = fetch_macro_data()
+
+    # --- 4. News + sentiment ---
+    print("[4/5] Fetching news + Gemini sentiment...")
+    news = fetch_news_with_sentiment()
+
+    # เก็บข้อมูลทั้งหมดก่อน guards — ป้องกัน Dashboard ว่างเมื่อ blackout / loss guard return เร็ว
+    global _last_run_data
+    with _last_run_data_lock:
+        _last_run_data = {
+            "row": row,
+            "ohlcv": _ohlcv,
+            "macro": macro,
+            "gold_thb": gold_thb,
+            "news": news,
+            "fetched_at": now_thai(),
+        }
+
     # --- Item 5: News Blackout — ไม่เทรดก่อนข่าวสำคัญ 30 นาที ---
     _upcoming_events = _get_upcoming_major_events(NEWS_BLACKOUT_MINUTES)
     if _upcoming_events and not is_emergency:
@@ -3661,55 +3709,6 @@ def run_agent() -> dict:
             except Exception:
                 pass
             return decision
-
-    # --- 1. Indicators ---
-    # Phase 2 (quota filler) ใช้ 5m เพิ่มเติมสำหรับ scalping context
-    print("[1/5] Fetching indicators from Twelve Data (XAU/USD 30m)...")
-    try:
-        row, _ohlcv = fetch_indicators("30m")
-        price = float(row["Close"])
-    except Exception as e:
-        print(f"[FATAL] ดึง indicator ล้มเหลว — หยุดทำงาน: {e}")
-        send_telegram_error(f"FETCH INDICATORS FATAL: {e}")
-        raise
-
-    row_5m = None
-    if not is_emergency and session and session["phase"] == "quota" and not quota_met:
-        print("[1b]  Fetching 5m scalping indicators (RSI+BB+OHLCV = 3 calls)...")
-        try:
-            row_5m = fetch_indicators_scalping("5m")
-        except Exception as e:
-            print(f"[WARN] 5m scalping indicators failed: {e}")
-
-    # --- 2. Thai gold price ---
-    print("[2/5] Fetching current Thai gold price (Hua Seng Heng 96.5%)...")
-    gold_thb = None
-    current_gold_thb = None
-    try:
-        gold_thb = fetch_current_gold_price()
-        current_gold_thb = gold_thb["sell"]
-    except Exception as e:
-        print(f"[WARN] Cannot fetch Thai gold price: {e}")
-
-    # --- 3. Macro ---
-    print("[3/5] Fetching macro data...")
-    macro = fetch_macro_data()
-
-    # --- 4. News + sentiment ---
-    print("[4/5] Fetching news + Gemini sentiment...")
-    news = fetch_news_with_sentiment()
-
-    # เก็บข้อมูลทั้งหมดพร้อมกันใน 1 block — ป้องกัน Dashboard อ่านได้ indicator ใหม่ + ข่าวเก่า
-    global _last_run_data
-    with _last_run_data_lock:
-        _last_run_data = {
-            "row": row,
-            "ohlcv": _ohlcv,
-            "macro": macro,
-            "gold_thb": gold_thb,
-            "news": news,
-            "fetched_at": now_thai(),
-        }
 
     # --- 5. Build prompt & call LLM ---
     print("[5/5] Assembling prompt and calling Gemini...")
