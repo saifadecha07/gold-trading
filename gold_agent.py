@@ -1331,14 +1331,15 @@ def fetch_htf_bias() -> dict:
             result[tf] = None
 
     # คำนวณ overall bias จาก 4h + 1d
-    scores = []
+    # EMA crossover weight=2 (stable, long-term), MACD hist weight=1 (noisy, short-term)
+    # range: -6 to +6 — ต้องการ net ≥ +3 / ≤ -3 ถึงจะ BULLISH/BEARISH
+    net = 0
     for tf in ("4h", "1d"):
         if result.get(tf):
-            scores.append(result[tf]["MA_Signal"])
-            scores.append(1 if result[tf]["MACD_Hist"] > 0 else -1)
+            net += result[tf]["MA_Signal"] * 2
+            net += 1 if result[tf]["MACD_Hist"] > 0 else -1
 
-    net = sum(scores) if scores else 0
-    bias = "BULLISH" if net > 0 else "BEARISH" if net < 0 else "NEUTRAL"
+    bias = "BULLISH" if net >= 3 else "BEARISH" if net <= -3 else "NEUTRAL"
     result["bias"] = bias
 
     _htf_cache = {
@@ -1359,7 +1360,7 @@ def generate_htf_state(htf: dict) -> str:
 
     lines = [f"# 0. HIGHER TIMEFRAME BIAS (Directional Filter) {bias_emoji} {bias}"]
     lines.append(
-        "ถ้า HTF Bias = BEARISH → ห้าม BUY ยกเว้น score ≥ +7 หรืออยู่ใน EMERGENCY mode"
+        "ถ้า HTF Bias = BEARISH → ห้าม BUY ยกเว้น score ≥ +5 หรืออยู่ใน EMERGENCY mode"
     )
     lines.append(
         "ถ้า HTF Bias = BULLISH → ห้าม SELL ยกเว้น score ≤ -4 หรืออยู่ใน EMERGENCY mode"
