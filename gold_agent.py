@@ -99,7 +99,7 @@ GEMINI_FALLBACK_THINKING_LEVEL = os.getenv(
 # --- Quota & Session ---
 QUOTA_MIN_TRADES = int(os.getenv("QUOTA_MIN_TRADES", "2"))  # จำนวนเทรดขั้นต่ำต่อ session (BUY หรือ SELL แต่ละครั้ง = 1 เทรด)
 ALPHA_SCORE_THRESHOLD = int(
-    os.getenv("ALPHA_SCORE_THRESHOLD", "4")
+    os.getenv("ALPHA_SCORE_THRESHOLD", "3")
 )  # Phase 1: Alpha Hunter — ต้องการ confluence ที่แข็งแกร่ง
 QUOTA_SCORE_THRESHOLD = int(
     os.getenv("QUOTA_SCORE_THRESHOLD", "2")
