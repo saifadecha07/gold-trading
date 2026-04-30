@@ -2695,7 +2695,10 @@ def save_trade(decision: dict):
             conn.execute(sql, params)
         conn.commit()
         print("[LOG] Signal saved")
-        send_trade_log(decision)
+        try:
+            send_trade_log(decision)
+        except Exception as log_err:
+            print(f"[WARN] Trade Log API failed (signal ยังบันทึกใน DB แล้ว): {log_err}")
     except Exception as e:
         print(f"[ERROR] save_trade failed — signal NOT saved: {e}")
         if conn:
