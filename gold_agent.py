@@ -160,7 +160,7 @@ _GAP_SESSIONS = {"US", "Saturday", "Sunday"}  # sessions ที่ตามด�
 RANGING_SCORE_THRESHOLD = int(os.getenv("RANGING_SCORE_THRESHOLD", "4"))
 
 # NEWS BLACKOUT (Item 5): ไม่เทรด N นาทีก่อนข่าวสำคัญ
-NEWS_BLACKOUT_MINUTES = int(os.getenv("NEWS_BLACKOUT_MINUTES", "30"))
+NEWS_BLACKOUT_MINUTES = int(os.getenv("NEWS_BLACKOUT_MINUTES", "5"))
 
 # CONSECUTIVE LOSS (Item 6): หลัง SL ติดกัน N ครั้งใน session เดียวกัน → ขึ้น threshold
 CONSEC_SL_TRIGGER = int(os.getenv("CONSEC_SL_TRIGGER", "2"))  # จำนวน SL ติดกันที่ trigger
@@ -3571,24 +3571,6 @@ def run_agent() -> dict:
             "fetched_at": now_thai(),
         }
 
-    # --- Item 5: News Blackout — ไม่เทรดก่อนข่าวสำคัญ 30 นาที ---
-    _upcoming_events = _get_upcoming_major_events(NEWS_BLACKOUT_MINUTES)
-    if _upcoming_events and not is_emergency:
-        _ev_names = ", ".join(_upcoming_events[:3])
-        print(
-            f"[NEWS BLACKOUT] ข่าวสำคัญใน {NEWS_BLACKOUT_MINUTES} นาที: {_ev_names} — HOLD"
-        )
-        decision = {
-            "action": "HOLD",
-            "trade_amount_thb": 0,
-            "stop_loss_price": 0,
-            "take_profit_price": 0,
-            "confidence_score": 0.2,
-            "reasoning": f"News Blackout: {_ev_names} ใน {NEWS_BLACKOUT_MINUTES} นาที — รอให้ข่าวผ่านก่อน",
-        }
-        save_trade(decision)
-        return decision
-
     # Win Rate alert ย้ายไป check_tp_sl_alert() แล้ว (ส่งตี 2 วันละครั้ง)
 
     # --- TIME-EXIT rule ---
@@ -3736,6 +3718,9 @@ def run_agent() -> dict:
     tech_state = generate_tech_state(row)
     macro_state = generate_macro_state(macro)
     news_state = generate_news_state(news)
+    _events_60m = _get_upcoming_major_events(60)
+    if _events_60m:
+        news_state += f"\n\n⚠️ UPCOMING EVENTS (60 นาที): {', '.join(_events_60m)} — ระวังความผันผวน ควร HOLD หรือใช้ SL แคบ"
     history_state = generate_history_state(fetch_recent_trades(days=3))
     _pnl_summary = fetch_transaction_pnl(days=3)
     if _pnl_summary:
