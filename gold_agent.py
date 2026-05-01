@@ -40,7 +40,6 @@ TRADE_LOG_API_KEY     = os.getenv("TRADE_LOG_API_KEY")    or ""
 TRADE_LOG_BASE_URL    = (os.getenv("TRADE_LOG_BASE_URL") or "https://goldtrade-logs-api.poonnatuch.workers.dev").rstrip("/")
 TRADE_LOG_TIMEOUT_SEC = max(3, int(os.getenv("TRADE_LOG_TIMEOUT_SEC", "10")))
 TRADE_LOG_ENABLED     = os.getenv("TRADE_LOG_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
-GOLD_AGENT_OFFLINE_MODE = os.getenv("GOLD_AGENT_OFFLINE_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
 
 # ตรวจสอบ API keys ที่จำเป็น — crash เร็วพร้อมข้อความชัดเจน แทนที่จะ fail ลึกใน code
 _missing = [k for k, v in [
@@ -48,12 +47,8 @@ _missing = [k for k, v in [
     ("FINNHUB_API_KEY", FINNHUB_API_KEY),
     ("TWELVE_DATA_API_KEY", TWELVE_DATA_API_KEY),
 ] if not v]
-if _missing and not GOLD_AGENT_OFFLINE_MODE:
+if _missing:
     raise EnvironmentError(f"Missing required environment variables: {', '.join(_missing)}")
-if _missing and GOLD_AGENT_OFFLINE_MODE:
-    print(
-        f"[WARN] GOLD_AGENT_OFFLINE_MODE active — skipping live API env check: {', '.join(_missing)}"
-    )
 
 # Telegram เป็น optional — แจ้งเตือนตอน startup แทนที่จะ fail เงียบๆ ตอน runtime
 if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
@@ -64,9 +59,11 @@ if TRADE_LOG_ENABLED and not TRADE_LOG_API_KEY:
 
 LLM_MAX_RETRIES        = max(1, int(os.getenv("LLM_MAX_RETRIES", "3")))
 TD_MAX_WAIT_SEC        = int(os.getenv("TD_MAX_WAIT_SEC", "120"))  # max sleep ใน rate guard (ป้องกัน hang)
-GEMINI_SENTIMENT_MODEL = os.getenv("GEMINI_SENTIMENT_MODEL", "gemini-2.5-flash")          # model สำหรับวิเคราะห์ sentiment ข่าว
-GEMINI_TRADING_MODEL   = os.getenv("GEMINI_TRADING_MODEL",   "gemini-3.1-pro-preview")    # model หลักสำหรับ trading decision
-GEMINI_FALLBACK_MODEL  = os.getenv("GEMINI_FALLBACK_MODEL",  "gemini-3-flash-preview")  # model สำรอง ใช้เมื่อ model หลักล้มเหลว 2 ครั้ง
+GEMINI_SENTIMENT_MODEL        = os.getenv("GEMINI_SENTIMENT_MODEL",        "gemini-2.5-flash")       # model สำหรับวิเคราะห์ sentiment ข่าว
+GEMINI_TRADING_MODEL          = os.getenv("GEMINI_TRADING_MODEL",          "gemini-3.1-pro-preview") # model หลักสำหรับ trading decision
+GEMINI_FALLBACK_MODEL         = os.getenv("GEMINI_FALLBACK_MODEL",         "gemini-3-flash-preview") # model สำรอง ใช้เมื่อ model หลักล้มเหลว 2 ครั้ง
+GEMINI_THINKING_LEVEL         = os.getenv("GEMINI_THINKING_LEVEL",         "medium")  # low/medium/high — สำหรับ 3.1-pro-preview
+GEMINI_FALLBACK_THINKING_LEVEL= os.getenv("GEMINI_FALLBACK_THINKING_LEVEL","low")     # low/minimal — สำหรับ flash fallback
 
 # --- Quota & Session ---
 QUOTA_MIN_TRADES      = int(os.getenv("QUOTA_MIN_TRADES",      "2"))    # จำนวนการเทรดขั้นต่ำต่อ session
@@ -87,18 +84,35 @@ FINAL_TP_THB           = int(os.getenv("FINAL_TP_THB",           "50"))   # TP �
 TIME_EXIT_MINUTES      = int(os.getenv("TIME_EXIT_MINUTES",      "150"))  # นาทีพื้นฐานที่ถือแล้วควรพิจารณาออก
 TIME_EXIT_EXTEND_MIN   = int(os.getenv("TIME_EXIT_EXTEND_MIN",   "180"))  # ยืดเวลาได้สูงสุด (ถ้าขาดทุนน้อย < 40% ของ SL)
 TIME_EXIT_LOSS_PCT     = float(os.getenv("TIME_EXIT_LOSS_PCT",   "40"))   # ถ้าขาดทุน ≥ N% ของ SL distance → ออกที่ TIME_EXIT_MINUTES
+
+# PRE-CLOSE (Item 1): sessions ที่ตามด้วย gap ยาว — ถ้าขาดทุนให้ force-sell ก่อนปิด
+PRE_CLOSE_MINUTES      = int(os.getenv("PRE_CLOSE_MINUTES", "10"))         # นาทีก่อนปิดที่จะ trigger pre-close
+_GAP_SESSIONS          = {"US", "Saturday", "Sunday"}    # sessions ที่ตามด้วย gap ≥ 4h
+
+# RANGING threshold (Item 2): ตลาด sideways ต้องการ score สูงกว่าปกติ
+RANGING_SCORE_THRESHOLD = int(os.getenv("RANGING_SCORE_THRESHOLD", "4"))
+
+# NEWS BLACKOUT (Item 5): ไม่เทรด N นาทีก่อนข่าวสำคัญ
+NEWS_BLACKOUT_MINUTES  = int(os.getenv("NEWS_BLACKOUT_MINUTES", "30"))
+
+# CONSECUTIVE LOSS (Item 6): หลัง SL ติดกัน N ครั้งใน session เดียวกัน → ขึ้น threshold
+CONSEC_SL_TRIGGER      = int(os.getenv("CONSEC_SL_TRIGGER",      "2"))    # จำนวน SL ติดกันที่ trigger
+CONSEC_SL_THRESHOLD    = int(os.getenv("CONSEC_SL_THRESHOLD",    "5"))    # score threshold ใหม่หลัง trigger
+
+# SL ROUND NUMBER (Item 9): ถ้า SL ห่างจากเลขกลม ≤ N → ขยับออก M บาท
+SL_ROUND_BUFFER_THB    = int(os.getenv("SL_ROUND_BUFFER_THB",    "20"))   # ระยะ threshold
+SL_ROUND_SHIFT_THB     = int(os.getenv("SL_ROUND_SHIFT_THB",     "30"))   # ขยับออกกี่บาท
 TRAILING_STOP_PCT      = float(os.getenv("TRAILING_STOP_PCT",    "0.5"))  # ขยับ SL มา breakeven เมื่อกำไรถึง 50% ของ TP distance
 SL_COOLDOWN_MINUTES    = int(os.getenv("SL_COOLDOWN_MINUTES",    "60"))   # cooldown หลัง SL โดน — ห้าม BUY ใหม่ N นาที
 RISK_PER_TRADE_PCT     = float(os.getenv("RISK_PER_TRADE_PCT",   "3.0"))  # % ของเงินที่ยอมเสียต่อ trade (ATR-based sizing)
 
 # SL/TP multiplier ต่อ session (คูณกับ ATR_14)
 _SL_TP_BY_SESSION = {
-    "Night_Asia_1":   (1.0, 1.5),   # 00:00-02:00 ตลาดนิ่ง — tight
-    "Night_Asia_2":   (1.0, 1.5),   # 06:00-11:59 Asia ตลาดนิ่ง — tight
-    "Europe":         (1.5, 2.5),   # 12:00-17:59 กลางๆ
-    "US":             (1.5, 3.0),   # 18:00-23:59 volatile — กว้างได้
-    "Survival":       (1.0, 1.5),   # weekend 09:30-17:30 — tight
-    "Night_Asia_Sat": (1.0, 1.5),   # เสาร์ 00:00-02:00 ตลาดนิ่ง — tight
+    "Asia":     (1.0, 1.5),   # 06:00-11:59 ตลาดค่อนข้างนิ่ง — tight
+    "Europe":   (1.5, 2.5),   # 12:00-17:59 กลางๆ
+    "US":       (1.5, 3.0),   # 18:00-01:59 volatile — กว้างได้
+    "Saturday": (1.0, 1.5),   # เสาร์ 09:30-17:30 — tight
+    "Sunday":   (1.0, 1.5),   # อาทิตย์ 09:30-17:30 — tight
 }
 _SL_TP_DEFAULT = (1.5, 2.5)
 
@@ -652,6 +666,16 @@ def _cached(key: str, ttl_minutes: int, fetch_fn):
     return []
 
 
+def _parse_pub_ts(date_str: str) -> datetime:
+    """แปลง RFC 2822 pubDate จาก Yahoo RSS เป็น datetime ไทย — คืน None ถ้า parse ล้มเหลว"""
+    try:
+        from email.utils import parsedate_to_datetime
+        dt_utc = parsedate_to_datetime(date_str)
+        return dt_utc.astimezone(_TZ_THAI).replace(tzinfo=None)
+    except Exception:
+        return None
+
+
 def get_yahoo_gold_news(limit=3): ### Checked
     """ดึงข่าวทองคำจาก Yahoo Finance RSS (GC=F) โดยไม่ต้องใช้ yfinance"""
     try:
@@ -662,11 +686,13 @@ def get_yahoo_gold_news(limit=3): ### Checked
         root    = ET.fromstring(resp.content)
         results = []
         for item in root.findall(".//item")[:limit]:
+            pub_raw = item.findtext("pubDate", "")
             results.append({
                 'source':    'Yahoo Finance',
                 'title':     item.findtext("title", "No Title"),
                 'url':       item.findtext("link", ""),
-                'date':      item.findtext("pubDate", "")[:16],
+                'date':      pub_raw[:16],
+                'pub_ts':    _parse_pub_ts(pub_raw),
                 'sentiment': None,
             })
         return results
@@ -685,11 +711,15 @@ def get_finnhub_market_news(limit=3): ### Checked
             return []
         results = []
         for item in resp.json()[:limit]:
+            unix_ts = item.get('datetime')
+            pub_dt  = (datetime.fromtimestamp(unix_ts, tz=_TZ_THAI).replace(tzinfo=None)
+                       if isinstance(unix_ts, (int, float)) else None)
             results.append({
                 'source':    item.get('source', 'Finnhub'),
                 'title':     item.get('headline', 'No Title'),
                 'url':       item.get('url', ''),
-                'date':      str(item.get('datetime', ''))[:10],
+                'date':      str(unix_ts)[:10],
+                'pub_ts':    pub_dt,
                 'sentiment': None,
             })
         return results
@@ -717,38 +747,44 @@ def fetch_all_news(limit_each=3): ### Checked
 # ==========================================
 
 # กำหนด session ตามเวลาไทย (24h)
-# Night_Asia แบ่งเป็น 2 sub-window แต่นับ quota รวมกัน (quota_group เดียวกัน)
-# 02:01-05:59 ตลาดทองปิด — ไม่เทรด (จัดการใน _is_market_closed())
+# US session ข้ามเที่ยงคืน (18:00-01:59 วันถัดไป) — handled ใน get_current_session()
+# วันธรรมดา: 02:00-05:59 ตลาดทองปิด (ช่วงระหว่าง US end กับ Asia start)
+# วันจันทร์: 00:00-05:59 ปิด (ไม่มี overnight session จากอาทิตย์)
 _SESSIONS_WEEKDAY = [
-    {"name": "Night_Asia_1", "start_h": 0,  "start_m": 0,  "end_h": 2,  "end_m": 0,  "style": "Momentum & Divergence",       "quota_group": "Night_Asia"},
-    {"name": "Night_Asia_2", "start_h": 6,  "start_m": 0,  "end_h": 11, "end_m": 59, "style": "Thai Gold Arbitrage & Range",  "quota_group": "Night_Asia"},
-    {"name": "Europe",       "start_h": 12, "start_m": 0,  "end_h": 17, "end_m": 59, "style": "Trend Breakout",               "quota_group": "Europe"},
-    {"name": "US",           "start_h": 18, "start_m": 0,  "end_h": 23, "end_m": 59, "style": "News-Driven Intelligence",     "quota_group": "US"},
+    {"name": "Asia",   "start_h": 6,  "start_m": 0,  "end_h": 11, "end_m": 59, "style": "Thai Gold Arbitrage & Range", "quota_group": "Asia"},
+    {"name": "Europe", "start_h": 12, "start_m": 0,  "end_h": 17, "end_m": 59, "style": "Trend Breakout",              "quota_group": "Europe"},
+    {"name": "US",     "start_h": 18, "start_m": 0,  "end_h": 1,  "end_m": 59, "style": "News-Driven Intelligence",    "quota_group": "US",  "crosses_midnight": True},
 ]
 _SESSIONS_WEEKEND = [
-    {"name": "Night_Asia_Sat", "start_h": 0,  "start_m": 0,  "end_h": 2,  "end_m": 0,
-     "style": "Momentum & Divergence", "quota_group": "Survival"},
-    {"name": "Survival",       "start_h": 9,  "start_m": 30, "end_h": 17, "end_m": 30,
-     "style": "Survival & Micro-Trading", "quota_group": "Survival"},
+    {"name": "Saturday", "start_h": 9,  "start_m": 30, "end_h": 17, "end_m": 30, "style": "Survival & Micro-Trading", "quota_group": "Saturday"},
+    {"name": "Sunday",   "start_h": 9,  "start_m": 30, "end_h": 17, "end_m": 30, "style": "Survival & Micro-Trading", "quota_group": "Sunday"},
 ]
 
 
 def _is_market_closed(now: datetime) -> bool:
     """ตลาดทองไทยปิด:
-    - วันธรรมดา (จ-ศ)  : 02:01-05:59
-    - วันเสาร์          : 02:01-09:29 และ 17:31-23:59  (เปิด 00:00-02:00 + 09:30-17:30)
-    - วันอาทิตย์        : 00:00-09:29 และ 17:31-23:59  (เปิด 09:30-17:30 เท่านั้น)
+    - วันอาทิตย์        : ปิดนอก 09:30-17:30
+    - วันเสาร์          : ปิดนอก 00:00-01:59 (ต่อจาก US ศุกร์) และ 09:30-17:30
+    - วันจันทร์         : 00:00-05:59 (ไม่มี overnight จากอาทิตย์)
+    - วันอังคาร-ศุกร์   : 02:00-05:59 (ระหว่าง US end กับ Asia start)
     """
-    h, m = now.hour, now.minute
-    total_min = h * 60 + m
-    _survival_open  = 9 * 60 + 30   # 09:30
-    _survival_close = 17 * 60 + 30  # 17:30
+    weekday   = now.weekday()   # 0=Mon … 6=Sun
+    total_min = now.hour * 60 + now.minute
+    _sv_open  = 9 * 60 + 30    # 09:30
+    _sv_close = 17 * 60 + 30   # 17:30
 
-    if now.weekday() == 5:  # เสาร์ — เปิด 00:00-02:00 และ 09:30-17:30
-        return not (total_min <= 2 * 60 or _survival_open <= total_min <= _survival_close)
-    if now.weekday() == 6:  # อาทิตย์ — เปิดเฉพาะ 09:30-17:30
-        return not (_survival_open <= total_min <= _survival_close)
-    return (h == 2 and m >= 1) or (3 <= h <= 5)  # วันธรรมดา
+    if weekday == 6:   # อาทิตย์
+        return not (_sv_open <= total_min <= _sv_close)
+    if weekday == 5:   # เสาร์ — เปิด 00:00-01:59 (US ข้ามคืน) + 09:30-17:30
+        return not (total_min <= 119 or _sv_open <= total_min <= _sv_close)
+    if weekday == 0:   # จันทร์ — ไม่มี overnight
+        return total_min < 6 * 60
+    # อังคาร-ศุกร์: US overnight 00:00-01:59 เปิด, 02:00-05:59 ปิด
+    if total_min <= 119:
+        return False
+    if total_min <= 359:
+        return True
+    return False
 
 
 def get_current_session(now: datetime = None) -> dict:
@@ -757,69 +793,98 @@ def get_current_session(now: datetime = None) -> dict:
     Phase 1 = Alpha Hunter (60% แรก): score_threshold = ALPHA_SCORE_THRESHOLD
     Phase 2 = Quota Filler (40% หลัง): score_threshold = QUOTA_SCORE_THRESHOLD
     คืน None ถ้าอยู่นอก session ทุกช่วง
+
+    Session schedule (Thai time):
+      จ-ศ : Asia 06:00-11:59 | Europe 12:00-17:59 | US 18:00-01:59(+1)
+      เสาร์: US overnight 00:00-01:59 + Saturday 09:30-17:30
+      อาทิตย์: Sunday 09:30-17:30
     """
     if now is None:
         now = now_thai()
-    is_weekend = now.weekday() >= 5
-    sessions   = _SESSIONS_WEEKEND if is_weekend else _SESSIONS_WEEKDAY
 
-    for s in sessions:
-        session_start = now.replace(hour=s["start_h"], minute=s["start_m"], second=0,  microsecond=0)
-        session_end   = now.replace(hour=s["end_h"],   minute=s["end_m"],   second=59, microsecond=999999)
-        if session_start <= now <= session_end:
-            # คำนวณ quota_start/quota_end สำหรับ quota_group (นับข้าม sub-session)
-            quota_group = s.get("quota_group", s["name"])
-            group_sessions = [x for x in sessions if x.get("quota_group", x["name"]) == quota_group]
-            quota_start = now.replace(hour=group_sessions[0]["start_h"], minute=group_sessions[0]["start_m"], second=0, microsecond=0)
-            quota_end   = now.replace(hour=group_sessions[-1]["end_h"],  minute=group_sessions[-1]["end_m"],  second=59, microsecond=999999)
+    weekday   = now.weekday()   # 0=Mon … 6=Sun
+    total_min = now.hour * 60 + now.minute
+    _sv_open  = 9 * 60 + 30    # 09:30
+    _sv_close = 17 * 60 + 30   # 17:30
 
-            # phase และ progress คำนวณจาก active session time เท่านั้น (ไม่นับ gap ระหว่าง sub-sessions)
-            # เช่น Night_Asia: 00:00-01:59 + 06:00-11:59 = 480 นาที (ไม่นับ 02:00-05:59)
-            quota_total_secs   = 0
-            quota_elapsed_secs = 0
-            for gs in group_sessions:
-                gs_start = now.replace(hour=gs["start_h"], minute=gs["start_m"], second=0,  microsecond=0)
-                gs_end   = now.replace(hour=gs["end_h"],   minute=gs["end_m"],   second=59, microsecond=999999)
-                quota_total_secs += (gs_end - gs_start).total_seconds()
-                if now >= gs_end:
-                    # sub-session นี้ผ่านไปหมดแล้ว
-                    quota_elapsed_secs += (gs_end - gs_start).total_seconds()
-                elif now >= gs_start:
-                    # อยู่ใน sub-session นี้พอดี
-                    quota_elapsed_secs += (now - gs_start).total_seconds()
-                # ถ้า now < gs_start = sub-session ยังไม่เริ่ม → 0
-            quota_progress_pct = quota_elapsed_secs / max(quota_total_secs, 1)
+    def _build(name, style, s_start, s_end, is_wk):
+        q_start = s_start
+        q_end   = s_end
+        total_s   = (q_end - q_start).total_seconds()
+        elapsed_s = max(0.0, min((now - q_start).total_seconds(), total_s))
+        pct       = elapsed_s / max(total_s, 1)
+        phase     = "alpha" if pct < 0.6 else "quota"
+        score_thr = ALPHA_SCORE_THRESHOLD if phase == "alpha" else QUOTA_SCORE_THRESHOLD
+        remain    = (q_end - now).total_seconds() / 60
+        is_final  = remain < FINAL_EMERGENCY_MINUTES
+        is_hard   = FINAL_EMERGENCY_MINUTES <= remain < HARD_EMERGENCY_MINUTES
+        is_soft   = HARD_EMERGENCY_MINUTES  <= remain < EMERGENCY_MINUTES
+        return {
+            "name":               name,
+            "style":              style,
+            "start":              s_start,
+            "end":                s_end,
+            "quota_start":        q_start,
+            "quota_end":          q_end,
+            "quota_group":        name,
+            "is_weekend":         is_wk,
+            "phase":              phase,
+            "score_threshold":    score_thr,
+            "progress_pct":       round(pct * 100, 1),
+            "elapsed_min":        round(elapsed_s / 60, 1),
+            "remaining_min":      round(remain, 1),
+            "is_emergency":       is_soft or is_hard or is_final,
+            "is_soft_emergency":  is_soft,
+            "is_hard_emergency":  is_hard,
+            "is_final_emergency": is_final,
+        }
 
-            phase           = "alpha" if quota_progress_pct < 0.6 else "quota"
-            score_threshold = ALPHA_SCORE_THRESHOLD if phase == "alpha" else QUOTA_SCORE_THRESHOLD
+    # ── อาทิตย์ ─────────────────────────────────────────────────────────────
+    if weekday == 6:
+        if _sv_open <= total_min <= _sv_close:
+            ss = now.replace(hour=9, minute=30, second=0, microsecond=0)
+            se = now.replace(hour=17, minute=30, second=59, microsecond=999999)
+            return _build("Sunday", "Survival & Micro-Trading", ss, se, True)
+        return None
 
-            # Emergency ดูจากเวลาที่เหลือถึง quota_end (ไม่ใช่ session_end ของ sub-session)
-            quota_remaining_min  = (quota_end - now).total_seconds() / 60
-            is_final_emergency   = quota_remaining_min < FINAL_EMERGENCY_MINUTES
-            is_hard_emergency    = FINAL_EMERGENCY_MINUTES <= quota_remaining_min < HARD_EMERGENCY_MINUTES
-            is_soft_emergency    = HARD_EMERGENCY_MINUTES <= quota_remaining_min < EMERGENCY_MINUTES
-            is_emergency         = is_soft_emergency or is_hard_emergency or is_final_emergency
+    # ── เสาร์ ────────────────────────────────────────────────────────────────
+    if weekday == 5:
+        if total_min <= 119:   # 00:00-01:59 ต่อจาก US ศุกร์
+            prev = now - timedelta(days=1)
+            ss   = prev.replace(hour=18, minute=0, second=0, microsecond=0)
+            se   = now.replace(hour=1, minute=59, second=59, microsecond=999999)
+            return _build("US", "News-Driven Intelligence", ss, se, False)
+        if _sv_open <= total_min <= _sv_close:  # 09:30-17:30
+            ss = now.replace(hour=9, minute=30, second=0, microsecond=0)
+            se = now.replace(hour=17, minute=30, second=59, microsecond=999999)
+            return _build("Saturday", "Survival & Micro-Trading", ss, se, True)
+        return None
 
-            return {
-                "name":                s["name"],
-                "style":               s["style"],
-                "start":               session_start,
-                "end":                 session_end,
-                "quota_start":         quota_start,
-                "quota_end":           quota_end,
-                "quota_group":         quota_group,
-                "is_weekend":          is_weekend,
-                "phase":               phase,
-                "score_threshold":     score_threshold,
-                "progress_pct":        round(quota_progress_pct * 100, 1),
-                "elapsed_min":         round(quota_elapsed_secs / 60, 1),
-                "remaining_min":       round(quota_remaining_min, 1),
-                "is_emergency":        is_emergency,
-                "is_soft_emergency":   is_soft_emergency,
-                "is_hard_emergency":   is_hard_emergency,
-                "is_final_emergency":  is_final_emergency,
-            }
-    return None
+    # ── อังคาร-ศุกร์ 00:00-01:59 = ช่วงท้าย US ของวันก่อน ────────────────
+    if total_min <= 119 and weekday >= 1:
+        prev = now - timedelta(days=1)
+        ss   = prev.replace(hour=18, minute=0, second=0, microsecond=0)
+        se   = now.replace(hour=1, minute=59, second=59, microsecond=999999)
+        return _build("US", "News-Driven Intelligence", ss, se, False)
+
+    # ── จ-ศ sessions ปกติ ────────────────────────────────────────────────────
+    if 6 * 60 <= total_min <= 11 * 60 + 59:    # Asia 06:00-11:59
+        ss = now.replace(hour=6,  minute=0,  second=0, microsecond=0)
+        se = now.replace(hour=11, minute=59, second=59, microsecond=999999)
+        return _build("Asia", "Thai Gold Arbitrage & Range", ss, se, False)
+
+    if 12 * 60 <= total_min <= 17 * 60 + 59:   # Europe 12:00-17:59
+        ss = now.replace(hour=12, minute=0,  second=0, microsecond=0)
+        se = now.replace(hour=17, minute=59, second=59, microsecond=999999)
+        return _build("Europe", "Trend Breakout", ss, se, False)
+
+    if total_min >= 18 * 60:                    # US 18:00-23:59 (เริ่มต้น)
+        nxt = now + timedelta(days=1)
+        ss  = now.replace(hour=18, minute=0,  second=0, microsecond=0)
+        se  = nxt.replace(hour=1,  minute=59, second=59, microsecond=999999)
+        return _build("US", "News-Driven Intelligence", ss, se, False)
+
+    return None   # 02:00-05:59 หรือ จันทร์ 00:00-05:59 — ตลาดปิด
 
 
 def get_session_trade_count(session_start: datetime, session_end: datetime) -> int:
@@ -1055,7 +1120,7 @@ def generate_htf_state(htf: dict) -> str:
 
     lines = [f"# 0. HIGHER TIMEFRAME BIAS (Directional Filter) {bias_emoji} {bias}"]
     lines.append("ถ้า HTF Bias = BEARISH → ห้าม BUY ยกเว้น score ≥ +7 หรืออยู่ใน EMERGENCY mode")
-    lines.append("ถ้า HTF Bias = BULLISH → ห้าม SELL ยกเว้น score ≤ -7 หรืออยู่ใน EMERGENCY mode")
+    lines.append("ถ้า HTF Bias = BULLISH → ห้าม SELL ยกเว้น score ≤ -4 หรืออยู่ใน EMERGENCY mode")
     lines.append("")
 
     for tf in ("4h", "1d"):
@@ -1216,14 +1281,43 @@ def fetch_news_with_sentiment(limit_each=4) -> dict:
     yahoo_items   = list(_cached("yahoo",   30, lambda: get_yahoo_gold_news(limit=limit_each)))
     finnhub_items = list(_cached("finnhub", 60, lambda: get_finnhub_market_news(limit=limit_each)))
 
-    all_items  = yahoo_items + finnhub_items
-    sentiments = _gemini_sentiment(all_items)
+    # Item 7: Stale News Filter — ข่าว > 2h: น้ำหนักครึ่ง; > 4h: ไม่นับ
+    now_t = now_thai()
+    def _news_weight(item: dict) -> float:
+        pub = item.get("pub_ts")
+        if not isinstance(pub, datetime):
+            return 1.0  # ไม่รู้อายุ → ถือว่าสด
+        age_h = (now_t - pub).total_seconds() / 3600
+        if age_h > 4:
+            item["_stale"] = "ignore"
+            return 0.0
+        if age_h > 2:
+            item["_stale"] = "half"
+            return 0.5
+        return 1.0
 
-    for item, sent in zip(all_items, sentiments):
-        item["sentiment"] = sent
+    all_items  = yahoo_items + finnhub_items
+    weights    = [_news_weight(it) for it in all_items]
+
+    # ส่งเฉพาะข่าวที่ยังไม่หมดอายุให้ Gemini วิเคราะห์
+    active_items  = [it for it, w in zip(all_items, weights) if w > 0]
+    sentiments_act = _gemini_sentiment(active_items)
+
+    # แมป sentiment กลับ (ข่าวที่ ignore ได้ Neutral)
+    sent_iter = iter(sentiments_act)
+    sentiments = []
+    for it, w in zip(all_items, weights):
+        if w > 0:
+            s = next(sent_iter)
+            it["sentiment"] = s
+            sentiments.append(s)
+        else:
+            it["sentiment"] = "Neutral"
+            sentiments.append("Neutral")
 
     score_map = {"Bullish": +1, "Bearish": -1, "Neutral": 0}
-    net_score = sum(score_map.get(s, 0) for s in sentiments)
+    net_score = sum(score_map.get(s, 0) * w for s, w in zip(sentiments, weights))
+    net_score = int(round(net_score))
 
     return {
         "Yahoo_Gold":      yahoo_items,
@@ -1245,9 +1339,11 @@ def generate_news_state(news: dict) -> str:
             return "  No update"
         lines = []
         for n in items:
-            sent  = n.get("sentiment", "Neutral") or "Neutral"
-            score = score_map.get(sent, " 0")
-            lines.append(f"  [{n['date']}] {n['title']} → {sent} ({score})")
+            sent   = n.get("sentiment", "Neutral") or "Neutral"
+            score  = score_map.get(sent, " 0")
+            stale  = n.get("_stale", "")
+            suffix = " [STALE>4h, ignored]" if stale == "ignore" else " [STALE>2h, ×0.5]" if stale == "half" else ""
+            lines.append(f"  [{n['date']}] {n['title']} → {sent} ({score}){suffix}")
         return "\n".join(lines)
 
     yahoo_items   = news.get("Yahoo_Gold",    [])
@@ -1365,7 +1461,7 @@ MAX_SESSION_LOSS_THB  = int(os.getenv("MAX_SESSION_LOSS_THB", "50"))
 
 
 def create_master_prompt(tech_state, macro_state, news_state, history_state="", portfolio_state="", session_state="", htf_state=""):
-    return f"""You are Thailand's top gold trading expert with 25+ years of experience in both Thai physical gold (96.5% purity, บาททอง) and international XAU/USD futures markets. You have deep expertise in Thai gold market mechanics, YLG/Hua Seng Heng spread dynamics, USD/THB impact on local gold prices, and how global macro events (Fed policy, DXY, geopolitical risks) translate into Thai baht gold price movements. Your decisions are purely data-driven, disciplined, and capital-preserving. Use provided data only. BUY/SELL requires score ≥ 2.
+    return f"""Thai gold trading AI. Data-driven, capital-preserving. Use provided data only. BUY/SELL requires score ≥ 2.
 
 # SCORING (-14 to +14)
 ## Tech (-8 to +8)
@@ -1383,31 +1479,20 @@ News Bullish:+1/Bearish:-1 | Major catalyst(Fed/CPI/NFP/war) Bullish:+1/Bearish:
 score≥+2=BUY, ≤-2=SELL, else=HOLD
 Alpha phase ต้องการ score ≥+3 (หรือ ≤-3) — ต้องมี confluence จากหลายกลุ่มสัญญาณ
 
-ตัวอย่าง BUY ที่ดี: EMA(+2)+MACD(+2)=+4 ✓ | EMA(+2)+DXY_weak(+2)=+4 ✓ | RSI_oversold(+3)+DXY_weak(+2)=+5 ✓
-ตัวอย่าง BUY ที่ควรหลีกเลี่ยง: EMA(+2) อย่างเดียว แต่ DXY_rising(-2) และ BB_upper(-1) = -1 → HOLD
-
 **Spread Override**: Spread>1.5×AvgSpread → note slippage risk.
 **Fibonacci Override**: Price at Fibo resistance ±0.5% → -1 for BUY; at support → +1 for SELL.
 **Market Regime** (ดูจาก Regime= ใน TECHNICAL STATE):
   TRENDING → ให้น้ำหนัก EMA+MACD มากกว่า RSI | อย่า counter-trend ด้วย RSI oversold เพียงอย่างเดียว
   RANGING  → ให้น้ำหนัก RSI+BB มากกว่า EMA | EMA crossover ใน range มักเป็น false signal
-**WINDOW**: Optimal execution 19:00–23:00 Thai Time.
+             ⚠️ RANGING ต้องการ score ≥ +4 (หรือ ≤ -4) จึงจะ BUY/SELL ได้ — threshold สูงกว่าปกติ
 
-# POSITION SIZING RULES (บังคับใช้เสมอ)
-- ซื้อ/ขายขั้นต่ำต่อครั้ง: {MIN_TRADE_AMOUNT_THB:,} บาท
-- สำรองเงินสดขั้นต่ำ (buffer): {CASH_BUFFER_THB:,} บาท (ห้ามใช้เงินส่วนนี้)
-- เงินสดที่ใช้ได้จริง = cash_balance - {CASH_BUFFER_THB:,} บาท
-- ถ้าเงินสดที่ใช้ได้จริง < {MIN_TRADE_AMOUNT_THB:,} บาท → trade_amount_thb = 0, action = HOLD
-- Stop Loss และ Take Profit: ระบบคำนวณจาก ATR ให้อัตโนมัติ — ใส่ค่าประมาณใน JSON ได้ ระบบจะ override
-- ห้ามเปิด position ซ้อนกัน (ถ้า total_gold > 0 และยังไม่ปิด → ห้าม BUY เพิ่ม ยกเว้นมี signal แข็งแกร่งมาก confidence ≥ 0.8)
+**Consecutive SL Guard**: ถ้าโดน SL ติดกัน ≥2 ครั้งใน session เดียวกัน → ระบบขึ้น threshold เป็น score ≥ +5 (หรือ ≤ -5) — reset เมื่อชนะ 1 ครั้ง หรือ session ใหม่เริ่ม
+**WINDOW**: Optimal execution 19:00–01:59 Thai Time (US session, crosses midnight).
 
-**วิธีคำนวณ trade_amount_thb:**
-1. คำนวณ available = cash_balance - {CASH_BUFFER_THB:,}
-2. ถ้า available < {MIN_TRADE_AMOUNT_THB:,} → trade_amount_thb = 0
-3. ถ้า confidence ≥ 0.8 → ใช้ได้สูงสุด 80% ของ available
-4. ถ้า confidence 0.6-0.79 → ใช้ได้สูงสุด 60% ของ available
-5. ถ้า confidence < 0.6 → ใช้ได้สูงสุด 40% ของ available
-6. ปัดเป็นทวีคูณของ 100 บาท, ไม่ต่ำกว่า {MIN_TRADE_AMOUNT_THB:,} บาท
+# POSITION SIZING (บังคับใช้เสมอ)
+- ขั้นต่ำ: {MIN_TRADE_AMOUNT_THB:,} บาท | buffer: {CASH_BUFFER_THB:,} บาท | available = cash_balance - {CASH_BUFFER_THB:,}
+- ถ้า available < {MIN_TRADE_AMOUNT_THB:,} บาท → action = HOLD | SL/TP: ระบบ override อัตโนมัติ
+- ห้าม BUY ซ้อน (total_gold > 0) ยกเว้น confidence ≥ 0.8
 
 {htf_state}
 
@@ -1423,8 +1508,39 @@ Alpha phase ต้องการ score ≥+3 (หรือ ≤-3) — ต้อ
 
 {session_state}
 
-Return ONLY valid JSON, no markdown:
-{{"action":"BUY"|"SELL"|"HOLD","trade_amount_thb":<number>,"stop_loss_price":<number>,"take_profit_price":<number>,"reasoning":"<logic — ต้องระบุเหตุผลการเลือก trade_amount_thb ด้วย>","confidence_score":<0.1-1.0>}}""".strip()
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# REASONING CHAIN — ทำตามลำดับนี้ก่อนตัดสินใจ
+
+## STEP 1 — HTF Bias Filter
+- HTF Bias คืออะไร? (BULLISH / BEARISH / NEUTRAL)
+- ถ้า BEARISH: ห้าม BUY ยกเว้น score ≥ +7 → action ที่เป็นไปได้คือ SELL หรือ HOLD
+- ถ้า BULLISH: ห้าม SELL ยกเว้น score ≤ -4 → action ที่เป็นไปได้คือ BUY หรือ HOLD
+
+## STEP 2 — คำนวณ Score ทีละกลุ่ม
+คำนวณแต่ละกลุ่มแล้วบวกรวม:
+- Tech: EMA(_) + MACD(_) + RSI(_) + BB(_) = ?
+- Macro: DXY_ROC(_) + USDTHB_ROC(_) + VIX(_) = ?
+- News: sentiment(_) + catalyst(_) = ?
+- TOTAL = Tech + Macro + News = ?
+
+## STEP 3 — Regime & Threshold Check
+- Regime = TRENDING หรือ RANGING?
+- Score threshold ที่ใช้จริงในตอนนี้คือเท่าไร? (ดูจาก SESSION CONTEXT — ScoreGate)
+- Score ผ่าน threshold มั้ย? → ถ้าไม่ผ่าน = HOLD
+
+## STEP 4 — Session & Risk Check
+- อยู่ใน phase อะไร? quota ครบยัง? emergency?
+- มี open position อยู่มั้ย? ถ้ามี → ห้าม BUY ซ้อน (ยกเว้น confidence ≥ 0.8)
+- มี PRE-CLOSE alert มั้ย? → ถ้ามีและกำลังกำไร พิจารณา SELL
+
+## STEP 5 — Final Decision
+- สรุป action ที่สมเหตุสมผลที่สุด
+- ระบุ confidence (0.1–1.0) ตามความแน่ใจของ confluence
+- เขียน reasoning สั้น ≤3 ประโยค: (1) score breakdown, (2) เหตุผลหลัก, (3) ความเสี่ยง
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Return ONLY valid JSON, no markdown, no explanation outside JSON:
+{{"action":"BUY"|"SELL"|"HOLD","trade_amount_thb":<number>,"stop_loss_price":<number>,"take_profit_price":<number>,"reasoning":"[S1 HTF:BULLISH/BEARISH] [S2 score: Tech+Macro+News=TOTAL] [S3 regime:TRENDING/RANGING threshold:N] [S4 session/risk] [S5 decision reason]","confidence_score":<0.1-1.0>}}""".strip()
 
 
 # ==========================================
@@ -1947,22 +2063,32 @@ def generate_portfolio_state(portfolio: dict, current_gold_thb: float = None, da
 # ==========================================
 # 8. LLM CALL — Gemini (with retry)
 # ==========================================
-def call_llm(prompt: str, model: str = None) -> dict:
+def call_llm(prompt: str, model: str = None, thinking_level: str = None) -> dict:
     from google.genai import types
+
     model = model or GEMINI_TRADING_MODEL
-    print(f"[LLM] Model: {model} | Prompt size: {len(prompt)} chars / ~{len(prompt)//4} tokens")
-    client   = genai.Client(api_key=GEMINI_API_KEY)
+
+    # เลือก thinking_level ตาม model: Pro → ใช้ค่าที่ส่งมา หรือ default จาก env
+    # Flash fallback → ใช้ GEMINI_FALLBACK_THINKING_LEVEL (low/minimal)
+    if thinking_level is None:
+        is_fallback = model == GEMINI_FALLBACK_MODEL
+        thinking_level = GEMINI_FALLBACK_THINKING_LEVEL if is_fallback else GEMINI_THINKING_LEVEL
+
+    print(f"[LLM] Model: {model} | thinking_level: {thinking_level} | Prompt: ~{len(prompt)//4} tokens")
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
     response = client.models.generate_content(
         model=model,
         contents=prompt,
         config=types.GenerateContentConfig(
             temperature=0,
-            http_options=types.HttpOptions(timeout=90000)
+            thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+            http_options=types.HttpOptions(timeout=120000),  # เพิ่ม timeout เพราะ thinking ใช้เวลากว่า
         )
     )
+
     raw = response.text
     if not raw:
-        # เกิดเมื่อ Gemini บล็อก content (safety filter) หรือ response ว่าง
         finish = getattr(response, "candidates", [{}])
         reason = finish[0].get("finish_reason", "UNKNOWN") if finish else "NO_CANDIDATES"
         raise ValueError(f"LLM returned empty response (finish_reason={reason})")
@@ -2287,6 +2413,9 @@ _tp_sl_alert_sent: dict = {}   # { "TP" | "SL": timestamp ที่ส่งล�
 _emergency_fired_session: str = ""  # quota_group+date ที่ยิง emergency run_agent() แล้ว
 _emergency_last_fire_time: datetime = None  # เวลาที่ยิง emergency ครั้งล่าสุด
 _sl_cooldown_until: datetime = None  # ห้าม BUY จนถึงเวลานี้ (set เมื่อ SL โดน)
+_consec_sl_count: int    = 0     # จำนวน SL ติดกันใน session ปัจจุบัน (Item 6)
+_consec_sl_session: str  = None  # quota_group ที่นับ SL อยู่
+_win_rate_alerted_date: str = ""  # วันที่ส่ง win rate alert ล่าสุด (YYYY-MM-DD) — ส่งได้วันละ 1 ครั้ง ตี 2
 EMERGENCY_REFIRE_MINUTES = int(os.getenv("EMERGENCY_REFIRE_MINUTES", "10"))  # ยิงซ้ำได้ทุก N นาทีถ้า quota ยังไม่ครบ
 
 def _fetch_xauusd_price() -> float:
@@ -2330,9 +2459,29 @@ def check_tp_sl_alert() -> None:
     - ถ้า Emergency + ขาด quota + ยังไม่เคยยิง → trigger run_agent() ทันที
     spam guard: แต่ละ event ส่งซ้ำได้ทุก 30 นาที
     """
-    global _emergency_fired_session, _emergency_last_fire_time
+    global _emergency_fired_session, _emergency_last_fire_time, _consec_sl_count, _consec_sl_session, _win_rate_alerted_date
 
-    # 0. Emergency check — ยิง run_agent() ทุก EMERGENCY_REFIRE_MINUTES นาทีจนกว่า quota จะครบ
+    # 0. Win Rate daily alert — ส่งตี 2 วันละ 1 ครั้ง (ตลาดปิด มีเวลาทบทวนก่อน Asia 06:00)
+    _now_wr = now_thai()
+    if _now_wr.hour == 2 and _now_wr.weekday() != 6:  # ตี 2 ยกเว้นอาทิตย์ (จ 00:00-05:59 ปิด)
+        _today_str = _now_wr.strftime("%Y-%m-%d")
+        if _win_rate_alerted_date != _today_str:
+            _win_rate = get_recent_win_rate(10)
+            if _win_rate is not None and _win_rate < 0.4:
+                print(f"[WIN RATE] {_win_rate:.0%} < 40% — ส่ง daily alert ตี 2")
+                try:
+                    _tg_send(
+                        f"⚠️ <b>Win Rate ต่ำกว่าเกณฑ์</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"📉 Win Rate 10 trades ล่าสุด: <b>{_win_rate:.0%}</b> (ต่ำกว่า 40%)\n"
+                        f"📝 ควรทบทวนกลยุทธ์การเทรดก่อนตลาดเปิด 06:00 น.\n"
+                        f"⏰ {_now_wr.strftime('%Y-%m-%d %H:%M:%S')}"
+                    )
+                except Exception:
+                    pass
+            _win_rate_alerted_date = _today_str  # mark วันนี้แล้วไม่ว่า win rate จะต่ำหรือไม่
+
+    # 1. Emergency check — ยิง run_agent() ทุก EMERGENCY_REFIRE_MINUTES นาทีจนกว่า quota จะครบ
     session_now = get_current_session()
     if session_now and session_now["is_emergency"]:
         quota_group = session_now["quota_group"]
@@ -2407,6 +2556,9 @@ def check_tp_sl_alert() -> None:
 
     if price >= tp and _should_alert("TP"):
         _tp_sl_alert_sent["TP"] = now_ts
+        # Item 6: TP hit → reset consecutive SL counter
+        _consec_sl_count   = 0
+        _consec_sl_session = None
         reason = f"TP HIT: ราคาทองไทย {price:,.2f} ≥ TP {tp:,.2f} THB — mini-check auto SELL signal"
         _save_mini_sell(reason, price, sl, tp)
         try:
@@ -2428,6 +2580,15 @@ def check_tp_sl_alert() -> None:
         global _sl_cooldown_until
         _tp_sl_alert_sent["SL"] = now_ts
         _sl_cooldown_until = now_thai() + timedelta(minutes=SL_COOLDOWN_MINUTES)
+        # Item 6: นับ consecutive SL ใน session เดียวกัน
+        _cur_session_for_sl = get_current_session()
+        _cur_group = _cur_session_for_sl["quota_group"] if _cur_session_for_sl else None
+        if _cur_group and _cur_group == _consec_sl_session:
+            _consec_sl_count += 1
+        else:
+            _consec_sl_count   = 1
+            _consec_sl_session = _cur_group
+        print(f"[CONSEC SL] count={_consec_sl_count} session={_consec_sl_session}")
         reason = f"SL HIT: ราคาทองไทย {price:,.2f} ≤ SL {sl:,.2f} THB — mini-check auto SELL signal"
         _save_mini_sell(reason, price, sl, tp)
         print(f"[SL COOLDOWN] ห้าม BUY ใหม่จนถึง {_sl_cooldown_until.strftime('%H:%M')} ({SL_COOLDOWN_MINUTES} นาที)")
@@ -2646,6 +2807,99 @@ def send_telegram_error(error_msg: str):
 
 
 # ==========================================
+# 9b. HELPER FUNCTIONS (Items 5, 8)
+# ==========================================
+
+def _get_upcoming_major_events(within_minutes: int = NEWS_BLACKOUT_MINUTES) -> list:
+    """Item 5: ดึง Finnhub economic calendar เช็คว่ามีข่าวสำคัญใน N นาทีข้างหน้ามั้ย
+    คืน list ของ event names ที่จะเกิดขึ้น (ว่างถ้าไม่มี)
+    """
+    MAJOR_KEYWORDS = {"fed", "fomc", "cpi", "nfp", "nonfarm", "payroll", "gdp", "inflation",
+                      "interest rate", "pce", "unemployment", "retail sales"}
+    try:
+        now_t  = now_thai()
+        from_d = now_t.strftime("%Y-%m-%d")
+        to_d   = (now_t + timedelta(days=1)).strftime("%Y-%m-%d")
+        resp   = requests.get(
+            "https://finnhub.io/api/v1/calendar/economic",
+            params={"from": from_d, "to": to_d, "token": FINNHUB_API_KEY},
+            timeout=8,
+        )
+        if resp.status_code != 200:
+            return []
+        events = resp.json().get("economicCalendar", [])
+        cutoff = now_t + timedelta(minutes=within_minutes)
+        upcoming = []
+        for ev in events:
+            ev_time_str = ev.get("time") or ev.get("date")
+            if not ev_time_str:
+                continue
+            try:
+                ev_dt = datetime.fromisoformat(ev_time_str.replace("Z", "+00:00"))
+                ev_dt_thai = ev_dt.astimezone(_TZ_THAI).replace(tzinfo=None)
+            except Exception:
+                continue
+            if now_t <= ev_dt_thai <= cutoff:
+                name = (ev.get("event") or "").lower()
+                if any(kw in name for kw in MAJOR_KEYWORDS):
+                    upcoming.append(ev.get("event", "Major Event"))
+        return upcoming
+    except Exception as e:
+        print(f"[WARN] Economic calendar fetch failed: {e}")
+        return []
+
+
+def get_recent_win_rate(n: int = 10) -> float | None:
+    """Item 8: คำนวณ win rate จาก N transactions คู่ BUY-SELL ล่าสุด
+    คืน float 0-1 หรือ None ถ้าข้อมูลไม่พอ
+    """
+    cutoff = (now_thai() - timedelta(days=30)).isoformat()
+    conn   = None
+    try:
+        conn = _get_db()
+        if _DB_IS_POSTGRES:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT type, gold_weight, price_per_unit FROM transactions "
+                    "WHERE timestamp >= %s ORDER BY id ASC", (cutoff,)
+                )
+                rows = [dict(r) for r in cur.fetchall()]
+        else:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT type, gold_weight, price_per_unit FROM transactions "
+                "WHERE timestamp >= ? ORDER BY id ASC", (cutoff,)
+            ).fetchall()]
+    except Exception as e:
+        print(f"[WARN] get_recent_win_rate: {e}")
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+    buy_stack, outcomes = [], []
+    for r in rows:
+        wt, px = float(r["gold_weight"]), float(r["price_per_unit"])
+        if r["type"] == "BUY":
+            buy_stack.append({"weight": wt, "price": px})
+        elif r["type"] == "SELL" and buy_stack:
+            remaining = wt
+            for buy in buy_stack[:]:
+                if remaining <= 0:
+                    break
+                matched = min(buy["weight"], remaining)
+                outcomes.append(px >= buy["price"])
+                remaining       -= matched
+                buy["weight"]   -= matched
+                if buy["weight"] < 1e-9:
+                    buy_stack.remove(buy)
+
+    recent = outcomes[-n:]
+    if len(recent) < 5:
+        return None
+    return sum(recent) / len(recent)
+
+
+# ==========================================
 # 10. MAIN AGENT RUNNER
 # ==========================================
 def run_agent() -> dict:
@@ -2655,9 +2909,9 @@ def run_agent() -> dict:
     print(f"  GOLD SIGNAL AGENT — {now.strftime('%Y-%m-%d %H:%M:%S')}")
     print(sep)
 
-    # --- Market closed guard (02:01-05:59 วันธรรมดา) ---
+    # --- Market closed guard ---
     if _is_market_closed(now):
-        print("[MARKET] ตลาดทองปิด (02:01-05:59) — HOLD อัตโนมัติ")
+        print("[MARKET] ตลาดทองปิด — HOLD อัตโนมัติ")
         # ถ้ามี open position ค้างอยู่ ส่ง Telegram แจ้ง
         try:
             _pf = fetch_portfolio()
@@ -2677,16 +2931,16 @@ def run_agent() -> dict:
             "stop_loss_price": 0, "take_profit_price": 0,
             "confidence_score": 0.1,
             "reasoning": (
-                "นอก Survival session (เสาร์-อาทิตย์ 09:30-17:30) — ตลาดปิด"
+                "นอก session เสาร์/อาทิตย์ (09:30-17:30) — ตลาดปิด"
                 if now.weekday() >= 5 else
-                "ตลาดทองปิดช่วง 02:01-05:59 น. — รอตลาดเปิด 06:00 น."
+                "ตลาดทองปิด — รอ session ถัดไป (Asia 06:00 หรือ US 18:00)"
             ),
         }
 
     # --- Session & Quota check ---
     session = get_current_session(now)
     if session:
-        # นับ quota ตาม quota_group (Late_US+Asia_Thai นับรวมกัน)
+        # นับ quota ตาม quota_group ของ session ปัจจุบัน
         trade_count = get_session_trade_count(session["quota_start"], session["quota_end"])
         print(
             f"[SESSION] {session['name']} (group: {session['quota_group']}) | {session['phase'].upper()} | "
@@ -2733,8 +2987,7 @@ def run_agent() -> dict:
     _portfolio_for_guard = _portfolio_quick  # reuse จาก SL cooldown check ด้านบน
     _avg_cost_for_guard  = _portfolio_for_guard.get("avg_cost", 0.0)
     daily_pnl   = get_daily_pnl(avg_cost=_avg_cost_for_guard)
-    # ใช้ quota_start แทน session["start"] เพื่อให้ครอบคลุมทุก sub-session ใน quota group
-    # เช่น Night_Asia_2 (06:00) จะนับขาดทุนจาก Night_Asia_1 (00:00) ด้วย
+    # ใช้ quota_start ของ session เพื่อให้ P&L ครอบคลุมช่วงเวลาทั้ง session
     session_pnl = get_session_pnl(session["quota_start"].isoformat(), avg_cost=_avg_cost_for_guard) if session else daily_pnl
 
     if daily_pnl <= -abs(MAX_DAILY_LOSS_THB):
@@ -2760,6 +3013,22 @@ def run_agent() -> dict:
         return decision
 
     print(f"[RISK] Session P&L: {session_pnl:+,.0f} บาท (limit: -{MAX_SESSION_LOSS_THB:,} บาท) | Daily: {daily_pnl:+,.0f} บาท (limit: -{MAX_DAILY_LOSS_THB:,} บาท)")
+
+    # --- Item 5: News Blackout — ไม่เทรดก่อนข่าวสำคัญ 30 นาที ---
+    _upcoming_events = _get_upcoming_major_events(NEWS_BLACKOUT_MINUTES)
+    if _upcoming_events and not is_emergency:
+        _ev_names = ", ".join(_upcoming_events[:3])
+        print(f"[NEWS BLACKOUT] ข่าวสำคัญใน {NEWS_BLACKOUT_MINUTES} นาที: {_ev_names} — HOLD")
+        decision = {
+            "action": "HOLD", "trade_amount_thb": 0,
+            "stop_loss_price": 0, "take_profit_price": 0,
+            "confidence_score": 0.2,
+            "reasoning": f"News Blackout: {_ev_names} ใน {NEWS_BLACKOUT_MINUTES} นาที — รอให้ข่าวผ่านก่อน",
+        }
+        save_trade(decision)
+        return decision
+
+    # Win Rate alert ย้ายไป check_tp_sl_alert() แล้ว (ส่งตี 2 วันละครั้ง)
 
     # --- TIME-EXIT rule ---
     # กำไร             → รอ TP ต่อเสมอ (ไม่มี time limit)
@@ -2928,7 +3197,81 @@ def run_agent() -> dict:
         print(f"[TIME-EXIT] Open position age = {position_age:.0f} min — suggesting close in prompt")
 
     _has_position = portfolio.get("total_gold", 0.0) > 1e-6
+
+    # --- Item 2: RANGING regime → raise score_threshold ---
+    _regime       = _detect_market_regime(row)
+    _base_thresh  = (EMERGENCY_SCORE_THRESHOLD if is_emergency else session["score_threshold"]) if session else 3
+    if _regime == "RANGING" and not is_emergency:
+        _base_thresh = max(_base_thresh, RANGING_SCORE_THRESHOLD)
+        print(f"[RANGING] ตลาด sideways — ขึ้น score_threshold เป็น {_base_thresh}")
+
+    # --- Item 6: Consecutive SL → raise score_threshold ---
+    if (
+        _consec_sl_count >= CONSEC_SL_TRIGGER
+        and _consec_sl_session == session.get("quota_group")
+        and not is_emergency
+    ):
+        _base_thresh = max(_base_thresh, CONSEC_SL_THRESHOLD)
+        print(f"[CONSEC SL] {_consec_sl_count} SL ติดกัน — ขึ้น score_threshold เป็น {_base_thresh}")
+
+    # --- Item 1: PRE-CLOSE Decision ---
+    _pre_close_active = (
+        session and
+        session["name"] in _GAP_SESSIONS and
+        session["remaining_min"] <= PRE_CLOSE_MINUTES and
+        _has_position
+    )
+    _pre_close_context = ""
+    if _pre_close_active:
+        try:
+            _pc_gold   = fetch_current_gold_price()
+            _pc_price  = _pc_gold.get("buy", 0)
+        except Exception:
+            _pc_price  = 0
+        _pc_avg_cost = portfolio.get("avg_cost", 0)
+        _pc_is_loss  = _pc_price > 0 and _pc_price < _pc_avg_cost
+        if _pc_is_loss:
+            # ขาดทุน → force-sell ทันที ไม่ส่ง LLM
+            _pc_reason = (
+                f"PRE-CLOSE FORCE-SELL: session {session['name']} จะปิดใน {session['remaining_min']:.0f} นาที "
+                f"และตามด้วย gap ยาว — ราคา {_pc_price:,.0f} < ทุน {_pc_avg_cost:,.0f} THB — บังคับ SELL ตัดขาดทุน"
+            )
+            print(f"[PRE-CLOSE] {_pc_reason}")
+            decision = {
+                "action": "SELL",
+                "trade_amount_thb": round(portfolio.get("total_gold", 0) * _pc_avg_cost),
+                "stop_loss_price": 0,
+                "take_profit_price": 0,
+                "confidence_score": 0.7,
+                "reasoning": _pc_reason,
+            }
+            save_trade(decision)
+            try:
+                _tg_send(
+                    f"⚠️ <b>PRE-CLOSE FORCE-SELL</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"Session {session['name']} ปิดใน <b>{session['remaining_min']:.0f} นาที</b>\n"
+                    f"📉 ขาดทุน: ราคา {_pc_price:,.0f} < ทุน {_pc_avg_cost:,.0f} THB\n"
+                    f"⚠️ ตัดขาดทุนก่อนตลาดปิด\n"
+                    f"⏰ {now.strftime('%Y-%m-%d %H:%M:%S')}"
+                )
+            except Exception:
+                pass
+            return decision
+        else:
+            # กำไร → แจ้ง LLM ในบริบท pre-close ให้ตัดสินใจ
+            _pc_profit = _pc_price - _pc_avg_cost if _pc_price > 0 else 0
+            _pre_close_context = (
+                f"\n⚠️ PRE-CLOSE ALERT: session {session['name']} จะปิดใน {session['remaining_min']:.0f} นาที "
+                f"ตามด้วย gap ยาว — กำลังกำไร {_pc_profit:+,.0f} THB "
+                f"(ราคา {_pc_price:,.0f} ทุน {_pc_avg_cost:,.0f}) "
+                f"— พิจารณา SELL เพื่อล็อกกำไร หรือ HOLD ถ้ายังเชื่อมั่นสูง"
+            )
+            print(f"[PRE-CLOSE] กำไร {_pc_profit:+,.0f} THB — ส่ง LLM ตัดสินใจ")
+
     session_state = generate_session_state(session, trade_count, position_age, has_position=_has_position)
+    if _pre_close_context:
+        session_state += _pre_close_context
 
     prompt = create_master_prompt(
         tech_state, macro_state, news_state,
@@ -2939,7 +3282,7 @@ def run_agent() -> dict:
         prompt, row, price, macro, cash_balance,
         gold_price=gold_thb, is_emergency=is_emergency,
         total_gold=portfolio.get("total_gold", 0.0),
-        score_threshold=(EMERGENCY_SCORE_THRESHOLD if is_emergency else session["score_threshold"]) if session else 3,
+        score_threshold=_base_thresh,
         news_score=news.get("sentiment_score", 0) if news else 0,
     )
 
@@ -3017,6 +3360,16 @@ def run_agent() -> dict:
                 _sl = decision.get("stop_loss_price", 0)
                 _tp = decision.get("take_profit_price", 0)
 
+        # --- Item 9: SL ห่าง Round Number ---
+        _round_unit = 100  # ทองไทยเลขกลม 100 บาท
+        _nearest_round = round(_sl / _round_unit) * _round_unit
+        if abs(_sl - _nearest_round) <= SL_ROUND_BUFFER_THB:
+            if _action == "BUY":
+                _sl = round(_sl - SL_ROUND_SHIFT_THB, 2)  # ขยับลงไปอีก (ห่างจากราคาเข้า)
+            else:
+                _sl = round(_sl + SL_ROUND_SHIFT_THB, 2)  # ขยับขึ้นไปอีก
+            print(f"[SL ROUND] SL ใกล้เลขกลม {_nearest_round:,.0f} — ขยับ {SL_ROUND_SHIFT_THB} THB → SL={_sl:,.0f}")
+
         print(f"[SL/TP] Entry={_entry_thb:,.0f} → SL={_sl:,.0f} TP={_tp:,.0f} THB")
         decision["stop_loss_price"]   = _sl
         decision["take_profit_price"] = _tp
@@ -3031,6 +3384,10 @@ def run_agent() -> dict:
             _gold_wt_risk = _risk_thb / _sl_dist                          # บาทน้ำหนักที่ควรซื้อ
             _atr_trade_amount = round((_gold_wt_risk * _entry_thb) / 100) * 100  # ปัดเป็น 100 บาท
             _atr_trade_amount = max(MIN_TRADE_AMOUNT_THB, min(_atr_trade_amount, _available_for_size))
+            # --- Item 4: Emergency → cap trade amount at MIN ---
+            if is_emergency:
+                _atr_trade_amount = MIN_TRADE_AMOUNT_THB
+                print(f"[SIZING] Emergency mode — cap trade amount = {MIN_TRADE_AMOUNT_THB:,} THB")
             decision["trade_amount_thb"] = _atr_trade_amount
             print(f"[SIZING] risk={_risk_thb:,.0f} บาท | SL_dist={_sl_dist:,.0f} | gold={_gold_wt_risk:.4f} บาทน้ำหนัก → trade={_atr_trade_amount:,.0f} บาท")
 

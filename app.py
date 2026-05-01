@@ -11,6 +11,7 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 _TZ_THAI = ZoneInfo("Asia/Bangkok")
 from apscheduler.schedulers.background import BackgroundScheduler
+from zoneinfo import ZoneInfo
 
 # load .env when running locally (ignored if vars already set)
 try:
@@ -68,6 +69,49 @@ scheduler.start()
 _job = scheduler.get_job("signal_agent")
 if _job and _job.next_run_time:
     _next_run_at = _job.next_run_time
+
+# ─── One-time 02:00 Bangkok reset ───────────────────────────────────────────
+
+_reset_status = {"state": "pending", "ran_at": None, "error": None}
+
+
+def _daily_reset():
+    global _reset_status
+    _reset_status = {"state": "running", "ran_at": None, "error": None}
+    try:
+        print("[RESET] Starting database reset...", flush=True)
+        conn = agent._get_db()
+        try:
+            if agent._DB_IS_POSTGRES:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM trades")
+                    cur.execute("DELETE FROM news_cache")
+                    cur.execute("DELETE FROM transactions")
+                    cur.execute("UPDATE portfolio_config SET cash_balance = 1500 WHERE id = 1")
+            else:
+                conn.execute("DELETE FROM trades")
+                conn.execute("DELETE FROM news_cache")
+                conn.execute("DELETE FROM transactions")
+                conn.execute("UPDATE portfolio_config SET cash_balance = 1500 WHERE id = 1")
+            conn.commit()
+        finally:
+            conn.close()
+        ran_at = datetime.now(ZoneInfo("Asia/Bangkok")).strftime("%Y-%m-%d %H:%M:%S")
+        _reset_status = {"state": "done", "ran_at": ran_at, "error": None}
+        print(f"[RESET] Done at {ran_at} (Bangkok time)", flush=True)
+    except Exception as e:
+        _reset_status = {"state": "error", "ran_at": None, "error": str(e)}
+        print(f"[RESET ERROR] {e}", flush=True)
+
+
+_now_bkk = datetime.now(ZoneInfo("Asia/Bangkok"))
+_reset_run_time = datetime(2026, 4, 30, 5, 55, 0, tzinfo=ZoneInfo("Asia/Bangkok"))
+
+if _now_bkk < _reset_run_time:
+    scheduler.add_job(_daily_reset, "date", run_date=_reset_run_time, id="daily_reset")
+    print(f"[RESET] Scheduled one-time reset at {_reset_run_time.strftime('%Y-%m-%d %H:%M:%S')} Bangkok time", flush=True)
+else:
+    print(f"[RESET] Skip scheduling: {_reset_run_time.strftime('%Y-%m-%d %H:%M:%S')} has already passed.", flush=True)
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
 
