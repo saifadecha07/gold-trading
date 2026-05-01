@@ -2393,14 +2393,15 @@ def generate_portfolio_state(
     lines.append(f"| กำไร/ขาดทุนสะสมวันนี้ (realized) | {daily_pnl:+,.0f} บาท |")
 
     available = max(0.0, cash_balance - CASH_BUFFER_THB)
+    available_floor = int(available)  # floor ป้องกัน LLM ส่ง trade_amount เกิน cash จริง
     lines.append(f"| เงินสำรอง (buffer ห้ามใช้) | {CASH_BUFFER_THB:,} บาท |")
-    lines.append(f"| เงินที่ใช้ได้จริง | {available:,.0f} บาท |")
-    if available < MIN_TRADE_AMOUNT_THB:
+    lines.append(f"| เงินที่ใช้ได้จริง | {available_floor:,} บาท |")
+    if available_floor < MIN_TRADE_AMOUNT_THB:
         lines.append(f"| สถานะ | เงินไม่พอซื้อ — ต้องเป็น HOLD เท่านั้น |")
     else:
         lines.append(f"| ซื้อขั้นต่ำต่อครั้ง | {MIN_TRADE_AMOUNT_THB:,} บาท |")
         if current_gold_thb and current_gold_thb > 0:
-            can_buy = available / current_gold_thb
+            can_buy = available_floor / current_gold_thb
             lines.append(f"| ซื้อทองได้สูงสุด (จากเงินที่ใช้ได้) | {can_buy:.4f} บาทน้ำหนัก |")
 
     lines.append("")

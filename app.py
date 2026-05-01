@@ -355,6 +355,20 @@ def api_news():
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
+@app.route("/api/sync-cash", methods=["POST"])
+def api_sync_cash():
+    """Sync cash balance จากธนาคารจริง — POST {"amount": 1490.23}"""
+    try:
+        body = request.get_json(force=True) or {}
+        amount = float(body.get("amount", -1))
+        if amount < 0:
+            return jsonify({"ok": False, "error": "amount ต้องมากกว่า 0"}), 400
+        agent.save_cash_balance(amount)
+        return jsonify({"ok": True, "cash_balance": amount})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
 @app.route("/api/decision", methods=["POST"])
 def api_decision():
     """Run the full LLM agent → trading signal."""
