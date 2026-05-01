@@ -1465,13 +1465,13 @@ def _gemini_sentiment(items: list) -> list:
     """
     ส่งข่าวทั้งหมดให้ Gemini (GEMINI_SENTIMENT_MODEL) วิเคราะห์ sentiment
     ในบริบท Gold (XAU/USD) — แยกจาก trading decision model ใน Section 8
-    คืน list ของ "Bullish" / "Bearish" / "Neutral" ตามลำดับ
-    fallback เป็น Neutral ทั้งหมดถ้า Gemini ล้มเหลว
+    คืน list ของ int score -2 ถึง +2 ตามลำดับ
+    fallback เป็น 0 ทั้งหมดถ้า Gemini ล้มเหลว
     """
     if not items:
         return []
 
-    results = ["Neutral"] * len(items)
+    results = [0] * len(items)
     try:
         from google.genai import types
 
@@ -1480,16 +1480,18 @@ def _gemini_sentiment(items: list) -> list:
             for i, item in enumerate(items)
         )
 
-        prompt = f"""You are a gold market analyst. Classify each headline's impact on Gold (XAU/USD) price.
+        prompt = f"""You are a gold market analyst. Score each headline's impact on Gold (XAU/USD) price.
 
-Bullish: war/conflict escalation, USD weakness, inflation rise, Fed rate cuts, safe-haven demand, central bank gold buying
-Bearish: USD strength, Fed rate hikes, risk-on rally, gold ETF outflows, strong economic data
-Neutral: unrelated news or ambiguous impact
++2 (Strong Bullish): war/conflict escalation, Fed rate cut, central bank gold buying, systemic crisis
++1 (Bullish): mild safe-haven demand, USD softness, inflation uptick
+ 0 (Neutral): unrelated news, ambiguous, mixed signals
+-1 (Bearish): mild risk-on sentiment, slight USD strength
+-2 (Strong Bearish): ceasefire/peace deal, strong risk-on rally, Fed rate hike, very strong economic data
 
 Headlines:
 {news_list}
 
-Return ONLY a JSON array with exactly {len(items)} elements. Example: ["Bullish","Neutral","Bearish"]
+Return ONLY a JSON array of integers with exactly {len(items)} elements. Example: [2,0,-1]
 No explanation, no markdown."""
 
         client = genai.Client(api_key=GEMINI_API_KEY)
@@ -1506,15 +1508,14 @@ No explanation, no markdown."""
             raw = match.group(1).strip()
 
         parsed = json.loads(raw)
-        valid = {"Bullish", "Bearish", "Neutral"}
         if isinstance(parsed, list) and len(parsed) == len(items):
-            results = [s if s in valid else "Neutral" for s in parsed]
+            results = [max(-2, min(2, int(s))) for s in parsed]
             print(f"[SENTIMENT] Gemini ({GEMINI_SENTIMENT_MODEL}): {results}")
             return results
         print(f"[WARN] Gemini sentiment: response length {len(parsed)} != {len(items)}")
 
     except Exception as e:
-        print(f"[WARN] Gemini sentiment error: {e} — fallback Neutral")
+        print(f"[WARN] Gemini sentiment error: {e} — fallback 0")
 
     return results
 
@@ -1559,21 +1560,23 @@ def fetch_news_with_sentiment(limit_each=4) -> dict:
     active_items = [it for it, w in zip(all_items, weights) if w > 0]
     sentiments_act = _gemini_sentiment(active_items)
 
-    # แมป sentiment กลับ (ข่าวที่ ignore ได้ Neutral)
+    # relevance multiplier: Yahoo Gold ×1.5 (direct gold news), Finnhub ×1.0 (macro)
+    n_yahoo = len(yahoo_items)
+    relevance = [1.5] * n_yahoo + [1.0] * len(finnhub_items)
+
+    # แมป sentiment กลับ (ข่าวที่ ignore ได้ score 0)
     sent_iter = iter(sentiments_act)
-    sentiments = []
-    for it, w in zip(all_items, weights):
+    scores = []
+    for it, w, rel in zip(all_items, weights, relevance):
         if w > 0:
             s = next(sent_iter)
             it["sentiment"] = s
-            sentiments.append(s)
+            scores.append(s * w * rel)
         else:
-            it["sentiment"] = "Neutral"
-            sentiments.append("Neutral")
+            it["sentiment"] = 0
+            scores.append(0.0)
 
-    score_map = {"Bullish": +1, "Bearish": -1, "Neutral": 0}
-    net_score = sum(score_map.get(s, 0) * w for s, w in zip(sentiments, weights))
-    net_score = int(round(net_score))
+    net_score = int(round(sum(scores)))
 
     return {
         "Yahoo_Gold": yahoo_items,
@@ -1588,15 +1591,26 @@ def generate_news_state(news: dict) -> str:
     รับ dict จาก fetch_news_with_sentiment()
     แสดง sentiment จริงของแต่ละข่าวและ net score รวม
     """
-    score_map = {"Bullish": "+1", "Bearish": "-1", "Neutral": " 0"}
+    def _score_label(score: int) -> str:
+        if score >= 2:
+            return "Strong Bullish"
+        if score == 1:
+            return "Bullish"
+        if score == -1:
+            return "Bearish"
+        if score <= -2:
+            return "Strong Bearish"
+        return "Neutral"
 
     def fmt_items(items: list) -> str:
         if not items:
             return "  No update"
         lines = []
         for n in items:
-            sent = n.get("sentiment", "Neutral") or "Neutral"
-            score = score_map.get(sent, " 0")
+            score = n.get("sentiment", 0)
+            if not isinstance(score, int):
+                score = 0
+            label = _score_label(score)
             stale = n.get("_stale", "")
             suffix = (
                 " [STALE>4h, ignored]"
@@ -1605,7 +1619,7 @@ def generate_news_state(news: dict) -> str:
                 if stale == "half"
                 else ""
             )
-            lines.append(f"  [{n['date']}] {n['title']} → {sent} ({score}){suffix}")
+            lines.append(f"  [{n['date']}] {n['title']} → {label} ({score:+d}){suffix}")
         return "\n".join(lines)
 
     yahoo_items = news.get("Yahoo_Gold", [])
@@ -2371,7 +2385,7 @@ def generate_portfolio_state(
         "# 5. PORTFOLIO STATUS",
         "| Field | Value |",
         "|---|---|",
-        f"| เงินสดในพอร์ต | {cash_balance:,.0f} บาท |",
+        f"| เงินสดในพอร์ต | {cash_balance:,.2f} บาท |",
     ]
 
     if total_gold > 0:
@@ -4020,10 +4034,15 @@ def run_agent() -> dict:
     print(f"\n  Reasoning:\n  {decision.get('reasoning')}")
     print(sep)
 
+    # ใส่ราคาทองจริง (ฮั่วเซ่งเฮง) ก่อน save เพื่อส่งไป Trade Log API
+    _action_final = decision.get("action", "HOLD").upper()
+    if _action_final in ("BUY", "SELL") and gold_thb:
+        decision["log_price"] = gold_thb.get("sell") if _action_final == "BUY" else gold_thb.get("buy")
+
     # บันทึก BUY/SELL เสมอ, บันทึก HOLD เฉพาะเมื่ออยู่ใน session จริง
-    if decision.get("action", "HOLD").upper() in ("BUY", "SELL") or session is not None:
+    if _action_final in ("BUY", "SELL") or session is not None:
         save_trade(decision)
-    if decision.get("action", "HOLD").upper() in ("BUY", "SELL"):
+    if _action_final in ("BUY", "SELL"):
         send_telegram_notification(decision, gold_thb, session)
     # execute_trade ถูกปิดไว้ — ให้ผู้ใช้บันทึก transaction เองในหน้า Transaction
     decision.pop("_warnings", None)
