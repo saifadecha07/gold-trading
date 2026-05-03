@@ -97,7 +97,9 @@ GEMINI_FALLBACK_THINKING_LEVEL = os.getenv(
 )  # low/minimal — สำหรับ flash fallback
 
 # --- Quota & Session ---
-QUOTA_MIN_TRADES = int(os.getenv("QUOTA_MIN_TRADES", "2"))  # จำนวนเทรดขั้นต่ำต่อ session (BUY หรือ SELL แต่ละครั้ง = 1 เทรด)
+QUOTA_MIN_TRADES = int(
+    os.getenv("QUOTA_MIN_TRADES", "2")
+)  # จำนวนเทรดขั้นต่ำต่อ session (BUY หรือ SELL แต่ละครั้ง = 1 เทรด)
 ALPHA_SCORE_THRESHOLD = int(
     os.getenv("ALPHA_SCORE_THRESHOLD", "3")
 )  # Phase 1: Alpha Hunter — ต้องการ confluence ที่แข็งแกร่ง
@@ -305,8 +307,10 @@ def _get_db():
             except Exception as e:
                 last_err = e
                 if attempt < 2:
-                    wait = 2 ** attempt  # 1s, 2s
-                    print(f"[WARN] DB connect failed (attempt {attempt+1}/3), retry in {wait}s: {e}")
+                    wait = 2**attempt  # 1s, 2s
+                    print(
+                        f"[WARN] DB connect failed (attempt {attempt + 1}/3), retry in {wait}s: {e}"
+                    )
                     time.sleep(wait)
         raise last_err
     else:
@@ -1591,6 +1595,7 @@ def generate_news_state(news: dict) -> str:
     รับ dict จาก fetch_news_with_sentiment()
     แสดง sentiment จริงของแต่ละข่าวและ net score รวม
     """
+
     def _score_label(score: int) -> str:
         if score >= 2:
             return "Strong Bullish"
@@ -3794,10 +3799,17 @@ def run_agent() -> dict:
         # cooldown 5 นาที ป้องกัน double SELL จาก main loop + mini-check
         _now_ts = now.timestamp()
         if _now_ts - _pre_close_fired_ts < 120:
-            print(f"[PRE-CLOSE] cooldown active — skip (fired {(_now_ts - _pre_close_fired_ts):.0f}s ago)")
-            return {"action": "HOLD", "trade_amount_thb": 0, "stop_loss_price": 0,
-                    "take_profit_price": 0, "confidence_score": 0.0,
-                    "reasoning": "PRE-CLOSE cooldown — already fired recently"}
+            print(
+                f"[PRE-CLOSE] cooldown active — skip (fired {(_now_ts - _pre_close_fired_ts):.0f}s ago)"
+            )
+            return {
+                "action": "HOLD",
+                "trade_amount_thb": 0,
+                "stop_loss_price": 0,
+                "take_profit_price": 0,
+                "confidence_score": 0.0,
+                "reasoning": "PRE-CLOSE cooldown — already fired recently",
+            }
         try:
             _pc_gold = fetch_current_gold_price()
             _pc_price = _pc_gold.get("buy", 0)
@@ -4047,7 +4059,9 @@ def run_agent() -> dict:
     # ใส่ราคาทองจริง (ฮั่วเซ่งเฮง) ก่อน save เพื่อส่งไป Trade Log API
     _action_final = decision.get("action", "HOLD").upper()
     if _action_final in ("BUY", "SELL") and gold_thb:
-        decision["log_price"] = gold_thb.get("sell") if _action_final == "BUY" else gold_thb.get("buy")
+        decision["log_price"] = (
+            gold_thb.get("sell") if _action_final == "BUY" else gold_thb.get("buy")
+        )
 
     # บันทึก BUY/SELL เสมอ, บันทึก HOLD เฉพาะเมื่ออยู่ใน session จริง
     if _action_final in ("BUY", "SELL") or session is not None:
