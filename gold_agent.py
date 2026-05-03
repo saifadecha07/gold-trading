@@ -2822,6 +2822,7 @@ def _tg_escape(text: str) -> str:
 # TP/SL REAL-TIME MONITOR
 # ==========================================
 _tp_sl_alert_sent: dict = {}  # { "TP" | "SL": timestamp ที่ส่งล่าสุด }
+_pre_close_fired_ts: float = 0.0  # timestamp ที่ยิง PRE-CLOSE ล่าสุด (cooldown 2 นาที)
 _emergency_fired_session: str = ""  # quota_group+date ที่ยิง emergency run_agent() แล้ว
 _emergency_last_fire_time: datetime = None  # เวลาที่ยิง emergency ครั้งล่าสุด
 _sl_cooldown_until: datetime = None  # ห้าม BUY จนถึงเวลานี้ (set เมื่อ SL โดน)
@@ -3781,6 +3782,7 @@ def run_agent() -> dict:
         )
 
     # --- Item 1: PRE-CLOSE Decision ---
+    global _pre_close_fired_ts
     _pre_close_active = (
         session
         and session["name"] in _GAP_SESSIONS
@@ -3789,6 +3791,13 @@ def run_agent() -> dict:
     )
     _pre_close_context = ""
     if _pre_close_active:
+        # cooldown 5 นาที ป้องกัน double SELL จาก main loop + mini-check
+        _now_ts = now.timestamp()
+        if _now_ts - _pre_close_fired_ts < 120:
+            print(f"[PRE-CLOSE] cooldown active — skip (fired {(_now_ts - _pre_close_fired_ts):.0f}s ago)")
+            return {"action": "HOLD", "trade_amount_thb": 0, "stop_loss_price": 0,
+                    "take_profit_price": 0, "confidence_score": 0.0,
+                    "reasoning": "PRE-CLOSE cooldown — already fired recently"}
         try:
             _pc_gold = fetch_current_gold_price()
             _pc_price = _pc_gold.get("buy", 0)
@@ -3803,6 +3812,7 @@ def run_agent() -> dict:
                 f"และตามด้วย gap ยาว — ราคา {_pc_price:,.0f} < ทุน {_pc_avg_cost:,.0f} THB — บังคับ SELL ตัดขาดทุน"
             )
             print(f"[PRE-CLOSE] {_pc_reason}")
+            _pre_close_fired_ts = _now_ts
             decision = {
                 "action": "SELL",
                 "trade_amount_thb": round(
@@ -3823,8 +3833,8 @@ def run_agent() -> dict:
                     f"⚠️ ตัดขาดทุนก่อนตลาดปิด\n"
                     f"⏰ {now.strftime('%Y-%m-%d %H:%M:%S')}"
                 )
-            except Exception:
-                pass
+            except Exception as _tg_err:
+                print(f"[PRE-CLOSE] Telegram failed: {_tg_err}")
             return decision
         else:
             # กำไร → แจ้ง LLM ในบริบท pre-close ให้ตัดสินใจ
