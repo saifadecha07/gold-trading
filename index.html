@@ -921,10 +921,15 @@ function renderNewsItems(items, elId) {
   }
   el.innerHTML = items.map(n => {
     let sentHtml = "";
-    if (n.sentiment) {
-      const cls = n.sentiment.toLowerCase().includes("bull") ? "sentiment-bull"
-                : n.sentiment.toLowerCase().includes("bear") ? "sentiment-bear" : "sentiment-neut";
-      sentHtml = `<span class="${cls}">[${n.sentiment}]</span> `;
+    const score = n.sentiment;
+    if (score !== undefined && score !== null) {
+      let label, cls;
+      if (score >= 2)       { label = "Strong Bullish"; cls = "sentiment-bull"; }
+      else if (score === 1) { label = "Bullish";        cls = "sentiment-bull"; }
+      else if (score === -1){ label = "Bearish";        cls = "sentiment-bear"; }
+      else if (score <= -2) { label = "Strong Bearish"; cls = "sentiment-bear"; }
+      else                  { label = "Neutral";        cls = "sentiment-neut"; }
+      sentHtml = `<span class="${cls}">[${label} ${score > 0 ? "+" : ""}${score}]</span> `;
     }
     return `<div class="news-item">
       <a href="${n.url}" target="_blank" rel="noopener">${n.title}</a>
@@ -937,7 +942,13 @@ async function loadNews() {
   try {
     const res  = await fetch(`${API}/api/news`);
     const json = await res.json();
-    if (!json.ok) return;
+    if (!json.ok) {
+      ["newsFinnhub", "newsYahoo"].forEach(id => {
+        document.getElementById(id).innerHTML =
+          '<div style="color:#ccc;font-size:13px;">รอ Agent รันก่อน...</div>';
+      });
+      return;
+    }
     renderNewsItems(json.data.finnhub, "newsFinnhub");
     renderNewsItems(json.data.yahoo,   "newsYahoo");
   } catch(e) { console.error("News error", e); }
