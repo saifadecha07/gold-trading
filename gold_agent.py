@@ -2452,17 +2452,20 @@ def call_llm(prompt: str, model: str = None, thinking_level: str = None) -> dict
         f"[LLM] Model: {model} | thinking_level: {thinking_level} | Prompt: ~{len(prompt) // 4} tokens"
     )
 
+    # thinking_config รองรับเฉพาะ model ที่มี "2.5" หรือ "3.1" ใน model name
+    _supports_thinking = any(v in model for v in ("2.5", "3.1"))
+    _gen_config = types.GenerateContentConfig(
+        temperature=0,
+        http_options=types.HttpOptions(timeout=120000),
+        **({"thinking_config": types.ThinkingConfig(thinking_level=thinking_level)}
+           if _supports_thinking else {}),
+    )
+
     client = genai.Client(api_key=GEMINI_API_KEY)
     response = client.models.generate_content(
         model=model,
         contents=prompt,
-        config=types.GenerateContentConfig(
-            temperature=0,
-            thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
-            http_options=types.HttpOptions(
-                timeout=120000
-            ),  # เพิ่ม timeout เพราะ thinking ใช้เวลากว่า
-        ),
+        config=_gen_config,
     )
 
     raw = response.text
