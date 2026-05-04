@@ -84,10 +84,10 @@ GEMINI_SENTIMENT_MODEL = os.getenv(
     "GEMINI_SENTIMENT_MODEL", "gemini-2.5-flash"
 )  # model สำหรับวิเคราะห์ sentiment ข่าว
 GEMINI_TRADING_MODEL = os.getenv(
-    "GEMINI_TRADING_MODEL", "gemini-3-flash-preview"
+    "GEMINI_TRADING_MODEL", "gemini-2.5-flash"
 )  # model หลักสำหรับ trading decision
 GEMINI_FALLBACK_MODEL = os.getenv(
-    "GEMINI_FALLBACK_MODEL", "gemini-2.5-flash"
+    "GEMINI_FALLBACK_MODEL", "gemini-2.0-flash"
 )  # model สำรอง ใช้เมื่อ model หลักล้มเหลว 2 ครั้ง
 GEMINI_THINKING_LEVEL = os.getenv(
     "GEMINI_THINKING_LEVEL", "medium"
