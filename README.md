@@ -113,3 +113,4 @@ TRADE_LOG_BASE_URL=https://goldtrade-logs-api.poonnatuch.workers.dev
 - Fibonacci Retracement
 - Rate of Change (ROC)
 - Spread Analysis
+.
