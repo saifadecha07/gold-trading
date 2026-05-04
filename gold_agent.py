@@ -84,10 +84,10 @@ GEMINI_SENTIMENT_MODEL = os.getenv(
     "GEMINI_SENTIMENT_MODEL", "gemini-2.5-flash"
 )  # model สำหรับวิเคราะห์ sentiment ข่าว
 GEMINI_TRADING_MODEL = os.getenv(
-    "GEMINI_TRADING_MODEL", "gemini-2.5-flash"
+    "GEMINI_TRADING_MODEL", "gemini-3-flash-preview"
 )  # model หลักสำหรับ trading decision
 GEMINI_FALLBACK_MODEL = os.getenv(
-    "GEMINI_FALLBACK_MODEL", "gemini-2.0-flash"
+    "GEMINI_FALLBACK_MODEL", "gemini-2.5-flash"
 )  # model สำรอง ใช้เมื่อ model หลักล้มเหลว 2 ครั้ง
 GEMINI_THINKING_LEVEL = os.getenv(
     "GEMINI_THINKING_LEVEL", "medium"
@@ -2452,13 +2452,9 @@ def call_llm(prompt: str, model: str = None, thinking_level: str = None) -> dict
         f"[LLM] Model: {model} | thinking_level: {thinking_level} | Prompt: ~{len(prompt) // 4} tokens"
     )
 
-    # thinking_config รองรับเฉพาะ model ที่มี "2.5" หรือ "3.1" ใน model name
-    _supports_thinking = any(v in model for v in ("2.5", "3.1"))
     _gen_config = types.GenerateContentConfig(
         temperature=0,
         http_options=types.HttpOptions(timeout=120000),
-        **({"thinking_config": types.ThinkingConfig(thinking_level=thinking_level)}
-           if _supports_thinking else {}),
     )
 
     client = genai.Client(api_key=GEMINI_API_KEY)
