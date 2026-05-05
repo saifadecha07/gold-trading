@@ -101,10 +101,10 @@ QUOTA_MIN_TRADES = int(
     os.getenv("QUOTA_MIN_TRADES", "2")
 )  # จำนวนเทรดขั้นต่ำต่อ session (BUY หรือ SELL แต่ละครั้ง = 1 เทรด)
 ALPHA_SCORE_THRESHOLD = int(
-    os.getenv("ALPHA_SCORE_THRESHOLD", "3")
+    os.getenv("ALPHA_SCORE_THRESHOLD", "5")
 )  # Phase 1: Alpha Hunter — ต้องการ confluence ที่แข็งแกร่ง
 QUOTA_SCORE_THRESHOLD = int(
-    os.getenv("QUOTA_SCORE_THRESHOLD", "2")
+    os.getenv("QUOTA_SCORE_THRESHOLD", "3")
 )  # Phase 2: Quota Filler
 SPREAD_LIMIT_THB = int(
     os.getenv("SPREAD_LIMIT_THB", "125")
@@ -1364,10 +1364,10 @@ def generate_htf_state(htf: dict) -> str:
 
     lines = [f"# 0. HIGHER TIMEFRAME BIAS (Directional Filter) {bias_emoji} {bias}"]
     lines.append(
-        "ถ้า HTF Bias = BEARISH → ห้าม BUY ยกเว้น score ≥ +5 หรืออยู่ใน EMERGENCY mode"
+        "ถ้า HTF Bias = BEARISH → ห้าม BUY ยกเว้น score ≥ +7 หรืออยู่ใน EMERGENCY mode"
     )
     lines.append(
-        "ถ้า HTF Bias = BULLISH → ห้าม SELL ยกเว้น score ≤ -4 หรืออยู่ใน EMERGENCY mode"
+        "ถ้า HTF Bias = BULLISH → ห้าม SELL ยกเว้น score ≤ -6 หรืออยู่ใน EMERGENCY mode"
     )
     lines.append("")
 
@@ -1823,7 +1823,7 @@ Alpha phase ต้องการ score ≥+4 (หรือ ≤-4) — ต้อ
 ## STEP 1 — HTF Bias Filter
 - HTF Bias คืออะไร? (BULLISH / BEARISH / NEUTRAL)
 - ถ้า BEARISH: ห้าม BUY ยกเว้น score ≥ +7 → action ที่เป็นไปได้คือ SELL หรือ HOLD
-- ถ้า BULLISH: ห้าม SELL ยกเว้น score ≤ -4 → action ที่เป็นไปได้คือ BUY หรือ HOLD
+- ถ้า BULLISH: ห้าม SELL ยกเว้น score ≤ -6 → action ที่เป็นไปได้คือ BUY หรือ HOLD
 
 ## STEP 2 — คำนวณ Score ทีละกลุ่ม
 คำนวณแต่ละกลุ่มแล้วบวกรวม:
@@ -1859,7 +1859,7 @@ class LLMValidationError(Exception):
     pass
 
 
-def _derive_signal_score(row, macro: dict = None, news_score: int = 0) -> int:
+def _derive_signal_score(row, macro: dict = None, news_score: int = 0, htf_bias: str = "NEUTRAL") -> int:
     """
     คำนวณ score จาก indicator + macro + news เพื่อ cross-check กับ LLM
     Range: -14 ถึง +14
@@ -1868,6 +1868,7 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0) -> int:
       EMA14>30:         ±2
       MACDhist>0:       ±2
       RSI extreme:      ±3 (< 30 หรือ > 70) ← primary signal
+                        ±1 ถ้า HTF BEARISH (oversold ในขาลงไม่ใช่ reversal จริง)
       RSI moderate:     ±1 (< 40 หรือ > 60)
       BB band touch:    ±1 (ราคาชน lower/upper band)
 
@@ -1887,11 +1888,12 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0) -> int:
     score += 2 if float(row["MACD_Histogram"]) > 0 else -2
 
     # Tech — RSI mean reversion (extreme zones ±3, mild zones ±1)
+    # HTF BEARISH: RSI oversold ลด weight เป็น +1 เพราะในขาลงแรงๆ RSI ค้างต่ำได้นาน
     rsi = float(row["RSI"])
     if rsi > 70:
         score -= 3  # overbought extreme → strong SELL signal
     elif rsi < 30:
-        score += 3  # oversold extreme  → strong BUY signal
+        score += 1 if htf_bias == "BEARISH" else 3
     elif rsi > 60:
         score -= 1
     elif rsi < 40:
@@ -1952,6 +1954,7 @@ def validate_llm_decision(
     total_gold: float = 0.0,  # น้ำหนักทองที่ถืออยู่ — ใช้ enforce position stacking rule
     score_threshold: int = 2,  # ขั้นต่ำของ derived score ที่อนุญาตให้ BUY/SELL
     news_score: int = 0,  # net sentiment score จาก fetch_news_with_sentiment()
+    htf_bias: str = "NEUTRAL",  # HTF bias สำหรับ RSI weight adjustment
 ) -> dict:
     errors, warnings = [], []
 
@@ -2112,7 +2115,7 @@ def validate_llm_decision(
             warnings.append(f"ราคาอยู่ใกล้ Fibonacci 61.8% support ({fibo_618:.2f})")
 
     # Cross-check with derived score + enforce score_threshold
-    derived = _derive_signal_score(row, macro, news_score)
+    derived = _derive_signal_score(row, macro, news_score, htf_bias)
     derived_action = _score_to_action(derived)
     if action == "BUY" and derived < score_threshold and not is_emergency:
         errors.append(
@@ -2490,6 +2493,7 @@ def call_llm_with_retry(
     total_gold: float = 0.0,
     score_threshold: int = 2,
     news_score: int = 0,
+    htf_bias: str = "NEUTRAL",
 ) -> dict:
     """ยิง Gemini พร้อม exponential backoff และ fallback model
     Phase 1: Pro → Pro → Flash (LLM_MAX_RETRIES ครั้ง)
@@ -2512,6 +2516,7 @@ def call_llm_with_retry(
             total_gold=total_gold,
             score_threshold=score_threshold,
             news_score=news_score,
+            htf_bias=htf_bias,
         )
 
     # --- Phase 1: Pro → Pro → Flash ---
@@ -3724,15 +3729,18 @@ def run_agent() -> dict:
     # Higher Timeframe Bias — ดึงแบบ best-effort (ไม่ block ถ้า fail)
     # Emergency run: ใช้ stale cache แทนการยิง API ใหม่ (ประหยัด 6 calls)
     htf_state = "# 0. HIGHER TIMEFRAME BIAS\nN/A — ไม่สามารถดึงข้อมูลได้"  # default ก่อน try
+    _htf_bias = "NEUTRAL"  # safe default ใช้ใน scoring และ sizing
     if is_emergency and _htf_cache["data"] is not None:
         print("[5a]  HTF bias — using stale cache (emergency mode, skip 6 API calls)")
         htf_state = generate_htf_state(_htf_cache["data"])
+        _htf_bias = _htf_cache["data"].get("bias", "NEUTRAL")
     else:
         print("[5a]  Fetching HTF bias (4h / 1d)...")
         try:
             htf = fetch_htf_bias()
             htf_state = generate_htf_state(htf)
-            print(f"[HTF] Bias = {htf.get('bias', 'N/A')}")
+            _htf_bias = htf.get("bias", "NEUTRAL")
+            print(f"[HTF] Bias = {_htf_bias}")
         except Exception as e:
             print(f"[WARN] HTF bias failed: {e}")
 
@@ -3885,6 +3893,7 @@ def run_agent() -> dict:
         total_gold=portfolio.get("total_gold", 0.0),
         score_threshold=_base_thresh,
         news_score=news.get("sentiment_score", 0) if news else 0,
+        htf_bias=_htf_bias,
     )
 
     # --- Emergency HOLD override: quota ไม่ครบ + LLM ยัง HOLD → บังคับ BUY/SELL ---
@@ -3903,7 +3912,7 @@ def run_agent() -> dict:
     ):
         _forced = "SELL" if _total_gold > 1e-6 else "BUY"
         _derived_score = _derive_signal_score(
-            row, macro, news.get("sentiment_score", 0) if news else 0
+            row, macro, news.get("sentiment_score", 0) if news else 0, _htf_bias
         )
         _position_age = get_open_position_age()
         _fresh_position = _total_gold > 1e-6 and _position_age < EMERGENCY_MINUTES
@@ -4036,6 +4045,12 @@ def run_agent() -> dict:
                 _atr_trade_amount = MIN_TRADE_AMOUNT_THB
                 print(
                     f"[SIZING] Emergency mode — cap trade amount = {MIN_TRADE_AMOUNT_THB:,} THB"
+                )
+            # --- HTF BEARISH BUY → cap ที่ minimum (ลด exposure สวน trend ใหญ่) ---
+            elif _action == "BUY" and _htf_bias == "BEARISH":
+                _atr_trade_amount = MIN_TRADE_AMOUNT_THB
+                print(
+                    f"[SIZING] HTF BEARISH BUY → cap trade amount = {MIN_TRADE_AMOUNT_THB:,} THB"
                 )
             decision["trade_amount_thb"] = _atr_trade_amount
             print(
