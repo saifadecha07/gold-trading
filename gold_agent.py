@@ -1887,13 +1887,21 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0, htf_bias:
     score += 2 if float(row["EMA_14"]) > float(row["EMA_30"]) else -2
     score += 2 if float(row["MACD_Histogram"]) > 0 else -2
 
-    # Tech — RSI mean reversion (extreme zones ±3, mild zones ±1)
-    # HTF BEARISH: RSI oversold ลด weight เป็น +1 เพราะในขาลงแรงๆ RSI ค้างต่ำได้นาน
+    # Tech — RSI (trend-aware: แยก overbought/oversold จริง vs momentum)
+    # EMA trend ใช้แยกว่า RSI extreme เป็น "reversal signal" หรือ "momentum ต่อเนื่อง"
     rsi = float(row["RSI"])
+    _ema_trend_up = float(row["EMA_14"]) > float(row["EMA_30"])
     if rsi > 70:
-        score -= 3  # overbought extreme → strong SELL signal
+        # EMA ขึ้น = momentum แรง (RSI สูงเพราะราคาวิ่ง ไม่ใช่ overbought reversal)
+        # EMA ลง = overbought จริง ราคาสูงเกินพื้นฐาน
+        score -= 1 if _ema_trend_up else 3
     elif rsi < 30:
-        score += 1 if htf_bias == "BEARISH" else 3
+        # HTF BEARISH: oversold ในขาลงแรงๆ = momentum ต่อ ไม่ใช่ reversal
+        # EMA ลง = momentum ลงต่อ ลด weight
+        if htf_bias == "BEARISH" or not _ema_trend_up:
+            score += 1
+        else:
+            score += 3  # oversold + uptrend = bounce แรง
     elif rsi > 60:
         score -= 1
     elif rsi < 40:
