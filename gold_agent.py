@@ -1935,10 +1935,10 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0, htf_bias:
     return score
 
 
-def _score_to_action(score: int) -> str:
-    if score >= 2:
+def _score_to_action(score: int, threshold: int = 2) -> str:
+    if score >= threshold:
         return "BUY"
-    if score <= -2:
+    if score <= -threshold:
         return "SELL"
     return "HOLD"
 
@@ -3884,7 +3884,7 @@ def run_agent() -> dict:
     # Pre-compute signal ก่อน LLM — Python เป็นคนตัดสิน LLM แค่ Veto/Confirm
     _news_score = news.get("sentiment_score", 0) if news else 0
     _derived_score = _derive_signal_score(row, macro, _news_score, _htf_bias)
-    _python_signal = _score_to_action(_derived_score)
+    _python_signal = _score_to_action(_derived_score, _base_thresh)
     _regime = _detect_market_regime(row)
     print(f"[PRE-COMPUTE] score={_derived_score:+d} signal={_python_signal} regime={_regime} htf={_htf_bias}")
 
