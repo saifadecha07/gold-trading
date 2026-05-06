@@ -1769,43 +1769,41 @@ def create_master_prompt(
     portfolio_state="",
     session_state="",
     htf_state="",
+    derived_score=0,
+    python_signal="HOLD",
+    regime="UNKNOWN",
+    htf_bias="NEUTRAL",
+    score_threshold=3,
 ):
-    return f"""Thai gold trading AI. Data-driven, capital-preserving. Use provided data only. BUY/SELL requires score ≥ 3 (Quota) or ≥ 5 (Alpha).
+    abs_score = abs(derived_score)
+    strength = (
+        "VERY STRONG" if abs_score >= 7
+        else "STRONG" if abs_score >= 5
+        else "MODERATE" if abs_score >= 3
+        else "WEAK"
+    )
+    passed = (
+        (python_signal == "BUY" and derived_score >= score_threshold)
+        or (python_signal == "SELL" and derived_score <= -score_threshold)
+        or python_signal == "HOLD"
+    )
+    threshold_status = "✅ ผ่าน threshold" if passed else "❌ ต่ำกว่า threshold"
 
-# SCORING (-14 to +14)
-## Tech (-8 to +8)
-EMA14>EMA30:+2/EMA14<EMA30:-2 | MACDhist>0:+2/MACDhist<0:-2
-RSI>70: -1 ถ้า EMA14>EMA30 (momentum ต่อ), -3 ถ้า EMA14<EMA30 (overbought จริง)
-RSI<30: +3 ถ้า EMA14>EMA30 AND HTF ไม่ใช่ BEARISH (bounce แรง), +1 ถ้า HTF BEARISH หรือ EMA14<EMA30 (oversold ในขาลง)
-RSI>60:-1 | RSI<40:+1  ← moderate (ใช้เมื่อ RSI ไม่ถึง extreme ≥70 หรือ ≤30)
-BB touch (regime-aware):
-  TRENDING → BB_Lower:+1 | BB_Upper:-1  (momentum ต่อ ไม่ใช่ reversal)
-  RANGING  → BB_Lower:+2 | BB_Upper:-2  (reversal signal แรง)
+    return f"""Thai gold trading AI — Risk Validator. Python คำนวณ signal แล้ว บทบาทของคุณคือ Veto หรือ Confirm เท่านั้น
 
-## Macro (-3 to +3)
-DXY_ROC<0:+1/>0:-1  ← ลด weight เป็น ±1 (gold ขึ้นจาก safe-haven ได้แม้ DXY นิ่ง)
-USDTHB_ROC>0:+1/<0:-1 | VIX>20:+1/<15:-1
+# SYSTEM PRE-COMPUTATION (Python คำนวณแล้ว — ถูกต้อง 100%)
+Score    : {derived_score:+d} ({strength})
+HTF Bias : {htf_bias}
+Regime   : {regime}
+Signal   : {python_signal}  {threshold_status}
 
-## News/Catalyst (-3 to +3)
-News Bullish:+1/Bearish:-1 | Major catalyst(Fed/CPI/NFP/war) Bullish:+1/Bearish:-1 | Very major event(war/crash/Fed surprise):+1/-1 extra
-
-score≥+3=BUY, ≤-3=SELL, else=HOLD  ← Quota phase threshold
-Alpha phase ต้องการ score ≥+4 (หรือ ≤-4) — ต้องมี confluence จากหลายกลุ่มสัญญาณ
-
-**Spread Override**: Spread>1.5×AvgSpread → note slippage risk.
-**Fibonacci Override**: Price at Fibo resistance ±0.5% → -1 for BUY; at support → +1 for SELL.
-**Market Regime** (ดูจาก Regime= ใน TECHNICAL STATE):
-  TRENDING → ให้น้ำหนัก EMA+MACD มากกว่า RSI | อย่า counter-trend ด้วย RSI oversold เพียงอย่างเดียว
-  RANGING  → ให้น้ำหนัก RSI+BB มากกว่า EMA | EMA crossover ใน range มักเป็น false signal
-             ⚠️ RANGING ต้องการ score ≥ +4 (หรือ ≤ -4) จึงจะ BUY/SELL ได้ — threshold สูงกว่าปกติ
-
-**Consecutive SL Guard**: ถ้าโดน SL ติดกัน ≥2 ครั้งใน session เดียวกัน → ระบบขึ้น threshold เป็น score ≥ +5 (หรือ ≤ -5) — reset เมื่อชนะ 1 ครั้ง หรือ session ใหม่เริ่ม
-**WINDOW**: Optimal execution 19:00–01:59 Thai Time (US session, crosses midnight).
+⚠️  ถ้า Python Signal = HOLD → ต้องส่ง HOLD เสมอ ห้าม upgrade เป็น BUY/SELL
+✅  อนุญาต Veto: ถ้าเห็นความเสี่ยงซ่อนอยู่ → เปลี่ยน BUY/SELL เป็น HOLD พร้อมระบุเหตุผล
 
 # POSITION SIZING (บังคับใช้เสมอ)
 - ขั้นต่ำ: {MIN_TRADE_AMOUNT_THB:,} บาท | buffer: {CASH_BUFFER_THB:,} บาท | available = cash_balance - {CASH_BUFFER_THB:,}
-- ถ้า available < {MIN_TRADE_AMOUNT_THB:,} บาท → action = HOLD | SL/TP: ระบบ override อัตโนมัติ
-- ห้าม BUY ซ้อน (total_gold > 0) ยกเว้น confidence ≥ 0.8
+- ถ้า available < {MIN_TRADE_AMOUNT_THB:,} บาท → action = HOLD
+- ห้าม BUY ซ้อน (total_gold > 0)
 
 {htf_state}
 
@@ -1822,38 +1820,23 @@ Alpha phase ต้องการ score ≥+4 (หรือ ≤-4) — ต้อ
 {session_state}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# REASONING CHAIN — ทำตามลำดับนี้ก่อนตัดสินใจ
+# VALIDATION CHAIN
 
-## STEP 1 — HTF Bias Filter
-- HTF Bias คืออะไร? (BULLISH / BEARISH / NEUTRAL)
-- ถ้า BEARISH: ห้าม BUY ยกเว้น score ≥ +5 → action ที่เป็นไปได้คือ SELL หรือ HOLD
-- ถ้า BULLISH: ห้าม SELL ยกเว้น score ≤ -4 → action ที่เป็นไปได้คือ BUY หรือ HOLD
-
-## STEP 2 — คำนวณ Score ทีละกลุ่ม
-คำนวณแต่ละกลุ่มแล้วบวกรวม:
-- Tech: EMA(_) + MACD(_) + RSI(_) + BB(_) = ?
-- Macro: DXY_ROC(_) + USDTHB_ROC(_) + VIX(_) = ?
-- News: sentiment(_) + catalyst(_) = ?
-- TOTAL = Tech + Macro + News = ?
-
-## STEP 3 — Regime & Threshold Check
-- Regime = TRENDING หรือ RANGING?
-- Score threshold ที่ใช้จริงในตอนนี้คือเท่าไร? (ดูจาก SESSION CONTEXT — ScoreGate)
-- Score ผ่าน threshold มั้ย? → ถ้าไม่ผ่าน = HOLD
-
-## STEP 4 — Session & Risk Check
+## STEP 1 — Session & Risk Check
 - อยู่ใน phase อะไร? quota ครบยัง? emergency?
-- มี open position อยู่มั้ย? ถ้ามี → ห้าม BUY ซ้อน (ยกเว้น confidence ≥ 0.8)
+- มี open position อยู่มั้ย? ถ้ามี → ห้าม BUY ซ้อน
 - มี PRE-CLOSE alert มั้ย? → ถ้ามีและกำลังกำไร พิจารณา SELL
 
-## STEP 5 — Final Decision
-- สรุป action ที่สมเหตุสมผลที่สุด
-- ระบุ confidence (0.1–1.0) ตามความแน่ใจของ confluence
-- เขียน reasoning สั้น ≤3 ประโยค: (1) score breakdown, (2) เหตุผลหลัก, (3) ความเสี่ยง
+## STEP 2 — News & Context Veto
+- มีข่าวลบแรงที่ขัดกับ Python signal มั้ย? (Fed surprise / war / crash)
+- Spread > 1.5×AvgSpread มั้ย? → slippage เสี่ยง → Veto
+- Fibonacci resistance ใกล้ราคา ±0.5% มั้ย? → Veto BUY
+- ถ้าไม่มีความเสี่ยงชัดเจน → ยืนยัน {python_signal}
+- ถ้ามีความเสี่ยง → Veto เป็น HOLD พร้อมระบุเหตุผล 1 ประโยค
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Return ONLY valid JSON, no markdown, no explanation outside JSON:
-{{"action":"BUY"|"SELL"|"HOLD","trade_amount_thb":<number>,"stop_loss_price":<number>,"take_profit_price":<number>,"reasoning":"[S1 HTF:BULLISH/BEARISH] [S2 score: Tech+Macro+News=TOTAL] [S3 regime:TRENDING/RANGING threshold:N] [S4 session/risk] [S5 decision reason]","confidence_score":<0.1-1.0>}}""".strip()
+{{"action":"BUY"|"SELL"|"HOLD","trade_amount_thb":<number>,"stop_loss_price":<number>,"take_profit_price":<number>,"reasoning":"[S4 session/risk check] [S5 veto/confirm: reason]","confidence_score":<0.1-1.0>}}""".strip()
 
 
 # ==========================================
@@ -1972,6 +1955,7 @@ def validate_llm_decision(
     score_threshold: int = 2,  # ขั้นต่ำของ derived score ที่อนุญาตให้ BUY/SELL
     news_score: int = 0,  # net sentiment score จาก fetch_news_with_sentiment()
     htf_bias: str = "NEUTRAL",  # HTF bias สำหรับ RSI weight adjustment
+    python_signal: str = "HOLD",  # pre-computed signal จาก Python — LLM ห้าม upgrade
 ) -> dict:
     errors, warnings = [], []
 
@@ -2130,6 +2114,12 @@ def validate_llm_decision(
     if action == "SELL" and fibo_618 > 0:
         if abs(current_price - fibo_618) / fibo_618 < 0.005:
             warnings.append(f"ราคาอยู่ใกล้ Fibonacci 61.8% support ({fibo_618:.2f})")
+
+    # Veto gate: LLM ห้าม upgrade signal จาก HOLD → BUY/SELL
+    if python_signal == "HOLD" and action != "HOLD" and not is_emergency:
+        errors.append(
+            f"Veto violation: Python signal=HOLD แต่ LLM ส่ง {action} — ห้าม upgrade signal"
+        )
 
     # Cross-check with derived score + enforce score_threshold
     derived = _derive_signal_score(row, macro, news_score, htf_bias)
@@ -2511,6 +2501,7 @@ def call_llm_with_retry(
     score_threshold: int = 2,
     news_score: int = 0,
     htf_bias: str = "NEUTRAL",
+    python_signal: str = "HOLD",
 ) -> dict:
     """ยิง Gemini พร้อม exponential backoff และ fallback model
     Phase 1: Pro → Pro → Flash (LLM_MAX_RETRIES ครั้ง)
@@ -2534,6 +2525,7 @@ def call_llm_with_retry(
             score_threshold=score_threshold,
             news_score=news_score,
             htf_bias=htf_bias,
+            python_signal=python_signal,
         )
 
     # --- Phase 1: Pro → Pro → Flash ---
@@ -3889,6 +3881,13 @@ def run_agent() -> dict:
     if _pre_close_context:
         session_state += _pre_close_context
 
+    # Pre-compute signal ก่อน LLM — Python เป็นคนตัดสิน LLM แค่ Veto/Confirm
+    _news_score = news.get("sentiment_score", 0) if news else 0
+    _derived_score = _derive_signal_score(row, macro, _news_score, _htf_bias)
+    _python_signal = _score_to_action(_derived_score)
+    _regime = _detect_market_regime(row)
+    print(f"[PRE-COMPUTE] score={_derived_score:+d} signal={_python_signal} regime={_regime} htf={_htf_bias}")
+
     prompt = create_master_prompt(
         tech_state,
         macro_state,
@@ -3897,6 +3896,11 @@ def run_agent() -> dict:
         portfolio_state,
         session_state,
         htf_state,
+        derived_score=_derived_score,
+        python_signal=_python_signal,
+        regime=_regime,
+        htf_bias=_htf_bias,
+        score_threshold=_base_thresh,
     )
 
     decision = call_llm_with_retry(
@@ -3909,9 +3913,19 @@ def run_agent() -> dict:
         is_emergency=is_emergency,
         total_gold=portfolio.get("total_gold", 0.0),
         score_threshold=_base_thresh,
-        news_score=news.get("sentiment_score", 0) if news else 0,
+        news_score=_news_score,
         htf_bias=_htf_bias,
+        python_signal=_python_signal,
     )
+
+    # Inject Python-computed S1/S2/S3 prefix เข้า reasoning ให้ครบ format เดิม
+    _prefix = (
+        f"[S1 HTF:{_htf_bias}] "
+        f"[S2 score: {_derived_score:+d} ({_python_signal})] "
+        f"[S3 regime:{_regime} threshold:{_base_thresh}] "
+    )
+    if "reasoning" in decision:
+        decision["reasoning"] = _prefix + decision["reasoning"]
 
     # --- Emergency HOLD override: quota ไม่ครบ + LLM ยัง HOLD → บังคับ BUY/SELL ---
     # Soft emergency (30-15 นาที): force เฉพาะ score ≥ EMERGENCY_MIN_SCORE
@@ -3928,9 +3942,7 @@ def run_agent() -> dict:
         and (_is_soft_emergency or _is_hard_emergency or _is_final_emergency)
     ):
         _forced = "SELL" if _total_gold > 1e-6 else "BUY"
-        _derived_score = _derive_signal_score(
-            row, macro, news.get("sentiment_score", 0) if news else 0, _htf_bias
-        )
+        # _derived_score คำนวณแล้วก่อน LLM — ใช้ค่าเดิมไม่ต้องคำนวณซ้ำ
         _position_age = get_open_position_age()
         _fresh_position = _total_gold > 1e-6 and _position_age < EMERGENCY_MINUTES
 
