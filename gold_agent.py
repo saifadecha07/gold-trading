@@ -1364,10 +1364,10 @@ def generate_htf_state(htf: dict) -> str:
 
     lines = [f"# 0. HIGHER TIMEFRAME BIAS (Directional Filter) {bias_emoji} {bias}"]
     lines.append(
-        "ถ้า HTF Bias = BEARISH → ห้าม BUY ยกเว้น score ≥ +7 หรืออยู่ใน EMERGENCY mode"
+        "ถ้า HTF Bias = BEARISH → ห้าม BUY ยกเว้น score ≥ +5 หรืออยู่ใน EMERGENCY mode"
     )
     lines.append(
-        "ถ้า HTF Bias = BULLISH → ห้าม SELL ยกเว้น score ≤ -6 หรืออยู่ใน EMERGENCY mode"
+        "ถ้า HTF Bias = BULLISH → ห้าม SELL ยกเว้น score ≤ -4 หรืออยู่ใน EMERGENCY mode"
     )
     lines.append("")
 
@@ -1822,8 +1822,8 @@ Alpha phase ต้องการ score ≥+4 (หรือ ≤-4) — ต้อ
 
 ## STEP 1 — HTF Bias Filter
 - HTF Bias คืออะไร? (BULLISH / BEARISH / NEUTRAL)
-- ถ้า BEARISH: ห้าม BUY ยกเว้น score ≥ +7 → action ที่เป็นไปได้คือ SELL หรือ HOLD
-- ถ้า BULLISH: ห้าม SELL ยกเว้น score ≤ -6 → action ที่เป็นไปได้คือ BUY หรือ HOLD
+- ถ้า BEARISH: ห้าม BUY ยกเว้น score ≥ +5 → action ที่เป็นไปได้คือ SELL หรือ HOLD
+- ถ้า BULLISH: ห้าม SELL ยกเว้น score ≤ -4 → action ที่เป็นไปได้คือ BUY หรือ HOLD
 
 ## STEP 2 — คำนวณ Score ทีละกลุ่ม
 คำนวณแต่ละกลุ่มแล้วบวกรวม:
@@ -1917,13 +1917,13 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0, htf_bias:
         elif price >= bb_upper:
             score -= 1  # overbought zone — ห้ามซื้อ
 
-    # Macro — DXY เป็น primary driver ของทอง (inverse correlation แข็งแกร่ง)
+    # Macro — DXY เป็น driver หลักของทอง แต่ไม่ใช่ทุกครั้ง (safe-haven / geopolitics ทำให้ decouple ได้)
     if macro:
         roc_dxy = macro.get("ROC_DXY")
         if isinstance(roc_dxy, (int, float)):
             score += (
-                2 if roc_dxy < 0 else -2
-            )  # DXY ลด → ทองขึ้น (±2, primary driver — ตรงกับ prompt)
+                1 if roc_dxy < 0 else -1
+            )  # DXY ลด → ทองขึ้น (ลดจาก ±2 → ±1 เพราะ correlation ไม่ 100%)
 
         roc_usdthb = macro.get("ROC_USD_THB")
         if isinstance(roc_usdthb, (int, float)):
