@@ -1770,23 +1770,25 @@ def create_master_prompt(
     session_state="",
     htf_state="",
 ):
-    return f"""Thai gold trading AI. Data-driven, capital-preserving. Use provided data only. BUY/SELL requires score ≥ 2.
+    return f"""Thai gold trading AI. Data-driven, capital-preserving. Use provided data only. BUY/SELL requires score ≥ 3 (Quota) or ≥ 5 (Alpha).
 
 # SCORING (-14 to +14)
 ## Tech (-8 to +8)
 EMA14>EMA30:+2/EMA14<EMA30:-2 | MACDhist>0:+2/MACDhist<0:-2
-RSI<30:+3,>70:-3,<40:+1,>60:-1  ← extreme(±3) และ moderate(±1) ใช้ได้แค่อันเดียวต่อครั้ง
+RSI>70: -1 ถ้า EMA14>EMA30 (momentum ต่อ), -3 ถ้า EMA14<EMA30 (overbought จริง)
+RSI<30: +3 ถ้า EMA14>EMA30 AND HTF ไม่ใช่ BEARISH (bounce แรง), +1 ถ้า HTF BEARISH หรือ EMA14<EMA30 (oversold ในขาลง)
+RSI>60:-1 | RSI<40:+1  ← moderate (ใช้เมื่อ RSI ไม่ถึง extreme ≥70 หรือ ≤30)
 BB_Lower touch (price≤BB_Lower):+1 | BB_Upper touch (price≥BB_Upper):-1
 
-## Macro (-4 to +4)
-DXY_ROC<0:+2/>0:-2  ← primary driver (ราคาทองไทย = XAU × USDTHB — DXY คือตัวขับเคลื่อนหลัก)
+## Macro (-3 to +3)
+DXY_ROC<0:+1/>0:-1  ← ลด weight เป็น ±1 (gold ขึ้นจาก safe-haven ได้แม้ DXY นิ่ง)
 USDTHB_ROC>0:+1/<0:-1 | VIX>20:+1/<15:-1
 
 ## News/Catalyst (-2 to +2)
 News Bullish:+1/Bearish:-1 | Major catalyst(Fed/CPI/NFP/war) Bullish:+1/Bearish:-1
 
-score≥+2=BUY, ≤-2=SELL, else=HOLD
-Alpha phase ต้องการ score ≥+4 (หรือ ≤-4) — ต้องมี confluence จากหลายกลุ่มสัญญาณ
+score≥+3=BUY, ≤-3=SELL, else=HOLD  ← Quota phase threshold
+Alpha phase ต้องการ score ≥+5 (หรือ ≤-5) — ต้องมี confluence จากหลายกลุ่มสัญญาณ
 
 **Spread Override**: Spread>1.5×AvgSpread → note slippage risk.
 **Fibonacci Override**: Price at Fibo resistance ±0.5% → -1 for BUY; at support → +1 for SELL.
@@ -1872,8 +1874,8 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0, htf_bias:
       RSI moderate:     ±1 (< 40 หรือ > 60)
       BB band touch:    ±1 (ราคาชน lower/upper band)
 
-    Macro (-4 ถึง +4):
-      DXY_ROC:          ±2  (primary driver — ตรงกับ prompt scoring)
+    Macro (-3 ถึง +3):
+      DXY_ROC:          ±1  (ลดจาก ±2 — gold decouple จาก DXY ได้ใน safe-haven/geopolitics)
       USDTHB_ROC:       ±1
       VIX:              ±1
 
