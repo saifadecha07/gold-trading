@@ -101,7 +101,7 @@ QUOTA_MIN_TRADES = int(
     os.getenv("QUOTA_MIN_TRADES", "2")
 )  # จำนวนเทรดขั้นต่ำต่อ session (BUY หรือ SELL แต่ละครั้ง = 1 เทรด)
 ALPHA_SCORE_THRESHOLD = int(
-    os.getenv("ALPHA_SCORE_THRESHOLD", "5")
+    os.getenv("ALPHA_SCORE_THRESHOLD", "4")
 )  # Phase 1: Alpha Hunter — ต้องการ confluence ที่แข็งแกร่ง
 QUOTA_SCORE_THRESHOLD = int(
     os.getenv("QUOTA_SCORE_THRESHOLD", "3")
@@ -1778,17 +1778,19 @@ EMA14>EMA30:+2/EMA14<EMA30:-2 | MACDhist>0:+2/MACDhist<0:-2
 RSI>70: -1 ถ้า EMA14>EMA30 (momentum ต่อ), -3 ถ้า EMA14<EMA30 (overbought จริง)
 RSI<30: +3 ถ้า EMA14>EMA30 AND HTF ไม่ใช่ BEARISH (bounce แรง), +1 ถ้า HTF BEARISH หรือ EMA14<EMA30 (oversold ในขาลง)
 RSI>60:-1 | RSI<40:+1  ← moderate (ใช้เมื่อ RSI ไม่ถึง extreme ≥70 หรือ ≤30)
-BB_Lower touch (price≤BB_Lower):+1 | BB_Upper touch (price≥BB_Upper):-1
+BB touch (regime-aware):
+  TRENDING → BB_Lower:+1 | BB_Upper:-1  (momentum ต่อ ไม่ใช่ reversal)
+  RANGING  → BB_Lower:+2 | BB_Upper:-2  (reversal signal แรง)
 
 ## Macro (-3 to +3)
 DXY_ROC<0:+1/>0:-1  ← ลด weight เป็น ±1 (gold ขึ้นจาก safe-haven ได้แม้ DXY นิ่ง)
 USDTHB_ROC>0:+1/<0:-1 | VIX>20:+1/<15:-1
 
-## News/Catalyst (-2 to +2)
-News Bullish:+1/Bearish:-1 | Major catalyst(Fed/CPI/NFP/war) Bullish:+1/Bearish:-1
+## News/Catalyst (-3 to +3)
+News Bullish:+1/Bearish:-1 | Major catalyst(Fed/CPI/NFP/war) Bullish:+1/Bearish:-1 | Very major event(war/crash/Fed surprise):+1/-1 extra
 
 score≥+3=BUY, ≤-3=SELL, else=HOLD  ← Quota phase threshold
-Alpha phase ต้องการ score ≥+5 (หรือ ≤-5) — ต้องมี confluence จากหลายกลุ่มสัญญาณ
+Alpha phase ต้องการ score ≥+4 (หรือ ≤-4) — ต้องมี confluence จากหลายกลุ่มสัญญาณ
 
 **Spread Override**: Spread>1.5×AvgSpread → note slippage risk.
 **Fibonacci Override**: Price at Fibo resistance ±0.5% → -1 for BUY; at support → +1 for SELL.
@@ -1866,22 +1868,23 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0, htf_bias:
     คำนวณ score จาก indicator + macro + news เพื่อ cross-check กับ LLM
     Range: -14 ถึง +14
 
-    Tech (-8 ถึง +8):
+    Tech (-10 ถึง +10):
       EMA14>30:         ±2
       MACDhist>0:       ±2
-      RSI extreme:      ±3 (< 30 หรือ > 70) ← primary signal
-                        ±1 ถ้า HTF BEARISH (oversold ในขาลงไม่ใช่ reversal จริง)
-      RSI moderate:     ±1 (< 40 หรือ > 60)
-      BB band touch:    ±1 (ราคาชน lower/upper band)
+      RSI>70 + EMA↑:    -1 (momentum ต่อ) | RSI>70 + EMA↓: -3 (overbought จริง)
+      RSI<30 + EMA↑ + HTF ไม่ Bearish: +3 (bounce แรง)
+      RSI<30 + HTF Bearish หรือ EMA↓:  +1 (oversold ในขาลง)
+      RSI moderate:     ±1 (60-70 หรือ 30-40)
+      BB band touch:    ±1 TRENDING (momentum ต่อ) | ±2 RANGING (reversal)
 
     Macro (-3 ถึง +3):
       DXY_ROC:          ±1  (ลดจาก ±2 — gold decouple จาก DXY ได้ใน safe-haven/geopolitics)
       USDTHB_ROC:       ±1
       VIX:              ±1
 
-    News (-2 ถึง +2):
+    News (-3 ถึง +3):
       news_score: net sentiment score จาก fetch_news_with_sentiment()
-                  clamp ไว้ที่ ±2 เพื่อไม่ให้ข่าวครอบงำสัญญาณ tech/macro
+                  clamp ไว้ที่ ±3 (เพิ่มจาก ±2 — ข่าวใหญ่ Fed/CPI/NFP/war ขับเคลื่อน gold แรง)
     """
     score = 0
 
@@ -1909,15 +1912,19 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0, htf_bias:
     elif rsi < 40:
         score += 1
 
-    # Tech — Bollinger Band position (ราคาอยู่ที่ไหนของ range)
+    # Tech — Bollinger Band position (regime-aware)
+    # TRENDING: ราคาชน band = momentum ต่อ (±1) ไม่ใช่ reversal
+    # RANGING:  ราคาชน band = reversal แรง (±2)
     bb_upper = float(row.get("BB_Upper") or 0)
     bb_lower = float(row.get("BB_Lower") or 0)
     price = float(row.get("Close") or 0)
     if bb_upper > 0 and bb_lower > 0 and price > 0:
+        _regime = _detect_market_regime(row)
+        _bb_weight = 1 if _regime == "TRENDING" else 2
         if price <= bb_lower:
-            score += 1  # oversold zone — BUY zone
+            score += _bb_weight
         elif price >= bb_upper:
-            score -= 1  # overbought zone — ห้ามซื้อ
+            score -= _bb_weight
 
     # Macro — DXY เป็น driver หลักของทอง แต่ไม่ใช่ทุกครั้ง (safe-haven / geopolitics ทำให้ decouple ได้)
     if macro:
@@ -1938,9 +1945,9 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0, htf_bias:
             elif vix < 15:
                 score -= 1  # risk-on → ลด safe-haven demand
 
-    # News/Catalyst — clamp ±2 เพื่อไม่ให้ข่าวครอบงำ tech/macro
+    # News/Catalyst — clamp ±3 ข่าวใหญ่ (Fed/CPI/NFP/war) ขับเคลื่อน gold แรง
     if news_score != 0:
-        score += max(-2, min(2, news_score))
+        score += max(-3, min(3, news_score))
 
     return score
 
