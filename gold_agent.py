@@ -1028,7 +1028,7 @@ def get_current_session(now: datetime = None) -> dict:
     _sv_open = 9 * 60 + 30  # 09:30
     _sv_close = 17 * 60 + 30  # 17:30
 
-    def _build(name, style, s_start, s_end, is_wk):
+    def _build(name, style, s_start, s_end, is_wk, front_loaded=False):
         q_start = s_start
         q_end = s_end
         total_s = (q_end - q_start).total_seconds()
@@ -1037,9 +1037,23 @@ def get_current_session(now: datetime = None) -> dict:
         phase = "alpha" if pct < 0.6 else "quota"
         score_thr = ALPHA_SCORE_THRESHOLD if phase == "alpha" else QUOTA_SCORE_THRESHOLD
         remain = (q_end - now).total_seconds() / 60
-        is_final = remain < FINAL_EMERGENCY_MINUTES
-        is_hard = FINAL_EMERGENCY_MINUTES <= remain < HARD_EMERGENCY_MINUTES
-        is_soft = HARD_EMERGENCY_MINUTES <= remain < EMERGENCY_MINUTES
+        elapsed_min = elapsed_s / 60
+        if front_loaded:
+            # รอ 60 นาทีแรกให้ตลาดตั้งทิศ แล้ว emergency window 30 นาที
+            # ถ้า quota ไม่ครบใน 13:00-13:30 → force เข้า ยังมีเวลาถือ ~4.5 ชั่วโมง
+            FRONT_OFFSET = 60
+            w = elapsed_min - FRONT_OFFSET  # นาทีในช่วง window (ลบ 0 offset)
+            if 0 <= w < EMERGENCY_MINUTES:
+                w_remain = EMERGENCY_MINUTES - w
+                is_final = w_remain < FINAL_EMERGENCY_MINUTES
+                is_hard = FINAL_EMERGENCY_MINUTES <= w_remain < HARD_EMERGENCY_MINUTES
+                is_soft = HARD_EMERGENCY_MINUTES <= w_remain < EMERGENCY_MINUTES
+            else:
+                is_final = is_hard = is_soft = False
+        else:
+            is_final = remain < FINAL_EMERGENCY_MINUTES
+            is_hard = FINAL_EMERGENCY_MINUTES <= remain < HARD_EMERGENCY_MINUTES
+            is_soft = HARD_EMERGENCY_MINUTES <= remain < EMERGENCY_MINUTES
         return {
             "name": name,
             "style": style,
@@ -1052,12 +1066,13 @@ def get_current_session(now: datetime = None) -> dict:
             "phase": phase,
             "score_threshold": score_thr,
             "progress_pct": round(pct * 100, 1),
-            "elapsed_min": round(elapsed_s / 60, 1),
+            "elapsed_min": round(elapsed_min, 1),
             "remaining_min": round(remain, 1),
             "is_emergency": is_soft or is_hard or is_final,
             "is_soft_emergency": is_soft,
             "is_hard_emergency": is_hard,
             "is_final_emergency": is_final,
+            "front_loaded_emergency": front_loaded,
         }
 
     # ── อาทิตย์ ─────────────────────────────────────────────────────────────
@@ -1097,7 +1112,7 @@ def get_current_session(now: datetime = None) -> dict:
     if 12 * 60 <= total_min <= 17 * 60 + 59:  # Europe 12:00-17:59
         ss = now.replace(hour=12, minute=0, second=0, microsecond=0)
         se = now.replace(hour=17, minute=59, second=59, microsecond=999999)
-        return _build("Europe", "Trend Breakout", ss, se, False)
+        return _build("Europe", "Trend Breakout", ss, se, False, front_loaded=True)
 
     if total_min >= 18 * 60:  # US 18:00-23:59 (เริ่มต้น)
         nxt = now + timedelta(days=1)
@@ -1838,10 +1853,12 @@ Signal   : {python_signal}  {threshold_status}
 - RSI>70 ใน TRENDING = momentum ต่อ ไม่ใช่ overbought → ห้าม Veto เพราะ RSI สูง
 - ราคาเหนือ BB_Upper ใน TRENDING = breakout → ห้าม Veto เพราะ price above BB
 
-**Pre-news Blackout (ห้าม Veto นานเกิน):**
-- Fed/NFP/CPI: Veto ได้ไม่เกิน 30 นาทีก่อนข่าว
-- Retail Sales/PMI/อื่นๆ: Veto ได้ไม่เกิน 15 นาทีก่อนข่าว
-- ห้าม Veto 60 นาที — นานเกินไป ทำให้พลาด 2 รอบโดยไม่จำเป็น
+**Pre-news Rules:**
+- 🚫 HIGH-IMPACT (Fed/NFP/CPI/Interest Rate): ห้ามเทรดทุกกรณี รอข่าวผ่านก่อน
+- ⚠️ MEDIUM (Inflation/PMI/Retail Sales/ISM): ประเมินผลกระทบต่อทองก่อน
+  - ถ้าข่าวกระทบทองน้อย (ตามประวัติ) หรือ score แข็งแกร่ง → Confirm ตาม Python signal
+  - ถ้าข่าวมีโอกาส surprise ตลาด → Veto เป็น HOLD พร้อมระบุเหตุผล
+  - PMI/ISM กระทบทองน้อยกว่า Inflation → ยาก Veto ถ้า score ≥ 4
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Return ONLY valid JSON, no markdown, no explanation outside JSON:
@@ -3312,17 +3329,19 @@ def send_telegram_error(error_msg: str):
 # ==========================================
 
 
-def _get_upcoming_major_events(within_minutes: int = NEWS_BLACKOUT_MINUTES) -> list:
+def _get_upcoming_major_events(within_minutes: int = NEWS_BLACKOUT_MINUTES) -> dict:
     """Item 5: ดึง Finnhub economic calendar เช็คว่ามีข่าวสำคัญใน N นาทีข้างหน้ามั้ย
-    แยก HIGH impact (Fed/NFP/CPI) window 30 นาที vs MEDIUM (Retail Sales/PMI) window 15 นาที
-    คืน list ของ event names ที่จะเกิดขึ้น (ว่างถ้าไม่มี)
+    HIGH impact (Fed/NFP/CPI/Interest Rate) → blackout 30 นาที ห้ามเทรด
+    MEDIUM impact (Inflation/PMI/Retail Sales) → ส่ง LLM ประเมินผลกระทบแทน ไม่ block อัตโนมัติ
+    คืน dict {"high": [...], "medium": [...]}
     """
     HIGH_IMPACT = {"fed", "fomc", "cpi", "nfp", "nonfarm", "payroll", "gdp", "pce", "interest rate"}
     MEDIUM_IMPACT = {"inflation", "unemployment", "retail sales", "pmi", "ism", "trade balance"}
 
     HIGH_BLACKOUT_MIN = 30
-    MEDIUM_BLACKOUT_MIN = 15
+    MEDIUM_LOOKAHEAD_MIN = 15
 
+    result = {"high": [], "medium": []}
     try:
         now_t = now_thai()
         from_d = now_t.strftime("%Y-%m-%d")
@@ -3333,9 +3352,8 @@ def _get_upcoming_major_events(within_minutes: int = NEWS_BLACKOUT_MINUTES) -> l
             timeout=8,
         )
         if resp.status_code != 200:
-            return []
+            return result
         events = resp.json().get("economicCalendar", [])
-        upcoming = []
         for ev in events:
             ev_time_str = ev.get("time") or ev.get("date")
             if not ev_time_str:
@@ -3346,18 +3364,19 @@ def _get_upcoming_major_events(within_minutes: int = NEWS_BLACKOUT_MINUTES) -> l
             except Exception:
                 continue
             name = (ev.get("event") or "").lower()
+            ev_label = ev.get("event", "Major Event")
             if any(kw in name for kw in HIGH_IMPACT):
                 cutoff = now_t + timedelta(minutes=HIGH_BLACKOUT_MIN)
                 if now_t <= ev_dt_thai <= cutoff:
-                    upcoming.append(f"{ev.get('event', 'Major Event')} [HIGH-30min]")
+                    result["high"].append(f"{ev_label} [BLACKOUT-30min]")
             elif any(kw in name for kw in MEDIUM_IMPACT):
-                cutoff = now_t + timedelta(minutes=MEDIUM_BLACKOUT_MIN)
+                cutoff = now_t + timedelta(minutes=MEDIUM_LOOKAHEAD_MIN)
                 if now_t <= ev_dt_thai <= cutoff:
-                    upcoming.append(f"{ev.get('event', 'Major Event')} [MEDIUM-15min]")
-        return upcoming
+                    result["medium"].append(f"{ev_label} [ASSESS]")
+        return result
     except Exception as e:
         print(f"[WARN] Economic calendar fetch failed: {e}")
-        return []
+        return result
 
 
 def get_recent_win_rate(n: int = 10) -> float | None:
@@ -3775,8 +3794,12 @@ def run_agent() -> dict:
     macro_state = generate_macro_state(macro)
     news_state = generate_news_state(news)
     _events_upcoming = _get_upcoming_major_events()
-    if _events_upcoming:
-        news_state += f"\n\n⚠️ UPCOMING EVENTS: {', '.join(_events_upcoming)} — Veto ได้แค่ช่วง blackout ที่ระบุ ([HIGH-30min] หรือ [MEDIUM-15min]) เท่านั้น"
+    _high_events = _events_upcoming.get("high", [])
+    _medium_events = _events_upcoming.get("medium", [])
+    if _high_events:
+        news_state += f"\n\n🚫 HIGH-IMPACT BLACKOUT: {', '.join(_high_events)} — ห้ามเทรดทุกกรณี รอข่าวผ่านก่อน"
+    if _medium_events:
+        news_state += f"\n\n⚠️ MEDIUM EVENTS (ประเมินก่อน): {', '.join(_medium_events)} — ไม่ block อัตโนมัติ ให้ประเมินผลกระทบต่อทองก่อนตัดสิน"
     history_state = generate_history_state(fetch_recent_trades(days=3))
     _pnl_summary = fetch_transaction_pnl(days=3)
     if _pnl_summary:
