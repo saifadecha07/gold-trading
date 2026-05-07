@@ -1424,9 +1424,9 @@ def generate_tech_state(row):
     ma_label = "GoldenCross" if row.get("MA_Signal") == 1 else "DeathCross"
     regime = _detect_market_regime(row)
     regime_hint = (
-        "→ ใช้ EMA+MACD นำ (trend following)"
+        "→ EMA+MACD นำ | RSI>70 & BB_Upper = momentum ต่อ (ไม่ใช่ overbought)"
         if regime == "TRENDING"
-        else "→ ใช้ RSI+BB นำ (mean reversion)"
+        else "→ RSI+BB นำ | RSI>70 = overbought จริง, BB_Upper = reversal"
         if regime == "RANGING"
         else ""
     )
@@ -1834,6 +1834,10 @@ Signal   : {python_signal}  {threshold_status}
 - ถ้าไม่มีความเสี่ยงชัดเจน → ยืนยัน {python_signal}
 - ถ้ามีความเสี่ยง → Veto เป็น HOLD พร้อมระบุเหตุผล 1 ประโยค
 
+⚠️ ข้อห้าม Veto เมื่อ Regime=TRENDING:
+- RSI>70 ใน TRENDING = momentum ต่อ ไม่ใช่ overbought → ห้าม Veto เพราะ RSI สูง
+- ราคาเหนือ BB_Upper ใน TRENDING = breakout → ห้าม Veto เพราะ price above BB
+
 **Pre-news Blackout (ห้าม Veto นานเกิน):**
 - Fed/NFP/CPI: Veto ได้ไม่เกิน 30 นาทีก่อนข่าว
 - Retail Sales/PMI/อื่นๆ: Veto ได้ไม่เกิน 15 นาทีก่อนข่าว
@@ -1859,11 +1863,16 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0, htf_bias:
     Tech (-10 ถึง +10):
       EMA14>30:         ±2
       MACDhist>0:       ±2
-      RSI>70 + EMA↑:    -1 (momentum ต่อ) | RSI>70 + EMA↓: -3 (overbought จริง)
+      RSI>70 + TRENDING + EMA↑: 0   (momentum continuation — ไม่หัก)
+      RSI>70 + EMA↑ (non-trend): -1 (momentum แรงแต่ไม่ใช่ TRENDING)
+      RSI>70 + EMA↓:    -3          (overbought จริง)
       RSI<30 + EMA↑ + HTF ไม่ Bearish: +3 (bounce แรง)
       RSI<30 + HTF Bearish หรือ EMA↓:  +1 (oversold ในขาลง)
       RSI moderate:     ±1 (60-70 หรือ 30-40)
-      BB band touch:    ±1 TRENDING (momentum ต่อ) | ±2 RANGING (reversal)
+      BB_Upper + TRENDING: 0   (breakout — ไม่หัก)
+      BB_Upper + RANGING:  -2  (reversal signal)
+      BB_Lower + TRENDING: +1  (support bounce)
+      BB_Lower + RANGING:  +2  (reversal signal)
 
     Macro (-3 ถึง +3):
       DXY_ROC:          ±1  (ลดจาก ±2 — gold decouple จาก DXY ได้ใน safe-haven/geopolitics)
@@ -1880,17 +1889,18 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0, htf_bias:
     score += 2 if float(row["EMA_14"]) > float(row["EMA_30"]) else -2
     score += 2 if float(row["MACD_Histogram"]) > 0 else -2
 
-    # Tech — RSI (trend-aware: แยก overbought/oversold จริง vs momentum)
-    # EMA trend ใช้แยกว่า RSI extreme เป็น "reversal signal" หรือ "momentum ต่อเนื่อง"
+    # Tech — RSI (trend-aware + regime-aware)
     rsi = float(row["RSI"])
     _ema_trend_up = float(row["EMA_14"]) > float(row["EMA_30"])
+    _regime = _detect_market_regime(row)
     if rsi > 70:
-        # EMA ขึ้น = momentum แรง (RSI สูงเพราะราคาวิ่ง ไม่ใช่ overbought reversal)
-        # EMA ลง = overbought จริง ราคาสูงเกินพื้นฐาน
-        score -= 1 if _ema_trend_up else 3
+        if _regime == "TRENDING" and _ema_trend_up:
+            pass  # momentum continuation ใน trend จริง — ไม่หัก
+        elif _ema_trend_up:
+            score -= 1  # momentum แรง แต่ไม่ใช่ TRENDING regime
+        else:
+            score -= 3  # overbought จริง EMA ลง
     elif rsi < 30:
-        # HTF BEARISH: oversold ในขาลงแรงๆ = momentum ต่อ ไม่ใช่ reversal
-        # EMA ลง = momentum ลงต่อ ลด weight
         if htf_bias == "BEARISH" or not _ema_trend_up:
             score += 1
         else:
@@ -1901,18 +1911,21 @@ def _derive_signal_score(row, macro: dict = None, news_score: int = 0, htf_bias:
         score += 1
 
     # Tech — Bollinger Band position (regime-aware)
-    # TRENDING: ราคาชน band = momentum ต่อ (±1) ไม่ใช่ reversal
-    # RANGING:  ราคาชน band = reversal แรง (±2)
+    # TRENDING: BB_Upper touch = breakout/momentum ต่อ ไม่หัก | BB_Lower = support bounce +1
+    # RANGING:  BB touch = reversal แรง ±2
     bb_upper = float(row.get("BB_Upper") or 0)
     bb_lower = float(row.get("BB_Lower") or 0)
     price = float(row.get("Close") or 0)
     if bb_upper > 0 and bb_lower > 0 and price > 0:
-        _regime = _detect_market_regime(row)
-        _bb_weight = 1 if _regime == "TRENDING" else 2
-        if price <= bb_lower:
-            score += _bb_weight
-        elif price >= bb_upper:
-            score -= _bb_weight
+        if _regime == "TRENDING":
+            if price <= bb_lower:
+                score += 1  # support bounce ใน trend
+            # BB_Upper touch ใน TRENDING = momentum breakout ไม่หัก
+        else:  # RANGING
+            if price <= bb_lower:
+                score += 2
+            elif price >= bb_upper:
+                score -= 2
 
     # Macro — DXY เป็น driver หลักของทอง แต่ไม่ใช่ทุกครั้ง (safe-haven / geopolitics ทำให้ decouple ได้)
     if macro:
