@@ -1834,6 +1834,11 @@ Signal   : {python_signal}  {threshold_status}
 - ถ้าไม่มีความเสี่ยงชัดเจน → ยืนยัน {python_signal}
 - ถ้ามีความเสี่ยง → Veto เป็น HOLD พร้อมระบุเหตุผล 1 ประโยค
 
+**Pre-news Blackout (ห้าม Veto นานเกิน):**
+- Fed/NFP/CPI: Veto ได้ไม่เกิน 30 นาทีก่อนข่าว
+- Retail Sales/PMI/อื่นๆ: Veto ได้ไม่เกิน 15 นาทีก่อนข่าว
+- ห้าม Veto 60 นาที — นานเกินไป ทำให้พลาด 2 รอบโดยไม่จำเป็น
+
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Return ONLY valid JSON, no markdown, no explanation outside JSON:
 {{"action":"BUY"|"SELL"|"HOLD","trade_amount_thb":<number>,"stop_loss_price":<number>,"take_profit_price":<number>,"reasoning":"[S4 session/risk check] [S5 veto/confirm: reason]","confidence_score":<0.1-1.0>}}""".strip()
@@ -3296,22 +3301,15 @@ def send_telegram_error(error_msg: str):
 
 def _get_upcoming_major_events(within_minutes: int = NEWS_BLACKOUT_MINUTES) -> list:
     """Item 5: ดึง Finnhub economic calendar เช็คว่ามีข่าวสำคัญใน N นาทีข้างหน้ามั้ย
+    แยก HIGH impact (Fed/NFP/CPI) window 30 นาที vs MEDIUM (Retail Sales/PMI) window 15 นาที
     คืน list ของ event names ที่จะเกิดขึ้น (ว่างถ้าไม่มี)
     """
-    MAJOR_KEYWORDS = {
-        "fed",
-        "fomc",
-        "cpi",
-        "nfp",
-        "nonfarm",
-        "payroll",
-        "gdp",
-        "inflation",
-        "interest rate",
-        "pce",
-        "unemployment",
-        "retail sales",
-    }
+    HIGH_IMPACT = {"fed", "fomc", "cpi", "nfp", "nonfarm", "payroll", "gdp", "pce", "interest rate"}
+    MEDIUM_IMPACT = {"inflation", "unemployment", "retail sales", "pmi", "ism", "trade balance"}
+
+    HIGH_BLACKOUT_MIN = 30
+    MEDIUM_BLACKOUT_MIN = 15
+
     try:
         now_t = now_thai()
         from_d = now_t.strftime("%Y-%m-%d")
@@ -3324,7 +3322,6 @@ def _get_upcoming_major_events(within_minutes: int = NEWS_BLACKOUT_MINUTES) -> l
         if resp.status_code != 200:
             return []
         events = resp.json().get("economicCalendar", [])
-        cutoff = now_t + timedelta(minutes=within_minutes)
         upcoming = []
         for ev in events:
             ev_time_str = ev.get("time") or ev.get("date")
@@ -3335,10 +3332,15 @@ def _get_upcoming_major_events(within_minutes: int = NEWS_BLACKOUT_MINUTES) -> l
                 ev_dt_thai = ev_dt.astimezone(_TZ_THAI).replace(tzinfo=None)
             except Exception:
                 continue
-            if now_t <= ev_dt_thai <= cutoff:
-                name = (ev.get("event") or "").lower()
-                if any(kw in name for kw in MAJOR_KEYWORDS):
-                    upcoming.append(ev.get("event", "Major Event"))
+            name = (ev.get("event") or "").lower()
+            if any(kw in name for kw in HIGH_IMPACT):
+                cutoff = now_t + timedelta(minutes=HIGH_BLACKOUT_MIN)
+                if now_t <= ev_dt_thai <= cutoff:
+                    upcoming.append(f"{ev.get('event', 'Major Event')} [HIGH-30min]")
+            elif any(kw in name for kw in MEDIUM_IMPACT):
+                cutoff = now_t + timedelta(minutes=MEDIUM_BLACKOUT_MIN)
+                if now_t <= ev_dt_thai <= cutoff:
+                    upcoming.append(f"{ev.get('event', 'Major Event')} [MEDIUM-15min]")
         return upcoming
     except Exception as e:
         print(f"[WARN] Economic calendar fetch failed: {e}")
@@ -3759,9 +3761,9 @@ def run_agent() -> dict:
     tech_state = generate_tech_state(row)
     macro_state = generate_macro_state(macro)
     news_state = generate_news_state(news)
-    _events_60m = _get_upcoming_major_events(60)
-    if _events_60m:
-        news_state += f"\n\n⚠️ UPCOMING EVENTS (60 นาที): {', '.join(_events_60m)} — ระวังความผันผวน ควร HOLD หรือใช้ SL แคบ"
+    _events_upcoming = _get_upcoming_major_events()
+    if _events_upcoming:
+        news_state += f"\n\n⚠️ UPCOMING EVENTS: {', '.join(_events_upcoming)} — Veto ได้แค่ช่วง blackout ที่ระบุ ([HIGH-30min] หรือ [MEDIUM-15min]) เท่านั้น"
     history_state = generate_history_state(fetch_recent_trades(days=3))
     _pnl_summary = fetch_transaction_pnl(days=3)
     if _pnl_summary:
