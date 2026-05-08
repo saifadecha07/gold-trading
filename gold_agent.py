@@ -3117,6 +3117,7 @@ def check_tp_sl_alert() -> None:
     _entry_est = (sl + tp) / 2
     _sl_dist = _entry_est - sl
     _tp_dist = tp - _entry_est
+    _prox_session = get_current_session()
 
     # SL side: แจ้งที่ 20%, 50%, 75%
     if _sl_dist > 0 and price > sl:
@@ -3124,15 +3125,24 @@ def check_tp_sl_alert() -> None:
         for _thr, _key, _emoji in [(75, "SL_75", "🚨"), (50, "SL_50", "🔴"), (20, "SL_20", "⚠️")]:
             if _sl_moved_pct >= _thr and _should_alert(_key):
                 _tp_sl_alert_sent[_key] = now_ts
+                _reason = (
+                    f"SL Proximity {_sl_moved_pct:.0f}%: ราคา {price:,.2f} ใกล้ SL {sl:,.2f} THB "
+                    f"(ห่าง {price - sl:,.0f} THB)"
+                )
+                _dec = {
+                    "action": "SELL",
+                    "trade_amount_thb": 0,
+                    "stop_loss_price": sl,
+                    "take_profit_price": tp,
+                    "confidence_score": 0.5,
+                    "reasoning": _reason,
+                }
                 try:
-                    _tg_send(
-                        f"{_emoji} <b>ราคาใกล้ SL {_sl_moved_pct:.0f}%</b>\n"
-                        f"━━━━━━━━━━━━━━━━━━━━\n"
-                        f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
-                        f"📍 Entry est.: <b>{_entry_est:,.2f} THB</b>\n"
-                        f"🛑 SL: <b>{sl:,.2f} THB</b> (ห่าง {price - sl:,.0f} THB)\n"
-                        f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
-                    )
+                    save_trade(_dec)
+                except Exception:
+                    pass
+                try:
+                    send_telegram_notification(_dec, _gold_thb, _prox_session)
                     print(f"[TP/SL] {_emoji} SL proximity {_thr}% alert")
                 except Exception as e:
                     print(f"[TP/SL] Telegram failed: {e}")
@@ -3144,15 +3154,27 @@ def check_tp_sl_alert() -> None:
         for _thr, _key, _emoji in [(90, "TP_90", "🎯"), (75, "TP_75", "📈")]:
             if _tp_moved_pct >= _thr and _should_alert(_key):
                 _tp_sl_alert_sent[_key] = now_ts
+                _reason = (
+                    f"TP Proximity {_tp_moved_pct:.0f}%: ราคา {price:,.2f} ใกล้ TP {tp:,.2f} THB "
+                    f"(ห่าง {tp - price:,.0f} THB)"
+                )
+                _dec = {
+                    "action": "SELL",
+                    "trade_amount_thb": 0,
+                    "stop_loss_price": sl,
+                    "take_profit_price": tp,
+                    "confidence_score": 0.5,
+                    "reasoning": _reason,
+                }
                 try:
-                    _tg_send(
-                        f"{_emoji} <b>ราคาใกล้ TP {_tp_moved_pct:.0f}%</b>\n"
-                        f"━━━━━━━━━━━━━━━━━━━━\n"
-                        f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
-                        f"📍 Entry est.: <b>{_entry_est:,.2f} THB</b>\n"
-                        f"🎯 TP: <b>{tp:,.2f} THB</b> (ห่าง {tp - price:,.0f} THB)\n"
-                        f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
-                    )
+                    save_trade(_dec)
+                except Exception:
+                    pass
+                try:
+                    send_telegram_notification(_dec, _gold_thb, _prox_session)
+                    print(f"[TP/SL] {_emoji} TP proximity {_thr}% alert")
+                except Exception as e:
+                    print(f"[TP/SL] Telegram failed: {e}")
                     print(f"[TP/SL] {_emoji} TP proximity {_thr}% alert")
                 except Exception as e:
                     print(f"[TP/SL] Telegram failed: {e}")
