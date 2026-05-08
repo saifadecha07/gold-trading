@@ -64,7 +64,8 @@ scheduler.add_job(_scheduled_run, "interval", minutes=30, id="signal_agent",
                   next_run_time=datetime.now(timezone.utc) + timedelta(seconds=5))
 def _tp_sl_run():
     agent.check_tp_sl_alert()
-    _market_cache.clear()
+    # ไม่ clear _market_cache ที่นี่ — ข้อมูลใน _last_run_data เปลี่ยนแค่เมื่อ run_agent() รัน
+    # _scheduled_run() จัดการ clear cache หลัง run_agent() สำเร็จแล้ว
 
 scheduler.add_job(_tp_sl_run, "interval", minutes=5, id="tp_sl_monitor",
                   max_instances=1, coalesce=True)
@@ -278,6 +279,12 @@ def _macro_sparklines():
 
 
 # ─── Routes ─────────────────────────────────────────────────────────────────
+
+@app.route("/health")
+def health():
+    """Railway health check — ตอบ 200 เสมอถ้า process ยังอยู่"""
+    return jsonify({"ok": True, "status": "healthy"})
+
 
 @app.route("/")
 def index():

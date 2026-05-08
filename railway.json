@@ -5,6 +5,8 @@
   },
   "deploy": {
     "startCommand": "python app.py",
-    "restartPolicyType": "ON_FAILURE"
+    "restartPolicyType": "ON_FAILURE",
+    "healthcheckPath": "/health",
+    "healthcheckTimeout": 30
   }
 }

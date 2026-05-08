@@ -320,7 +320,17 @@ def _get_db():
         return conn
 
 
-_init_db()
+_init_db_last_err = None
+for _init_attempt in range(5):
+    try:
+        _init_db()
+        break
+    except Exception as _init_exc:
+        _init_db_last_err = _init_exc
+        print(f"[INIT DB] attempt {_init_attempt + 1}/5 failed: {_init_exc} — retry in {2 ** _init_attempt}s")
+        time.sleep(2 ** _init_attempt)
+else:
+    raise RuntimeError(f"DB initialization failed after 5 attempts: {_init_db_last_err}")
 
 
 # ==========================================
@@ -1804,7 +1814,17 @@ def create_master_prompt(
         or (python_signal == "SELL" and derived_score <= -score_threshold)
         or python_signal == "HOLD"
     )
-    threshold_status = "✅ ผ่าน threshold" if passed else "❌ ต่ำกว่า threshold"
+    threshold_status = "PASS" if passed else "BELOW threshold"
+
+    # Pre-compute ก่อน f-string หลัก — Python 3.11 ไม่อนุญาต f"""...""" ซ้อนใน f"""..."""
+    _time_exit_section = (
+        "\n[TIME-EXIT ALERT (จาก mini-check ทุก 5 นาที)]\n"
+        + time_exit_hint + "\n"
+        + "ประเมินว่าควร SELL ปิด position หรือ HOLD ต่อ โดยพิจารณาจาก:\n"
+        + "- ราคาปัจจุบันเทียบ entry / TP / SL\n"
+        + "- แนวโน้มตลาด (technical + macro)\n"
+        + "- ความเสี่ยงที่ยังถือต่อ vs กำไรที่อาจได้\n"
+    ) if time_exit_hint else ""
 
     return f"""Thai gold trading AI — Risk Validator. Python คำนวณ signal แล้ว บทบาทของคุณคือ Veto หรือ Confirm เท่านั้น
 
@@ -1836,17 +1856,9 @@ Signal   : {python_signal}  {threshold_status}
 
 {session_state}
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+===========================================================
 # VALIDATION CHAIN
-{f"""
-⏱️ TIME-EXIT ALERT (จาก mini-check ทุก 5 นาที):
-{time_exit_hint}
-ประเมินว่าควร SELL ปิด position หรือ HOLD ต่อ โดยพิจารณาจาก:
-- ราคาปัจจุบันเทียบ entry / TP / SL
-- แนวโน้มตลาด (technical + macro)
-- ความเสี่ยงที่ยังถือต่อ vs กำไรที่อาจได้
-""" if time_exit_hint else ""}
-## STEP 1 — Session & Risk Check
+{_time_exit_section}## STEP 1 — Session & Risk Check
 - อยู่ใน phase อะไร? quota ครบยัง? emergency?
 - มี open position อยู่มั้ย? ถ้ามี → BUY เพิ่มได้ถ้า cash พอ (≥ {MIN_TRADE_AMOUNT_THB:,} บาท หลังหัก buffer)
 - มี PRE-CLOSE alert มั้ย? → ถ้ามีและกำลังกำไร พิจารณา SELL
@@ -2100,8 +2112,8 @@ def validate_llm_decision(
             errors.append(
                 f"SELL: trade_amount_thb ({trade_amt:,.0f}) ต่ำกว่าขั้นต่ำ ({MIN_TRADE_AMOUNT_THB:,} บาท)"
             )
-        if total_gold > 0 and current_price > 0:
-            _max_sell_value = total_gold * current_price * 1.05  # tolerance 5%
+        if total_gold > 0 and avg_cost > 0:
+            _max_sell_value = total_gold * avg_cost * 1.1  # avg_cost เป็น THB/บาทน้ำหนัก tolerance 10%
             if trade_amt > _max_sell_value:
                 errors.append(
                     f"SELL: trade_amount_thb ({trade_amt:,.0f}) เกินมูลค่าทองที่ถือ ({_max_sell_value:,.0f} บาท)"
@@ -2149,8 +2161,8 @@ def validate_llm_decision(
         if sl_d > 0 and tp_d < sl_d:
             warnings.append(f"R:R ต่ำกว่า 1:1 ({tp_d / sl_d:.2f}) — TP < SL distance")
 
-    # Stop Loss % ของ trade amount — warning เท่านั้น (SL จะถูก override ด้วย ATR)
-    if action in ("BUY", "SELL") and trade_amt > 0 and current_price > 0:
+    # Stop Loss % ของ trade amount — BUY เท่านั้น (SELL ไม่มี SL จริง = sl ถูก clear เป็น 0 แล้ว)
+    if action == "BUY" and trade_amt > 0 and current_price > 0 and sl > 0:
         sl_pct_of_trade = (abs(current_price - sl) / current_price) * trade_amt
         max_sl_loss_thb = trade_amt * 0.05
         if sl_pct_of_trade > max_sl_loss_thb:
