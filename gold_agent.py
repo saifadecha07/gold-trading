@@ -125,23 +125,23 @@ EMERGENCY_MIN_SCORE = int(
     os.getenv("EMERGENCY_MIN_SCORE", "1")
 )  # soft emergency: force เฉพาะ score ≥ 1
 MIN_SL_DISTANCE_THB = int(
-    os.getenv("MIN_SL_DISTANCE_THB", "300")
-)  # ระยะขั้นต่ำของ SL จากราคาซื้อ (บาท) — ปกติ
+    os.getenv("MIN_SL_DISTANCE_THB", "150")
+)  # ระยะขั้นต่ำของ SL จากราคาซื้อ (บาท) — spread แค่ 100 THB จึงลดได้
 MIN_TP_DISTANCE_THB = int(
-    os.getenv("MIN_TP_DISTANCE_THB", "450")
-)  # ระยะขั้นต่ำของ TP จากราคาซื้อ (บาท) — ปกติ
+    os.getenv("MIN_TP_DISTANCE_THB", "200")
+)  # ระยะขั้นต่ำของ TP จากราคาซื้อ (บาท) — เป้ากำไร 1-4 บาท/ไม้
 EMERGENCY_SL_THB = int(
-    os.getenv("EMERGENCY_SL_THB", "350")
-)  # SL สำหรับ hard emergency (30-10 นาที) เพิ่มจาก 250 → 350 ป้องกัน noise
+    os.getenv("EMERGENCY_SL_THB", "150")
+)  # SL สำหรับ soft/hard emergency — ตัดขาดทุนเร็ว ≈ -2 บาท/ไม้
 EMERGENCY_TP_THB = int(
-    os.getenv("EMERGENCY_TP_THB", "525")
-)  # TP สำหรับ hard emergency → R:R 1:1.5
+    os.getenv("EMERGENCY_TP_THB", "200")
+)  # TP สำหรับ soft/hard emergency — backup กรณี breakeven check cooldown ≈ +2.8 บาท/ไม้
 FINAL_SL_THB = int(
-    os.getenv("FINAL_SL_THB", "150")
-)  # SL สำหรับ final emergency (10 นาทีสุดท้าย) เพิ่มจาก 50 → 150
+    os.getenv("FINAL_SL_THB", "100")
+)  # SL สำหรับ final emergency (10 นาทีสุดท้าย) — ตัดเร็วกว่า
 FINAL_TP_THB = int(
-    os.getenv("FINAL_TP_THB", "150")
-)  # TP สำหรับ final emergency (10 นาทีสุดท้าย)
+    os.getenv("FINAL_TP_THB", "100")
+)  # TP สำหรับ final emergency — backup กรณี breakeven check cooldown
 TIME_EXIT_MINUTES = int(
     os.getenv("TIME_EXIT_MINUTES", "150")
 )  # นาทีพื้นฐานที่ถือแล้วควรพิจารณาออก
@@ -2129,6 +2129,9 @@ def validate_llm_decision(
 
     action = str(decision["action"]).upper()
     decision["action"] = action
+    # Force BUY amount to fixed MIN_TRADE_AMOUNT_THB — ไม่ให้ LLM ตัดสินขนาด position
+    if action == "BUY":
+        decision["trade_amount_thb"] = MIN_TRADE_AMOUNT_THB
     trade_amt = float(decision["trade_amount_thb"])
     sl = float(decision["stop_loss_price"])
     tp = float(decision["take_profit_price"])
@@ -3247,6 +3250,43 @@ def check_tp_sl_alert() -> None:
                 f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
             )
             print("[TP/SL] 🛑 SL hit — SELL signal saved + alert sent")
+        except Exception as e:
+            print(f"[TP/SL] Telegram failed: {e}")
+
+    # 4b. Emergency Breakeven — ขาย ณ breakeven/กำไรนิดหน่อย ถ้า session ใกล้จบและราคาถึงทุน
+    _session_be = get_current_session()
+    if (
+        _session_be
+        and _session_be.get("remaining_min", 9999) <= EMERGENCY_MINUTES
+        and _entry_price > 0
+        and price >= _entry_price  # buy price ≥ avg_cost (sell price ที่จ่ายไป) = ไม่ขาดทุน
+        and price < tp             # ป้องกัน double trigger กับ TP block ด้านบน
+        and _should_alert("EMERG_BE")
+    ):
+        _tp_sl_alert_sent["EMERG_BE"] = now_ts
+        _net_thb = round(price - _entry_price, 2)
+        _be_reason = (
+            f"EMERGENCY BREAKEVEN: session เหลือ {_session_be['remaining_min']:.0f} นาที | "
+            f"ราคา {price:,.2f} ≥ avg_cost {_entry_price:,.2f} (+{_net_thb:,.0f} THB/บาทน้ำหนัก) — ขาย ณ breakeven/กำไรเล็กน้อย"
+        )
+        _save_mini_sell(_be_reason, price, sl, tp, portfolio.get("total_gold", 0.0))
+        try:
+            _tg_send(
+                f"💚 <b>EMERGENCY BREAKEVEN — SELL Signal สร้างแล้ว</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⏱️ Session เหลือ: <b>{_session_be['remaining_min']:.0f} นาที</b>\n"
+                f"💰 ราคาปัจจุบัน: <b>{price:,.2f} THB</b>\n"
+                f"💵 ราคาทุน (avg_cost): <b>{_entry_price:,.2f} THB</b>\n"
+                f"✅ กำไรสุทธิ: <b>+{_net_thb:,.0f} THB/บาทน้ำหนัก</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว (ล็อคกำไร)\n"
+                f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
+                f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            print(
+                f"[TP/SL] 💚 EMERGENCY BREAKEVEN — price={price:,.2f} ≥ avg_cost={_entry_price:,.2f} "
+                f"net=+{_net_thb:,.0f} THB/บาทน้ำหนัก — SELL signal saved"
+            )
         except Exception as e:
             print(f"[TP/SL] Telegram failed: {e}")
 
