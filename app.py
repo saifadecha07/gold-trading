@@ -297,6 +297,9 @@ def api_market():
     try:
         data = _get_cached(_market_cache, "30M", 1200, _build_market_snapshot)
         return jsonify({"ok": True, "data": data})
+    except RuntimeError as e:
+        # ข้อมูลยังไม่พร้อม (agent ยังไม่ได้รันครั้งแรก) — 503 ไม่มี trace
+        return jsonify({"ok": False, "loading": True, "error": str(e)}), 503
     except Exception as e:
         tb = traceback.format_exc()
         print(f"[ERROR /api/market] {e}\n{tb}", flush=True)
@@ -356,7 +359,7 @@ def api_news():
     try:
         last = agent._last_run_data
         if not last or "news" not in last:
-            return jsonify({"ok": False, "error": "ยังไม่มีข้อมูลข่าว — รอให้ Agent รันก่อน"}), 503
+            return jsonify({"ok": False, "loading": True, "error": "ยังไม่มีข้อมูลข่าว — รอให้ Agent รันก่อน"}), 503
         news = last["news"]
         return jsonify({"ok": True, "data": {
             "yahoo":   news.get("Yahoo_Gold", []),

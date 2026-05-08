@@ -888,9 +888,12 @@ async function loadMarket() {
     const json = await res.json();
     if (json.ok) {
       applyMarket(json.data);
+    } else if (json.loading || res.status === 503) {
+      // Agent ยังไม่ได้รันครั้งแรก — แสดง loading ไม่ใช่ error
+      console.info("[/api/market] กำลังรอ Agent รันครั้งแรก...");
     } else {
-      console.error("[/api/market ERROR]", json.error);
-      console.error("[/api/market TRACE]", json.trace);
+      console.warn("[/api/market]", json.error);
+      if (json.trace) console.error("[/api/market TRACE]", json.trace);
     }
   } catch(e) {
     console.error("Market fetch error", e);
@@ -1122,9 +1125,12 @@ async function loadLatestDecision() {
       const badge = document.getElementById("recBadge");
       badge.textContent = "HOLD";
       badge.className   = "rec-badge rec-HOLD";
-      document.getElementById("recSub").innerHTML =
-        `<span style="color:#dc2626;">❌ Gemini ตอบไม่สำเร็จ</span>`;
-      recUpdatedEl.textContent = agent_status.error ?? "";
+      const errMsg = agent_status.error ?? "";
+      const isGeminiErr = errMsg.toLowerCase().includes("gemini") || errMsg.toLowerCase().includes("llm");
+      const isDataErr   = errMsg.toLowerCase().includes("twelve data") || errMsg.toLowerCase().includes("rate limit") || errMsg.toLowerCase().includes("api credit");
+      const errLabel = isDataErr ? "❌ ดึงข้อมูลราคาไม่สำเร็จ (API limit)" : isGeminiErr ? "❌ Gemini ตอบไม่สำเร็จ" : "❌ Agent เกิดข้อผิดพลาด";
+      document.getElementById("recSub").innerHTML = `<span style="color:#dc2626;">${errLabel}</span>`;
+      recUpdatedEl.textContent = errMsg.length > 120 ? errMsg.slice(0, 120) + "..." : errMsg;
       return;
     }
     if (agent_status?.state === "success" && !d) {
