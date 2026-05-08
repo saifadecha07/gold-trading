@@ -110,14 +110,14 @@ SPREAD_LIMIT_THB = int(
     os.getenv("SPREAD_LIMIT_THB", "125")
 )  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
 EMERGENCY_MINUTES = int(
-    os.getenv("EMERGENCY_MINUTES", "30")
-)  # นาทีที่เหลือที่จะ trigger soft emergency
+    os.getenv("EMERGENCY_MINUTES", "60")
+)  # นาทีที่เหลือที่จะ trigger soft emergency (เพิ่มจาก 30 → 60)
 HARD_EMERGENCY_MINUTES = int(
-    os.getenv("HARD_EMERGENCY_MINUTES", "15")
-)  # นาทีที่เหลือที่จะ trigger hard emergency (force ทุกกรณี) + tight SL/TP
+    os.getenv("HARD_EMERGENCY_MINUTES", "30")
+)  # นาทีที่เหลือที่จะ trigger hard emergency (เพิ่มจาก 15 → 30)
 FINAL_EMERGENCY_MINUTES = int(
-    os.getenv("FINAL_EMERGENCY_MINUTES", "5")
-)  # นาทีสุดท้าย: force + SL/TP แคบมาก ปิดเร็ว
+    os.getenv("FINAL_EMERGENCY_MINUTES", "10")
+)  # นาทีสุดท้าย: force + SL/TP แคบมาก ปิดเร็ว (เพิ่มจาก 5 → 10)
 EMERGENCY_SCORE_THRESHOLD = int(
     os.getenv("EMERGENCY_SCORE_THRESHOLD", "2")
 )  # threshold ลดลงเมื่อ emergency + ขาด quota
@@ -131,17 +131,17 @@ MIN_TP_DISTANCE_THB = int(
     os.getenv("MIN_TP_DISTANCE_THB", "450")
 )  # ระยะขั้นต่ำของ TP จากราคาซื้อ (บาท) — ปกติ
 EMERGENCY_SL_THB = int(
-    os.getenv("EMERGENCY_SL_THB", "250")
-)  # SL สำหรับ hard emergency (15-5 นาที)
+    os.getenv("EMERGENCY_SL_THB", "350")
+)  # SL สำหรับ hard emergency (30-10 นาที) เพิ่มจาก 250 → 350 ป้องกัน noise
 EMERGENCY_TP_THB = int(
-    os.getenv("EMERGENCY_TP_THB", "375")
-)  # TP สำหรับ hard emergency (15-5 นาที) → R:R 1:1.5
+    os.getenv("EMERGENCY_TP_THB", "525")
+)  # TP สำหรับ hard emergency → R:R 1:1.5
 FINAL_SL_THB = int(
-    os.getenv("FINAL_SL_THB", "50")
-)  # SL สำหรับ final emergency (5 นาทีสุดท้าย) — ปิดเร็ว
+    os.getenv("FINAL_SL_THB", "150")
+)  # SL สำหรับ final emergency (10 นาทีสุดท้าย) เพิ่มจาก 50 → 150
 FINAL_TP_THB = int(
-    os.getenv("FINAL_TP_THB", "50")
-)  # TP สำหรับ final emergency (5 นาทีสุดท้าย) — ปิดเร็ว
+    os.getenv("FINAL_TP_THB", "150")
+)  # TP สำหรับ final emergency (10 นาทีสุดท้าย)
 TIME_EXIT_MINUTES = int(
     os.getenv("TIME_EXIT_MINUTES", "150")
 )  # นาทีพื้นฐานที่ถือแล้วควรพิจารณาออก
@@ -1961,102 +1961,108 @@ class LLMValidationError(Exception):
     pass
 
 
-def _derive_signal_score(row, macro: dict = None, news_score: int = 0, htf_bias: str = "NEUTRAL") -> int:
+def _derive_signal_score(
+    row,
+    macro: dict = None,
+    news_score: int = 0,
+    htf_bias: str = "NEUTRAL",
+    session_name: str = "Europe",
+) -> int:
     """
-    คำนวณ score จาก indicator + macro + news เพื่อ cross-check กับ LLM
-    Range: -14 ถึง +14
+    คำนวณ score จาก indicator + macro + news โดยปรับน้ำหนักตาม session และ HTF bias
 
-    Tech (-10 ถึง +10):
-      EMA14>30:         ±2
-      MACDhist>0:       ±2
-      RSI>70 + TRENDING + EMA↑: 0   (momentum continuation — ไม่หัก)
-      RSI>70 + EMA↑ (non-trend): -1 (momentum แรงแต่ไม่ใช่ TRENDING)
-      RSI>70 + EMA↓:    -3          (overbought จริง)
-      RSI<30 + EMA↑ + HTF ไม่ Bearish: +3 (bounce แรง)
-      RSI<30 + HTF Bearish หรือ EMA↓:  +1 (oversold ในขาลง)
-      RSI moderate:     ±1 (60-70 หรือ 30-40)
-      BB_Upper + TRENDING: 0   (breakout — ไม่หัก)
-      BB_Upper + RANGING:  -2  (reversal signal)
-      BB_Lower + TRENDING: +1  (support bounce)
-      BB_Lower + RANGING:  +2  (reversal signal)
+    Session profiles (rsi_wt / mom_wt / macro_wt):
+      Asia   : RSI weight สูง (mean-revert), momentum weight ต่ำ (ตลาดนิ่ง)
+      Europe : สมดุล
+      US     : RSI weight 0 (ห้ามสวนเทรนด์!), momentum weight สูง (ตลาด trending)
+      Sat/Sun: เหมือน Asia
 
-    Macro (-3 ถึง +3):
-      DXY_ROC:          ±1  (ลดจาก ±2 — gold decouple จาก DXY ได้ใน safe-haven/geopolitics)
-      USDTHB_ROC:       ±1
-      VIX:              ±1
-
-    News (-3 ถึง +3):
-      news_score: net sentiment score จาก fetch_news_with_sentiment()
-                  clamp ไว้ที่ ±3 (เพิ่มจาก ±2 — ข่าวใหญ่ Fed/CPI/NFP/war ขับเคลื่อน gold แรง)
+    HTF bias multiplier (คูณ score สุดท้าย):
+      BULLISH → ×1.2  |  NEUTRAL → ×1.0  |  BEARISH → ×0.8
     """
-    score = 0
+    _SESSION_PROFILES = {
+        "Asia":     {"rsi_wt": 1.5, "mom_wt": 0.6, "macro_wt": 1.0},
+        "Europe":   {"rsi_wt": 1.0, "mom_wt": 1.0, "macro_wt": 1.0},
+        "US":       {"rsi_wt": 0.0, "mom_wt": 1.8, "macro_wt": 1.2},
+        "Saturday": {"rsi_wt": 1.5, "mom_wt": 0.6, "macro_wt": 0.5},
+        "Sunday":   {"rsi_wt": 1.5, "mom_wt": 0.6, "macro_wt": 0.5},
+    }
+    p = _SESSION_PROFILES.get(session_name, {"rsi_wt": 1.0, "mom_wt": 1.0, "macro_wt": 1.0})
 
-    # Tech — trend + momentum
-    score += 2 if float(row["EMA_14"]) > float(row["EMA_30"]) else -2
-    score += 2 if float(row["MACD_Histogram"]) > 0 else -2
-
-    # Tech — RSI (trend-aware + regime-aware)
-    rsi = float(row["RSI"])
+    score = 0.0
     _ema_trend_up = float(row["EMA_14"]) > float(row["EMA_30"])
     _regime = _detect_market_regime(row)
+
+    # --- Momentum (EMA + MACD) × mom_wt ---
+    mom_score = 0.0
+    mom_score += 2.0 if _ema_trend_up else -2.0
+    mom_score += 2.0 if float(row["MACD_Histogram"]) > 0 else -2.0
+    score += mom_score * p["mom_wt"]
+
+    # --- RSI mean-reversion × rsi_wt ---
+    # US session: rsi_wt=0 → RSI ไม่มีผลเลย ป้องกันสวนเทรนด์
+    rsi = float(row["RSI"])
+    rsi_score = 0.0
     if rsi > 70:
         if _regime == "TRENDING" and _ema_trend_up:
-            pass  # momentum continuation ใน trend จริง — ไม่หัก
+            rsi_score = 0.0   # momentum continuation ใน trend — ไม่หัก
         elif _ema_trend_up:
-            score -= 1  # momentum แรง แต่ไม่ใช่ TRENDING regime
+            rsi_score = -1.0  # momentum แรงแต่ไม่ใช่ TRENDING
         else:
-            score -= 3  # overbought จริง EMA ลง
+            rsi_score = -3.0  # overbought จริง EMA ลง
     elif rsi < 30:
         if htf_bias == "BEARISH" or not _ema_trend_up:
-            score += 1
+            rsi_score = 1.0   # oversold แต่ยังขาลง ระวัง
         else:
-            score += 3  # oversold + uptrend = bounce แรง
+            rsi_score = 3.0   # oversold + uptrend = bounce แรง
     elif rsi > 60:
-        score -= 1
+        rsi_score = -1.0
     elif rsi < 40:
-        score += 1
+        rsi_score = 1.0
+    score += rsi_score * p["rsi_wt"]
 
-    # Tech — Bollinger Band position (regime-aware)
-    # TRENDING: BB_Upper touch = breakout/momentum ต่อ ไม่หัก | BB_Lower = support bounce +1
-    # RANGING:  BB touch = reversal แรง ±2
+    # --- Bollinger Band (regime-aware) — ไม่คูณ weight เป็น price-level signal ---
     bb_upper = float(row.get("BB_Upper") or 0)
     bb_lower = float(row.get("BB_Lower") or 0)
     price = float(row.get("Close") or 0)
     if bb_upper > 0 and bb_lower > 0 and price > 0:
         if _regime == "TRENDING":
             if price <= bb_lower:
-                score += 1  # support bounce ใน trend
-            # BB_Upper touch ใน TRENDING = momentum breakout ไม่หัก
+                score += 1.0  # support bounce ใน trend
         else:  # RANGING
             if price <= bb_lower:
-                score += 2
+                score += 2.0
             elif price >= bb_upper:
-                score -= 2
+                score -= 2.0
 
-    # Macro — DXY เป็น driver หลักของทอง แต่ไม่ใช่ทุกครั้ง (safe-haven / geopolitics ทำให้ decouple ได้)
+    # --- Macro × macro_wt ---
+    macro_score = 0.0
     if macro:
         roc_dxy = macro.get("ROC_DXY")
         if isinstance(roc_dxy, (int, float)):
-            score += (
-                1 if roc_dxy < 0 else -1
-            )  # DXY ลด → ทองขึ้น (ลดจาก ±2 → ±1 เพราะ correlation ไม่ 100%)
+            macro_score += 1.0 if roc_dxy < 0 else -1.0  # DXY ลด → ทองขึ้น
 
         roc_usdthb = macro.get("ROC_USD_THB")
         if isinstance(roc_usdthb, (int, float)):
-            score += 1 if roc_usdthb > 0 else -1  # USD/THB สูง → ทองไทยแพงขึ้น (±1)
+            macro_score += 1.0 if roc_usdthb > 0 else -1.0  # USD/THB สูง → ทองไทยแพง
 
         vix = macro.get("VIX")
         if isinstance(vix, (int, float)):
             if vix > 20:
-                score += 1  # risk-off → demand ทอง
+                macro_score += 1.0   # risk-off → demand ทอง
             elif vix < 15:
-                score -= 1  # risk-on → ลด safe-haven demand
+                macro_score -= 1.0   # risk-on → ลด safe-haven
+    score += macro_score * p["macro_wt"]
 
-    # News/Catalyst — clamp ±3 ข่าวใหญ่ (Fed/CPI/NFP/war) ขับเคลื่อน gold แรง
+    # --- News — clamp ±3 ---
     if news_score != 0:
-        score += max(-3, min(3, news_score))
+        score += max(-3.0, min(3.0, float(news_score)))
 
-    return score
+    # --- HTF Bias Multiplier ---
+    _htf_mult = {"BULLISH": 1.2, "NEUTRAL": 1.0, "BEARISH": 0.8}
+    score *= _htf_mult.get(htf_bias, 1.0)
+
+    return int(round(score))
 
 
 def _score_to_action(score: int, threshold: int = 2) -> str:
@@ -2082,6 +2088,7 @@ def validate_llm_decision(
     htf_bias: str = "NEUTRAL",  # HTF bias สำหรับ RSI weight adjustment
     python_signal: str = "HOLD",  # pre-computed signal จาก Python — LLM ห้าม upgrade
     time_exit_mode: bool = False,  # True = LLM ประเมิน TIME-EXIT — bypass Veto + score check สำหรับ SELL
+    session_name: str = "Europe",  # session ปัจจุบัน — ส่งให้ _derive_signal_score ปรับ weight
 ) -> dict:
     errors, warnings = [], []
 
@@ -2274,7 +2281,7 @@ def validate_llm_decision(
 
     # Cross-check with derived score + enforce score_threshold
     # time_exit_mode: ยกเว้น score check สำหรับ SELL เพราะ LLM ประเมินจาก position age ไม่ใช่ trend
-    derived = _derive_signal_score(row, macro, news_score, htf_bias)
+    derived = _derive_signal_score(row, macro, news_score, htf_bias, session_name)
     derived_action = _score_to_action(derived)
     if action == "BUY" and derived < score_threshold and not is_emergency:
         errors.append(
@@ -2664,6 +2671,7 @@ def call_llm_with_retry(
     htf_bias: str = "NEUTRAL",
     python_signal: str = "HOLD",
     time_exit_mode: bool = False,
+    session_name: str = "Europe",
 ) -> dict:
     """ยิง Gemini พร้อม exponential backoff และ fallback model
     Phase 1: Pro → Pro → Flash (LLM_MAX_RETRIES ครั้ง)
@@ -2690,6 +2698,7 @@ def call_llm_with_retry(
             htf_bias=htf_bias,
             python_signal=python_signal,
             time_exit_mode=time_exit_mode,
+            session_name=session_name,
         )
 
     # --- Phase 1: Pro → Pro → Flash ---
@@ -3623,6 +3632,31 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
         is_emergency = session["is_emergency"] and (trade_count < QUOTA_MIN_TRADES)
         quota_met = trade_count >= QUOTA_MIN_TRADES
 
+        # --- Late-session guard: quota ครบ + เหลือเวลาน้อย → ไม่เปิด position ใหม่ ---
+        # ป้องกันการเปิด BUY ใกล้ปิด session โดยไม่มีเวลาให้ราคาวิ่ง
+        _late_no_position = (
+            quota_met
+            and session["remaining_min"] <= 30
+            and not _get_pending_position_from_trades(session["quota_start"])[0]
+            and fetch_portfolio().get("total_gold", 0) <= 1e-6
+        )
+        if _late_no_position:
+            print(
+                f"[LATE-SESSION] quota ครบ ({trade_count}/{QUOTA_MIN_TRADES}) "
+                f"เหลือ {session['remaining_min']:.0f} นาที ไม่มี position — HOLD ไม่เปิดใหม่"
+            )
+            return {
+                "action": "HOLD",
+                "trade_amount_thb": 0,
+                "stop_loss_price": 0,
+                "take_profit_price": 0,
+                "confidence_score": 0.1,
+                "reasoning": (
+                    f"Late-session guard: quota ครบ {trade_count}/{QUOTA_MIN_TRADES} "
+                    f"เหลือ {session['remaining_min']:.0f} นาที — ไม่เปิด position ใหม่ใกล้ session จบ"
+                ),
+            }
+
     # --- SL Cooldown guard ---
     # หลัง SL โดน → ห้าม BUY ใหม่ SL_COOLDOWN_MINUTES นาที (ยกเว้น hard/final emergency)
     _portfolio_quick = fetch_portfolio()
@@ -4054,7 +4088,10 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
 
     # Pre-compute signal ก่อน LLM — Python เป็นคนตัดสิน LLM แค่ Veto/Confirm
     _news_score = news.get("sentiment_score", 0) if news else 0
-    _derived_score = _derive_signal_score(row, macro, _news_score, _htf_bias)
+    _derived_score = _derive_signal_score(
+        row, macro, _news_score, _htf_bias,
+        session["name"] if session else "Europe",
+    )
     _python_signal = _score_to_action(_derived_score, _base_thresh)
     _regime = _detect_market_regime(row)
     print(f"[PRE-COMPUTE] score={_derived_score:+d} signal={_python_signal} regime={_regime} htf={_htf_bias}")
@@ -4090,6 +4127,7 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
         htf_bias=_htf_bias,
         python_signal=_python_signal,
         time_exit_mode=bool(time_exit_hint),
+        session_name=session["name"] if session else "Europe",
     )
 
     # Inject Python-computed S1/S2/S3 prefix เข้า reasoning ให้ครบ format เดิม
