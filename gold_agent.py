@@ -1818,7 +1818,7 @@ Signal   : {python_signal}  {threshold_status}
 # POSITION SIZING (บังคับใช้เสมอ)
 - ขั้นต่ำ: {MIN_TRADE_AMOUNT_THB:,} บาท | buffer: {CASH_BUFFER_THB:,} บาท | available = cash_balance - {CASH_BUFFER_THB:,}
 - ถ้า available < {MIN_TRADE_AMOUNT_THB:,} บาท → action = HOLD
-- ห้าม BUY ซ้อน (total_gold > 0)
+- BUY เพิ่มได้ถ้า cash ≥ {MIN_TRADE_AMOUNT_THB:,} บาท หลังหักเงินสำรอง (ไม่ block แค่เพราะมีทองอยู่)
 
 {htf_state}
 
@@ -1839,7 +1839,7 @@ Signal   : {python_signal}  {threshold_status}
 
 ## STEP 1 — Session & Risk Check
 - อยู่ใน phase อะไร? quota ครบยัง? emergency?
-- มี open position อยู่มั้ย? ถ้ามี → ห้าม BUY ซ้อน
+- มี open position อยู่มั้ย? ถ้ามี → BUY เพิ่มได้ถ้า cash พอ (≥ {MIN_TRADE_AMOUNT_THB:,} บาท หลังหัก buffer)
 - มี PRE-CLOSE alert มั้ย? → ถ้ามีและกำลังกำไร พิจารณา SELL
 
 ## STEP 2 — News & Context Veto
@@ -2046,11 +2046,14 @@ def validate_llm_decision(
     if action == "SELL" and total_gold <= 0:
         errors.append("ห้าม SELL: ไม่มีทองที่ถืออยู่ (total_gold = 0) — บังคับ HOLD")
 
-    # Position stacking check — บล็อก BUY ซ้อนถ้า confidence < 0.8
-    if action == "BUY" and total_gold > 0 and conf < 0.8:
-        errors.append(
-            f"ห้าม BUY ซ้อน: มีทองอยู่แล้ว {total_gold:.4f} บาทน้ำหนัก และ confidence {conf:.0%} < 0.8"
-        )
+    # Position stacking check — อนุญาต BUY เพิ่มได้ถ้า cash พอ (score threshold enforce ด้านล่างอยู่แล้ว)
+    if action == "BUY" and total_gold > 0:
+        _available_for_stack = max(0.0, cash_balance - CASH_BUFFER_THB)
+        if _available_for_stack < MIN_TRADE_AMOUNT_THB:
+            errors.append(
+                f"ห้าม BUY เพิ่ม: มีทองอยู่แล้ว {total_gold:.4f} บาทน้ำหนัก "
+                f"และ cash ไม่พอ (available={_available_for_stack:,.0f} < {MIN_TRADE_AMOUNT_THB:,} บาท)"
+            )
 
     # trade_amount_thb validation
     available = max(0.0, cash_balance - CASH_BUFFER_THB)
