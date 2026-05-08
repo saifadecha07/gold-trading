@@ -1039,6 +1039,17 @@ def get_current_session(now: datetime = None) -> dict:
     _sv_open = 9 * 60 + 30  # 09:30
     _sv_close = 17 * 60 + 30  # 17:30
 
+    # threshold ต่อ session — calibrate ให้สอดคล้องกับ score range จริงของแต่ละ session
+    # US (mom_wt=1.8): range กว้างกว่า → ต้องการ score สูงกว่า เพื่อกันสัญญาณ noise
+    # Asia/Sat/Sun (RSI-driven): range แคบกว่า → threshold ต่ำกว่าแต่ยังเลือกคัดพอควร
+    _SESSION_THRESHOLDS = {
+        "Asia":     {"alpha": 5, "quota": 3},  # range ~±15 — ต้องการ RSI + EMA ยืนยัน
+        "Europe":   {"alpha": 5, "quota": 3},  # range ~±15 — สมดุล
+        "US":       {"alpha": 7, "quota": 5},  # range ~±16 — momentum สูง threshold สูงตาม
+        "Saturday": {"alpha": 4, "quota": 3},  # ตลาดบาง ต้องการแค่ signal พื้นฐาน
+        "Sunday":   {"alpha": 4, "quota": 3},
+    }
+
     def _build(name, style, s_start, s_end, is_wk, front_loaded=False):
         q_start = s_start
         q_end = s_end
@@ -1046,7 +1057,10 @@ def get_current_session(now: datetime = None) -> dict:
         elapsed_s = max(0.0, min((now - q_start).total_seconds(), total_s))
         pct = elapsed_s / max(total_s, 1)
         phase = "alpha" if pct < 0.6 else "quota"
-        score_thr = ALPHA_SCORE_THRESHOLD if phase == "alpha" else QUOTA_SCORE_THRESHOLD
+        _thr = _SESSION_THRESHOLDS.get(
+            name, {"alpha": ALPHA_SCORE_THRESHOLD, "quota": QUOTA_SCORE_THRESHOLD}
+        )
+        score_thr = _thr["alpha"] if phase == "alpha" else _thr["quota"]
         remain = (q_end - now).total_seconds() / 60
         elapsed_min = elapsed_s / 60
         if front_loaded:
