@@ -1045,7 +1045,7 @@ def get_current_session(now: datetime = None) -> dict:
     _SESSION_THRESHOLDS = {
         "Asia":     {"alpha": 5, "quota": 3},  # range ~±15 — ต้องการ RSI + EMA ยืนยัน
         "Europe":   {"alpha": 5, "quota": 3},  # range ~±15 — สมดุล
-        "US":       {"alpha": 7, "quota": 5},  # range ~±16 — momentum สูง threshold สูงตาม
+        "US":       {"alpha": 8, "quota": 6},  # range ~±16 — EMA+MACD=7.2 ไม่ผ่าน, ต้องมี macro/BB ยืนยัน
         "Saturday": {"alpha": 4, "quota": 3},  # ตลาดบาง ต้องการแค่ signal พื้นฐาน
         "Sunday":   {"alpha": 4, "quota": 3},
     }
