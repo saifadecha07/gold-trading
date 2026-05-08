@@ -1987,6 +1987,7 @@ def validate_llm_decision(
     gold_price: dict = None,  # dict จาก fetch_current_gold_price() สำหรับ spread check
     is_emergency: bool = False,  # True = bypass spread limit (end-of-session emergency)
     total_gold: float = 0.0,  # น้ำหนักทองที่ถืออยู่ — ใช้ enforce position stacking rule
+    avg_cost: float = 0.0,  # ราคาทุนเฉลี่ยของ position — ใช้ check double BUY loss
     score_threshold: int = 2,  # ขั้นต่ำของ derived score ที่อนุญาตให้ BUY/SELL
     news_score: int = 0,  # net sentiment score จาก fetch_news_with_sentiment()
     htf_bias: str = "NEUTRAL",  # HTF bias สำหรับ RSI weight adjustment
@@ -2046,7 +2047,7 @@ def validate_llm_decision(
     if action == "SELL" and total_gold <= 0:
         errors.append("ห้าม SELL: ไม่มีทองที่ถืออยู่ (total_gold = 0) — บังคับ HOLD")
 
-    # Position stacking check — อนุญาต BUY เพิ่มได้ถ้า cash พอ (score threshold enforce ด้านล่างอยู่แล้ว)
+    # Position stacking check — อนุญาต BUY เพิ่มได้ถ้าผ่านทุกเงื่อนไข
     if action == "BUY" and total_gold > 0:
         _available_for_stack = max(0.0, cash_balance - CASH_BUFFER_THB)
         if _available_for_stack < MIN_TRADE_AMOUNT_THB:
@@ -2054,6 +2055,18 @@ def validate_llm_decision(
                 f"ห้าม BUY เพิ่ม: มีทองอยู่แล้ว {total_gold:.4f} บาทน้ำหนัก "
                 f"และ cash ไม่พอ (available={_available_for_stack:,.0f} < {MIN_TRADE_AMOUNT_THB:,} บาท)"
             )
+        if conf < 0.8:
+            errors.append(
+                f"ห้าม double BUY: confidence {conf:.0%} < 80% — ต้อง sure กว่านี้ก่อน average up"
+            )
+        if avg_cost > 0 and current_price < avg_cost:
+            _loss_thb = avg_cost - current_price
+            _loss_pct = _loss_thb / avg_cost * 100
+            if _loss_pct > 0.3:
+                errors.append(
+                    f"ห้าม double BUY: position ขาดทุน {_loss_thb:,.0f} THB ({_loss_pct:.2f}%) "
+                    f"จาก avg_cost {avg_cost:,.0f} — ห้าม average down"
+                )
 
     # trade_amount_thb validation
     available = max(0.0, cash_balance - CASH_BUFFER_THB)
@@ -2536,6 +2549,7 @@ def call_llm_with_retry(
     gold_price: dict = None,
     is_emergency: bool = False,
     total_gold: float = 0.0,
+    avg_cost: float = 0.0,
     score_threshold: int = 2,
     news_score: int = 0,
     htf_bias: str = "NEUTRAL",
@@ -2560,6 +2574,7 @@ def call_llm_with_retry(
             gold_price=gold_price,
             is_emergency=is_emergency,
             total_gold=total_gold,
+            avg_cost=avg_cost,
             score_threshold=score_threshold,
             news_score=news_score,
             htf_bias=htf_bias,
@@ -3098,43 +3113,67 @@ def check_tp_sl_alert() -> None:
         except Exception as e:
             print(f"[TP/SL] Telegram failed: {e}")
 
-    # 5. TIME_EXIT — ถ้าถือ position เกิน limit
-    #    กรณี Emergency (เหลือ ≤ EMERGENCY_MINUTES) → SELL ทุกกรณีเพื่อนับ quota
-    #    กรณีปกติ → SELL เฉพาะขาดทุน/เท่าทุน ถ้ากำลังกำไรให้รอ TP ต่อ
+    # 5. SL/TP Proximity Alerts
+    _entry_est = (sl + tp) / 2
+    _sl_dist = _entry_est - sl
+    _tp_dist = tp - _entry_est
+
+    # SL side: แจ้งที่ 20%, 50%, 75%
+    if _sl_dist > 0 and price > sl:
+        _sl_moved_pct = (_entry_est - price) / _sl_dist * 100
+        for _thr, _key, _emoji in [(75, "SL_75", "🚨"), (50, "SL_50", "🔴"), (20, "SL_20", "⚠️")]:
+            if _sl_moved_pct >= _thr and _should_alert(_key):
+                _tp_sl_alert_sent[_key] = now_ts
+                try:
+                    _tg_send(
+                        f"{_emoji} <b>ราคาใกล้ SL {_sl_moved_pct:.0f}%</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
+                        f"📍 Entry est.: <b>{_entry_est:,.2f} THB</b>\n"
+                        f"🛑 SL: <b>{sl:,.2f} THB</b> (ห่าง {price - sl:,.0f} THB)\n"
+                        f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+                    )
+                    print(f"[TP/SL] {_emoji} SL proximity {_thr}% alert")
+                except Exception as e:
+                    print(f"[TP/SL] Telegram failed: {e}")
+                break  # แจ้ง threshold สูงสุดที่ถึงเท่านั้น
+
+    # TP side: แจ้งที่ 75%, 90%
+    if _tp_dist > 0 and price < tp:
+        _tp_moved_pct = (price - _entry_est) / _tp_dist * 100
+        for _thr, _key, _emoji in [(90, "TP_90", "🎯"), (75, "TP_75", "📈")]:
+            if _tp_moved_pct >= _thr and _should_alert(_key):
+                _tp_sl_alert_sent[_key] = now_ts
+                try:
+                    _tg_send(
+                        f"{_emoji} <b>ราคาใกล้ TP {_tp_moved_pct:.0f}%</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
+                        f"📍 Entry est.: <b>{_entry_est:,.2f} THB</b>\n"
+                        f"🎯 TP: <b>{tp:,.2f} THB</b> (ห่าง {tp - price:,.0f} THB)\n"
+                        f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+                    )
+                    print(f"[TP/SL] {_emoji} TP proximity {_thr}% alert")
+                except Exception as e:
+                    print(f"[TP/SL] Telegram failed: {e}")
+                break  # แจ้ง threshold สูงสุดที่ถึงเท่านั้น
+
+    # 6. Emergency TIME_EXIT — force-sell ก่อนจบ session เพื่อนับ quota
     position_age_mini = get_open_position_age()
     session_now = get_current_session()
-    is_emergency_exit = (
-        session_now and session_now["remaining_min"] <= EMERGENCY_MINUTES
-    )
+    is_emergency_exit = session_now and session_now.get("is_emergency", False)
     if is_emergency_exit:
         _quota_check = get_session_trade_count(
             session_now["quota_start"], session_now["quota_end"]
         )
         _quota_met = _quota_check >= QUOTA_MIN_TRADES
         if _quota_met:
-            # quota ครบแล้ว → ปกป้อง position ใหม่ ไม่ force-sell ถ้าอายุ < 20 นาที
             effective_time_exit = max(20.0, session_now["remaining_min"] - 2)
         else:
-            # quota ยังขาด → SELL ทุกกรณีเพื่อให้ครบ quota ตามที่กำหนด
             effective_time_exit = max(2.0, session_now["remaining_min"] - 2)
-    else:
-        effective_time_exit = float(TIME_EXIT_MINUTES)
-
-    # ประมาณจุดเข้าจาก midpoint ของ SL-TP (ใช้ร่วมกันทั้ง TIME_EXIT และ Trailing Stop)
-    entry_est = (sl + tp) / 2
-    is_profit = price > entry_est
-    _sl_dist_m = abs(entry_est - sl)
-    _loss_now_m = max(0.0, entry_est - price) if not is_profit else 0
-    _loss_pct_sl_m = (_loss_now_m / _sl_dist_m * 100) if _sl_dist_m > 0 else 0
-    _small_loss_m = _loss_pct_sl_m < TIME_EXIT_LOSS_PCT  # ขาดทุนน้อย < 40% SL
-
-    if (
-        position_age_mini >= effective_time_exit
-        and _should_alert("TIME_EXIT")
-        and session_now is not None
-    ):
-        if is_emergency_exit:
-            # Emergency → SELL ทุกกรณีเพื่อนับ quota
+        if position_age_mini >= effective_time_exit and _should_alert("TIME_EXIT"):
+            entry_est = (sl + tp) / 2
+            is_profit = price > entry_est
             _quota_now = get_session_trade_count(
                 session_now["quota_start"], session_now["quota_end"]
             )
@@ -3168,74 +3207,27 @@ def check_tp_sl_alert() -> None:
                 )
             except Exception as e:
                 print(f"[TP/SL] Telegram failed: {e}")
-            return  # ไม่ต้องเช็ค Trailing Stop แล้ว
-
-        elif is_profit:
-            # กำลังกำไร → รอ TP ต่อ
-            print(
-                f"[TP/SL] ⏱️ TIME-EXIT skipped — age={position_age_mini:.0f}m price {price:,.2f} > entry {entry_est:,.2f} (กำไร) → รอ TP"
-            )
-
-        elif _small_loss_m and position_age_mini < TIME_EXIT_EXTEND_MIN:
-            # ขาดทุนน้อย + ยังไม่ถึง extend limit → รอต่อ
-            print(
-                f"[TP/SL] ⏱️ TIME-EXIT ยืด — age={position_age_mini:.0f}m "
-                f"ขาดทุน {_loss_now_m:,.0f} THB ({_loss_pct_sl_m:.0f}% SL) < {TIME_EXIT_LOSS_PCT:.0f}% → รอถึง {TIME_EXIT_EXTEND_MIN} นาที"
-            )
-
-        else:
-            # ขาดทุนมาก หรือถึง extend limit → SELL
-            _exit_label = (
-                f"{TIME_EXIT_EXTEND_MIN} นาที (extend)"
-                if position_age_mini >= TIME_EXIT_EXTEND_MIN
-                else f"{effective_time_exit:.0f} นาที"
-            )
-            _tp_sl_alert_sent["TIME_EXIT"] = now_ts
-            reason = (
-                f"TIME-EXIT (mini-check): ถือ {position_age_mini:.0f} นาที "
-                f"ขาดทุน {_loss_now_m:,.0f} THB ({_loss_pct_sl_m:.0f}% ของ SL) — SELL"
-            )
-            _save_mini_sell(reason, price, sl, tp)
-            try:
-                _tg_send(
-                    f"⏱️ <b>TIME-EXIT — SELL Signal สร้างแล้ว</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⏱️ ถือ position: <b>{position_age_mini:.0f} นาที</b> (≥ {_exit_label})\n"
-                    f"📉 ขาดทุน <b>{_loss_now_m:,.0f} THB</b> ({_loss_pct_sl_m:.0f}% ของ SL)\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
-                    f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
-                    f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
-                )
-                print(
-                    f"[TP/SL] ⏱️ TIME-EXIT loss/breakeven — age={position_age_mini:.0f}m price={price:,.2f} entry_est={entry_est:,.2f} — SELL signal saved"
-                )
-            except Exception as e:
-                print(f"[TP/SL] Telegram failed: {e}")
-            return  # ไม่ต้องเช็ค Trailing Stop แล้ว
+            return
 
     # 6. Trailing Stop — ขยับ SL มา breakeven เมื่อกำไรถึง TRAILING_STOP_PCT ของ TP distance
-    #    ทำงานเมื่อ: (1) ยังไม่ถึง TIME_EXIT หรือ (2) ถึง TIME_EXIT แต่กำลังกำไร (รอ TP ต่อ)
-    if position_age_mini < effective_time_exit or (
-        position_age_mini >= effective_time_exit and not is_emergency_exit and is_profit
-    ):
-        tp_distance = tp - entry_est
-        trigger = entry_est + tp_distance * TRAILING_STOP_PCT
-        if price >= trigger and sl < entry_est and _should_alert("TRAIL"):
-            _tp_sl_alert_sent["TRAIL"] = now_ts
-            msg = (
-                f"📈 <b>Trailing Stop — ย้าย SL มา Breakeven</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
-                f"🎯 Trigger ที่ {TRAILING_STOP_PCT:.0%} ของ TP: <b>{trigger:,.2f} THB</b>\n"
-                f"➡️ ย้าย SL จาก <b>{sl:,.2f}</b> → <b>{entry_est:,.2f} THB</b> (breakeven)\n"
-                f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
-            )
-            try:
-                _tg_send(msg)
-                print(f"[TP/SL] 📈 Trailing stop alert sent (trigger={trigger:.2f})")
-            except Exception as e:
-                print(f"[TP/SL] Telegram failed: {e}")
+    entry_est = (sl + tp) / 2
+    tp_distance = tp - entry_est
+    trigger = entry_est + tp_distance * TRAILING_STOP_PCT
+    if price >= trigger and sl < entry_est and _should_alert("TRAIL"):
+        _tp_sl_alert_sent["TRAIL"] = now_ts
+        msg = (
+            f"📈 <b>Trailing Stop — ย้าย SL มา Breakeven</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
+            f"🎯 Trigger ที่ {TRAILING_STOP_PCT:.0%} ของ TP: <b>{trigger:,.2f} THB</b>\n"
+            f"➡️ ย้าย SL จาก <b>{sl:,.2f}</b> → <b>{entry_est:,.2f} THB</b> (breakeven)\n"
+            f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+        )
+        try:
+            _tg_send(msg)
+            print(f"[TP/SL] 📈 Trailing stop alert sent (trigger={trigger:.2f})")
+        except Exception as e:
+            print(f"[TP/SL] Telegram failed: {e}")
 
 
 def _tg_send(text: str):
@@ -3953,6 +3945,7 @@ def run_agent() -> dict:
         gold_price=gold_thb,
         is_emergency=is_emergency,
         total_gold=portfolio.get("total_gold", 0.0),
+        avg_cost=portfolio.get("avg_cost", 0.0),
         score_threshold=_base_thresh,
         news_score=_news_score,
         htf_bias=_htf_bias,
