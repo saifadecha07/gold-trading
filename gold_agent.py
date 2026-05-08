@@ -1135,30 +1135,63 @@ def get_current_session(now: datetime = None) -> dict:
 
 
 def get_session_trade_count(session_start: datetime, session_end: datetime) -> int:
-    """นับจำนวนเทรดใน quota window
-    1 เทรด = 1 transaction (BUY หรือ SELL) → ต้องการ ≥ 2 ต่อ session
-    BUY 1 ครั้ง + SELL 1 ครั้ง = 2 เทรด = quota ครบ
+    """นับจำนวน signal BUY/SELL ที่ agent สร้างใน quota window
+    อ่านจาก trades (signal log) ไม่ใช่ transactions (user-record)
+    เพราะ execute_trade ปิดไว้ → transactions อาจไม่ถูก update ทันทีหลังสร้าง signal
     """
     conn = None
     ph = "%s" if _DB_IS_POSTGRES else "?"
     try:
         conn = _get_db()
+        q = (
+            f"SELECT COUNT(*) FROM trades WHERE action IN ('BUY','SELL')"
+            f" AND timestamp >= {ph} AND timestamp <= {ph}"
+        )
         if _DB_IS_POSTGRES:
             with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT COUNT(*) FROM transactions WHERE timestamp >= {ph} AND timestamp <= {ph}",
-                    (session_start.isoformat(), session_end.isoformat()),
-                )
+                cur.execute(q, (session_start.isoformat(), session_end.isoformat()))
                 return cur.fetchone()[0]
         else:
-            row = conn.execute(
-                f"SELECT COUNT(*) FROM transactions WHERE timestamp >= {ph} AND timestamp <= {ph}",
-                (session_start.isoformat(), session_end.isoformat()),
-            ).fetchone()
+            row = conn.execute(q, (session_start.isoformat(), session_end.isoformat())).fetchone()
             return row[0] if row else 0
     except Exception as e:
         print(f"[WARN] get_session_trade_count: {e}")
         return 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def _get_pending_position_from_trades(session_start: datetime) -> tuple:
+    """
+    ตรวจว่ามี BUY signal ที่ generate แล้วแต่ยังไม่มี SELL ตามมาตั้งแต่ต้น session
+    ใช้เมื่อ total_gold=0 จาก transactions (user ยังไม่ record) แต่อาจมี position จริง
+    คืน (has_position: bool, last_buy_timestamp: str|None)
+    """
+    conn = None
+    ph = "%s" if _DB_IS_POSTGRES else "?"
+    try:
+        conn = _get_db()
+        q_buy = (
+            f"SELECT COUNT(*), MAX(timestamp) FROM trades"
+            f" WHERE action='BUY' AND timestamp >= {ph}"
+        )
+        q_sell = f"SELECT COUNT(*) FROM trades WHERE action='SELL' AND timestamp >= {ph}"
+        if _DB_IS_POSTGRES:
+            with conn.cursor() as cur:
+                cur.execute(q_buy, (session_start.isoformat(),))
+                r = cur.fetchone()
+                buys, last_buy_ts = (r[0] or 0, r[1])
+                cur.execute(q_sell, (session_start.isoformat(),))
+                sells = cur.fetchone()[0] or 0
+        else:
+            r = conn.execute(q_buy, (session_start.isoformat(),)).fetchone()
+            buys, last_buy_ts = (r[0] or 0, r[1]) if r else (0, None)
+            sells = conn.execute(q_sell, (session_start.isoformat(),)).fetchone()[0] or 0
+        return buys > sells, last_buy_ts
+    except Exception as e:
+        print(f"[WARN] _get_pending_position_from_trades: {e}")
+        return False, None
     finally:
         if conn:
             conn.close()
@@ -1280,29 +1313,64 @@ def compute_sl_tp(
 def get_open_position_age() -> float:
     """
     คืนอายุของ position ที่เปิดอยู่ในหน่วยนาที
-    ใช้ transaction BUY ล่าสุดเป็นจุดเริ่ม
+    อ่านจาก transactions ก่อน ถ้าไม่มี → fallback ไปดู trades (pending signal)
     คืน 0.0 ถ้าไม่มี position เปิดอยู่
     """
     portfolio = fetch_portfolio()
-    if portfolio.get("total_gold", 0) <= 0:
-        return 0.0
     conn = None
     try:
         conn = _get_db()
-        if _DB_IS_POSTGRES:
-            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                cur.execute(
+        if portfolio.get("total_gold", 0) > 0:
+            # มี position ใน transactions → ใช้ timestamp BUY ล่าสุดจาก transactions
+            if _DB_IS_POSTGRES:
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute(
+                        "SELECT timestamp FROM transactions WHERE type='BUY' ORDER BY id DESC LIMIT 1"
+                    )
+                    row = cur.fetchone()
+            else:
+                row = conn.execute(
                     "SELECT timestamp FROM transactions WHERE type='BUY' ORDER BY id DESC LIMIT 1"
-                )
-                row = cur.fetchone()
+                ).fetchone()
         else:
-            row = conn.execute(
-                "SELECT timestamp FROM transactions WHERE type='BUY' ORDER BY id DESC LIMIT 1"
-            ).fetchone()
+            # ไม่มี transactions → fallback: ดู BUY signal ล่าสุดจาก trades ที่ยังไม่มี SELL ตาม
+            if _DB_IS_POSTGRES:
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute(
+                        "SELECT timestamp FROM trades WHERE action='BUY' ORDER BY id DESC LIMIT 1"
+                    )
+                    buy_row = cur.fetchone()
+                    buy_ts = buy_row["timestamp"] if buy_row else None
+                    if buy_ts:
+                        cur.execute(
+                            "SELECT COUNT(*) FROM trades WHERE action='SELL' AND timestamp >= %s",
+                            (buy_ts,),
+                        )
+                        has_sell = cur.fetchone()[0] > 0
+                    else:
+                        has_sell = True
+            else:
+                buy_row = conn.execute(
+                    "SELECT timestamp FROM trades WHERE action='BUY' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                buy_ts = buy_row[0] if buy_row else None
+                if buy_ts:
+                    has_sell = (
+                        conn.execute(
+                            "SELECT COUNT(*) FROM trades WHERE action='SELL' AND timestamp >= ?",
+                            (buy_ts,),
+                        ).fetchone()[0]
+                        > 0
+                    )
+                else:
+                    has_sell = True
+            row = buy_row if (buy_ts and not has_sell) else None
         if row:
-            opened_at = datetime.fromisoformat(row["timestamp"])
-            age_minutes = (now_thai() - opened_at).total_seconds() / 60
-            return round(age_minutes, 1)
+            ts_val = row["timestamp"] if isinstance(row, dict) else row[0]
+            if ts_val:
+                opened_at = datetime.fromisoformat(ts_val)
+                age_minutes = (now_thai() - opened_at).total_seconds() / 60
+                return round(age_minutes, 1)
     except Exception as e:
         print(f"[WARN] get_open_position_age: {e}")
     finally:
@@ -3876,6 +3944,12 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
         )
 
     _has_position = portfolio.get("total_gold", 0.0) > 1e-6
+    # ถ้า transactions ยังไม่ถูก update แต่มี BUY signal ในตาราง trades → ถือว่ามี position
+    if not _has_position and session:
+        _pending_pos, _ = _get_pending_position_from_trades(session["quota_start"])
+        if _pending_pos:
+            print("[POSITION] total_gold=0 ใน transactions แต่พบ pending BUY signal — ถือว่ามี position")
+            _has_position = True
 
     # --- Item 2: RANGING regime → raise score_threshold ---
     _regime = _detect_market_regime(row)
@@ -4032,6 +4106,12 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     # Hard emergency (15-5 นาที):  force ทุกกรณีเพื่อให้ครบ quota
     # Final emergency (<5 นาที):   force SELL ถ้ามี position, HOLD ถ้าไม่มี
     _total_gold = portfolio.get("total_gold", 0.0)
+    # ถ้า transactions ยังไม่ถูก update แต่มี pending BUY signal → ถือว่ามี position (ป้องกัน double BUY)
+    if _total_gold <= 1e-6 and session:
+        _pending_pos2, _ = _get_pending_position_from_trades(session["quota_start"])
+        if _pending_pos2:
+            print("[EMERGENCY] พบ pending BUY signal — ถือว่ามี position, จะ force SELL แทน BUY")
+            _total_gold = 1.0  # dummy > 0 เพื่อให้ _forced = "SELL"
     _is_soft_emergency = session.get("is_soft_emergency", False) if session else False
     _is_hard_emergency = session.get("is_hard_emergency", False) if session else False
     _is_final_emergency = session.get("is_final_emergency", False) if session else False
