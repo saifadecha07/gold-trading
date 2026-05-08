@@ -125,10 +125,10 @@ EMERGENCY_MIN_SCORE = int(
     os.getenv("EMERGENCY_MIN_SCORE", "1")
 )  # soft emergency: force เฉพาะ score ≥ 1
 MIN_SL_DISTANCE_THB = int(
-    os.getenv("MIN_SL_DISTANCE_THB", "500")
+    os.getenv("MIN_SL_DISTANCE_THB", "300")
 )  # ระยะขั้นต่ำของ SL จากราคาซื้อ (บาท) — ปกติ
 MIN_TP_DISTANCE_THB = int(
-    os.getenv("MIN_TP_DISTANCE_THB", "750")
+    os.getenv("MIN_TP_DISTANCE_THB", "450")
 )  # ระยะขั้นต่ำของ TP จากราคาซื้อ (บาท) — ปกติ
 EMERGENCY_SL_THB = int(
     os.getenv("EMERGENCY_SL_THB", "250")
@@ -185,13 +185,13 @@ RISK_PER_TRADE_PCT = float(
 
 # SL/TP multiplier ต่อ session (คูณกับ ATR_14)
 _SL_TP_BY_SESSION = {
-    "Asia": (1.0, 1.5),  # 06:00-11:59 ตลาดค่อนข้างนิ่ง — tight
-    "Europe": (1.5, 2.5),  # 12:00-17:59 กลางๆ
-    "US": (1.5, 3.0),  # 18:00-01:59 volatile — กว้างได้
-    "Saturday": (1.0, 1.5),  # เสาร์ 09:30-17:30 — tight
-    "Sunday": (1.0, 1.5),  # อาทิตย์ 09:30-17:30 — tight
+    "Asia": (0.8, 1.2),  # 06:00-11:59 ตลาดนิ่ง — tight
+    "Europe": (1.0, 1.5),  # 12:00-17:59 กลางๆ
+    "US": (1.0, 2.0),  # 18:00-01:59 volatile — กว้างขึ้นเล็กน้อย
+    "Saturday": (0.8, 1.2),  # เสาร์ 09:30-17:30 — tight
+    "Sunday": (0.8, 1.2),  # อาทิตย์ 09:30-17:30 — tight
 }
-_SL_TP_DEFAULT = (1.5, 2.5)
+_SL_TP_DEFAULT = (1.0, 1.5)
 
 if _DB_IS_POSTGRES:
     import psycopg2
