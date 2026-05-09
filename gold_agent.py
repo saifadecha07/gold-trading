@@ -1050,7 +1050,7 @@ def get_current_session(now: datetime = None) -> dict:
         "Sunday":   {"alpha": 4, "quota": 3},
     }
 
-    def _build(name, style, s_start, s_end, is_wk, front_loaded=False):
+    def _build(name, style, s_start, s_end, is_wk, front_loaded=False, front_offset=60):
         q_start = s_start
         q_end = s_end
         total_s = (q_end - q_start).total_seconds()
@@ -1064,10 +1064,10 @@ def get_current_session(now: datetime = None) -> dict:
         remain = (q_end - now).total_seconds() / 60
         elapsed_min = elapsed_s / 60
         if front_loaded:
-            # รอ 60 นาทีแรกให้ตลาดตั้งทิศ แล้ว emergency window 30 นาที
-            # ถ้า quota ไม่ครบใน 13:00-13:30 → force เข้า ยังมีเวลาถือ ~4.5 ชั่วโมง
-            FRONT_OFFSET = 60
-            w = elapsed_min - FRONT_OFFSET  # นาทีในช่วง window (ลบ 0 offset)
+            # รอ front_offset นาทีแรกให้ตลาดตั้งทิศ แล้ว emergency window 60 นาที
+            # Asia/Europe: offset=60 → emergency 07:00-08:00 / 13:00-14:00
+            # Sat/Sun:     offset=210 → emergency 13:00-14:00 (09:30 + 3.5h)
+            w = elapsed_min - front_offset
             if 0 <= w < EMERGENCY_MINUTES:
                 w_remain = EMERGENCY_MINUTES - w
                 is_final = w_remain < FINAL_EMERGENCY_MINUTES
@@ -1105,7 +1105,7 @@ def get_current_session(now: datetime = None) -> dict:
         if _sv_open <= total_min <= _sv_close:
             ss = now.replace(hour=9, minute=30, second=0, microsecond=0)
             se = now.replace(hour=17, minute=30, second=59, microsecond=999999)
-            return _build("Sunday", "Survival & Micro-Trading", ss, se, True)
+            return _build("Sunday", "Survival & Micro-Trading", ss, se, True, front_loaded=True, front_offset=210)
         return None
 
     # ── เสาร์ ────────────────────────────────────────────────────────────────
@@ -1118,7 +1118,7 @@ def get_current_session(now: datetime = None) -> dict:
         if _sv_open <= total_min <= _sv_close:  # 09:30-17:30
             ss = now.replace(hour=9, minute=30, second=0, microsecond=0)
             se = now.replace(hour=17, minute=30, second=59, microsecond=999999)
-            return _build("Saturday", "Survival & Micro-Trading", ss, se, True)
+            return _build("Saturday", "Survival & Micro-Trading", ss, se, True, front_loaded=True, front_offset=210)
         return None
 
     # ── อังคาร-ศุกร์ 00:00-01:59 = ช่วงท้าย US ของวันก่อน ────────────────
@@ -1150,9 +1150,8 @@ def get_current_session(now: datetime = None) -> dict:
 
 def get_session_trade_count(session_start: datetime, session_end: datetime) -> int:
     """นับจำนวน trade ที่ user execute จริงใน quota window
-    อ่านจาก transactions (user-recorded actual trades) ไม่ใช่ trades (agent signals)
-    เพราะ quota ควรนับเฉพาะที่ execute จริง — signal ที่ไม่ได้กดไม่ควรนับ
-    Double BUY prevention ยังใช้ _get_pending_position_from_trades() แยกต่างหาก
+    อ่านจาก transactions (user-recorded actual trades)
+    signal ที่ไม่ได้กดไม่นับ — double BUY prevention ใช้ _get_pending_position_from_trades() แยก
     """
     conn = None
     ph = "%s" if _DB_IS_POSTGRES else "?"
@@ -3635,58 +3634,6 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     print(f"  GOLD SIGNAL AGENT — {now.strftime('%Y-%m-%d %H:%M:%S')}")
     print(sep)
 
-    # --- FORCE_COMPLETE_QUOTA: BUY + SELL ทันทีในรอบเดียว เพื่อครบ quota ---
-    # ใช้ชั่วคราว — ลบ env var FORCE_COMPLETE_QUOTA ออกหลังใช้งานเสร็จ
-    if os.getenv("FORCE_COMPLETE_QUOTA", "0") == "1":
-        print("[FORCE] FORCE_COMPLETE_QUOTA=1 — BUY + SELL ทันทีเพื่อครบ quota")
-        _force_pf = fetch_portfolio()
-        _force_gold = _force_pf.get("total_gold", 0.0)
-        _force_gp = fetch_current_gold_price()
-        _force_sell_px = _force_gp.get("sell", 0)  # ราคาที่ซื้อ
-        _force_buy_px = _force_gp.get("buy", 0)    # ราคาที่ขาย
-
-        if _force_gold <= 1e-6:
-            # ไม่มีทอง → BUY แล้ว SELL ทันที (2 signals ในรอบเดียว)
-            _buy_dec = {
-                "action": "BUY",
-                "trade_amount_thb": MIN_TRADE_AMOUNT_THB,
-                "stop_loss_price": round(_force_sell_px - MIN_SL_DISTANCE_THB, 2),
-                "take_profit_price": round(_force_sell_px + MIN_TP_DISTANCE_THB, 2),
-                "confidence_score": 1.0,
-                "reasoning": f"FORCE_COMPLETE_QUOTA — BUY {MIN_TRADE_AMOUNT_THB} บาท @ {_force_sell_px:,.0f} THB",
-            }
-            _gold_wt = round(MIN_TRADE_AMOUNT_THB / _force_sell_px, 6) if _force_sell_px > 0 else 0
-            _sell_amt = round(_gold_wt * _force_buy_px)
-            _sell_dec = {
-                "action": "SELL",
-                "trade_amount_thb": _sell_amt,
-                "stop_loss_price": 0,
-                "take_profit_price": 0,
-                "confidence_score": 1.0,
-                "reasoning": f"FORCE_COMPLETE_QUOTA — SELL @ {_force_buy_px:,.0f} THB (ครบ quota)",
-            }
-            save_trade(_buy_dec)
-            send_telegram_notification(_buy_dec, _force_gp)
-            save_trade(_sell_dec)
-            send_telegram_notification(_sell_dec, _force_gp)
-            print(f"[FORCE] BUY {MIN_TRADE_AMOUNT_THB} บาท + SELL {_sell_amt} บาท — 2 signals saved")
-            return _sell_dec
-        else:
-            # มีทองอยู่แล้ว → SELL อย่างเดียวเพื่อปิด position
-            _sell_amt2 = round(_force_gold * _force_buy_px)
-            _sell_dec2 = {
-                "action": "SELL",
-                "trade_amount_thb": _sell_amt2,
-                "stop_loss_price": 0,
-                "take_profit_price": 0,
-                "confidence_score": 1.0,
-                "reasoning": f"FORCE_COMPLETE_QUOTA — SELL ปิด position @ {_force_buy_px:,.0f} THB",
-            }
-            save_trade(_sell_dec2)
-            send_telegram_notification(_sell_dec2, _force_gp)
-            print(f"[FORCE] SELL {_sell_amt2} บาท — position closed")
-            return _sell_dec2
-
     # --- Market closed guard ---
     if _is_market_closed(now):
         print("[MARKET] ตลาดทองปิด — HOLD อัตโนมัติ")
@@ -4085,8 +4032,8 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
         )
 
     _has_position = portfolio.get("total_gold", 0.0) > 1e-6
-    # _has_position ใช้จาก transactions เท่านั้น — pending signal ใน trades ไม่นับ
-    # (ผู้ใช้บันทึก transaction เอง → ถ้าไม่บันทึก = ไม่มี position จริง)
+    # ใช้ total_gold จาก transactions เท่านั้น — pending signal ที่ไม่ได้ execute ไม่นับ
+    # double BUY ถูกป้องกันโดย validation (total_gold > 0 blocks BUY) อยู่แล้ว
 
     # --- Item 2: RANGING regime → raise score_threshold ---
     _regime = _detect_market_regime(row)
@@ -4247,8 +4194,8 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     # Hard emergency (15-5 นาที):  force ทุกกรณีเพื่อให้ครบ quota
     # Final emergency (<5 นาที):   force SELL ถ้ามี position, HOLD ถ้าไม่มี
     _total_gold = portfolio.get("total_gold", 0.0)
-    # _total_gold ใช้จาก transactions เท่านั้น — ไม่ fake จาก pending signal
-    # emergency จะ force BUY ถ้าไม่มีทองจริง, force SELL ถ้ามีทองจริง
+    # ใช้ total_gold จาก transactions จริงเท่านั้น — ไม่ fake จาก pending signal
+    # emergency force BUY ถ้าไม่มีทองจริง, force SELL ถ้ามีทองจริง
     _is_soft_emergency = session.get("is_soft_emergency", False) if session else False
     _is_hard_emergency = session.get("is_hard_emergency", False) if session else False
     _is_final_emergency = session.get("is_final_emergency", False) if session else False
