@@ -1149,16 +1149,17 @@ def get_current_session(now: datetime = None) -> dict:
 
 
 def get_session_trade_count(session_start: datetime, session_end: datetime) -> int:
-    """นับจำนวน signal BUY/SELL ที่ agent สร้างใน quota window
-    อ่านจาก trades (signal log) ไม่ใช่ transactions (user-record)
-    เพราะ execute_trade ปิดไว้ → transactions อาจไม่ถูก update ทันทีหลังสร้าง signal
+    """นับจำนวน trade ที่ user execute จริงใน quota window
+    อ่านจาก transactions (user-recorded actual trades) ไม่ใช่ trades (agent signals)
+    เพราะ quota ควรนับเฉพาะที่ execute จริง — signal ที่ไม่ได้กดไม่ควรนับ
+    Double BUY prevention ยังใช้ _get_pending_position_from_trades() แยกต่างหาก
     """
     conn = None
     ph = "%s" if _DB_IS_POSTGRES else "?"
     try:
         conn = _get_db()
         q = (
-            f"SELECT COUNT(*) FROM trades WHERE action IN ('BUY','SELL')"
+            f"SELECT COUNT(*) FROM transactions WHERE type IN ('BUY','SELL')"
             f" AND timestamp >= {ph} AND timestamp <= {ph}"
         )
         if _DB_IS_POSTGRES:
