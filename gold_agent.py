@@ -4033,12 +4033,8 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
         )
 
     _has_position = portfolio.get("total_gold", 0.0) > 1e-6
-    # ถ้า transactions ยังไม่ถูก update แต่มี BUY signal ในตาราง trades → ถือว่ามี position
-    if not _has_position and session:
-        _pending_pos, _ = _get_pending_position_from_trades(session["quota_start"])
-        if _pending_pos:
-            print("[POSITION] total_gold=0 ใน transactions แต่พบ pending BUY signal — ถือว่ามี position")
-            _has_position = True
+    # _has_position ใช้จาก transactions เท่านั้น — pending signal ใน trades ไม่นับ
+    # (ผู้ใช้บันทึก transaction เอง → ถ้าไม่บันทึก = ไม่มี position จริง)
 
     # --- Item 2: RANGING regime → raise score_threshold ---
     _regime = _detect_market_regime(row)
@@ -4199,12 +4195,8 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     # Hard emergency (15-5 นาที):  force ทุกกรณีเพื่อให้ครบ quota
     # Final emergency (<5 นาที):   force SELL ถ้ามี position, HOLD ถ้าไม่มี
     _total_gold = portfolio.get("total_gold", 0.0)
-    # ถ้า transactions ยังไม่ถูก update แต่มี pending BUY signal → ถือว่ามี position (ป้องกัน double BUY)
-    if _total_gold <= 1e-6 and session:
-        _pending_pos2, _ = _get_pending_position_from_trades(session["quota_start"])
-        if _pending_pos2:
-            print("[EMERGENCY] พบ pending BUY signal — ถือว่ามี position, จะ force SELL แทน BUY")
-            _total_gold = 1.0  # dummy > 0 เพื่อให้ _forced = "SELL"
+    # _total_gold ใช้จาก transactions เท่านั้น — ไม่ fake จาก pending signal
+    # emergency จะ force BUY ถ้าไม่มีทองจริง, force SELL ถ้ามีทองจริง
     _is_soft_emergency = session.get("is_soft_emergency", False) if session else False
     _is_hard_emergency = session.get("is_hard_emergency", False) if session else False
     _is_final_emergency = session.get("is_final_emergency", False) if session else False
