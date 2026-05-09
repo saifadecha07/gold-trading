@@ -4068,7 +4068,7 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
         session
         and session["name"] in _GAP_SESSIONS
         and session["remaining_min"] <= PRE_CLOSE_MINUTES
-        and _has_position
+        and portfolio.get("total_gold", 0.0) > 1e-6  # ต้องมีทองจริงใน transactions เท่านั้น
     )
     _pre_close_context = ""
     if _pre_close_active:
