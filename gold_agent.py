@@ -3635,6 +3635,58 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     print(f"  GOLD SIGNAL AGENT — {now.strftime('%Y-%m-%d %H:%M:%S')}")
     print(sep)
 
+    # --- FORCE_COMPLETE_QUOTA: BUY + SELL ทันทีในรอบเดียว เพื่อครบ quota ---
+    # ใช้ชั่วคราว — ลบ env var FORCE_COMPLETE_QUOTA ออกหลังใช้งานเสร็จ
+    if os.getenv("FORCE_COMPLETE_QUOTA", "0") == "1":
+        print("[FORCE] FORCE_COMPLETE_QUOTA=1 — BUY + SELL ทันทีเพื่อครบ quota")
+        _force_pf = fetch_portfolio()
+        _force_gold = _force_pf.get("total_gold", 0.0)
+        _force_gp = fetch_current_gold_price()
+        _force_sell_px = _force_gp.get("sell", 0)  # ราคาที่ซื้อ
+        _force_buy_px = _force_gp.get("buy", 0)    # ราคาที่ขาย
+
+        if _force_gold <= 1e-6:
+            # ไม่มีทอง → BUY แล้ว SELL ทันที (2 signals ในรอบเดียว)
+            _buy_dec = {
+                "action": "BUY",
+                "trade_amount_thb": MIN_TRADE_AMOUNT_THB,
+                "stop_loss_price": round(_force_sell_px - MIN_SL_DISTANCE_THB, 2),
+                "take_profit_price": round(_force_sell_px + MIN_TP_DISTANCE_THB, 2),
+                "confidence_score": 1.0,
+                "reasoning": f"FORCE_COMPLETE_QUOTA — BUY {MIN_TRADE_AMOUNT_THB} บาท @ {_force_sell_px:,.0f} THB",
+            }
+            _gold_wt = round(MIN_TRADE_AMOUNT_THB / _force_sell_px, 6) if _force_sell_px > 0 else 0
+            _sell_amt = round(_gold_wt * _force_buy_px)
+            _sell_dec = {
+                "action": "SELL",
+                "trade_amount_thb": _sell_amt,
+                "stop_loss_price": 0,
+                "take_profit_price": 0,
+                "confidence_score": 1.0,
+                "reasoning": f"FORCE_COMPLETE_QUOTA — SELL @ {_force_buy_px:,.0f} THB (ครบ quota)",
+            }
+            save_trade(_buy_dec)
+            send_telegram_notification(_buy_dec, _force_gp)
+            save_trade(_sell_dec)
+            send_telegram_notification(_sell_dec, _force_gp)
+            print(f"[FORCE] BUY {MIN_TRADE_AMOUNT_THB} บาท + SELL {_sell_amt} บาท — 2 signals saved")
+            return _sell_dec
+        else:
+            # มีทองอยู่แล้ว → SELL อย่างเดียวเพื่อปิด position
+            _sell_amt2 = round(_force_gold * _force_buy_px)
+            _sell_dec2 = {
+                "action": "SELL",
+                "trade_amount_thb": _sell_amt2,
+                "stop_loss_price": 0,
+                "take_profit_price": 0,
+                "confidence_score": 1.0,
+                "reasoning": f"FORCE_COMPLETE_QUOTA — SELL ปิด position @ {_force_buy_px:,.0f} THB",
+            }
+            save_trade(_sell_dec2)
+            send_telegram_notification(_sell_dec2, _force_gp)
+            print(f"[FORCE] SELL {_sell_amt2} บาท — position closed")
+            return _sell_dec2
+
     # --- Market closed guard ---
     if _is_market_closed(now):
         print("[MARKET] ตลาดทองปิด — HOLD อัตโนมัติ")
