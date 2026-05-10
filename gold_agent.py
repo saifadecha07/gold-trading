@@ -34,7 +34,13 @@ _DB_IS_POSTGRES = bool(DATABASE_URL)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or ""
 FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY") or ""
-TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY") or ""
+# รองรับหลาย account: TWELVE_DATA_API_KEYS=key1,key2,...,key10
+# backward compat: ถ้าไม่มี TWELVE_DATA_API_KEYS ใช้ TWELVE_DATA_API_KEY แทน
+_TD_KEYS: list[str] = [
+    k.strip()
+    for k in (os.getenv("TWELVE_DATA_API_KEYS") or os.getenv("TWELVE_DATA_API_KEY") or "").split(",")
+    if k.strip()
+]
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or ""
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID") or ""
 TRADE_LOG_API_KEY = os.getenv("TRADE_LOG_API_KEY") or ""
@@ -56,14 +62,16 @@ _missing = [
     for k, v in [
         ("GEMINI_API_KEY", GEMINI_API_KEY),
         ("FINNHUB_API_KEY", FINNHUB_API_KEY),
-        ("TWELVE_DATA_API_KEY", TWELVE_DATA_API_KEY),
     ]
     if not v
 ]
+if not _TD_KEYS:
+    _missing.append("TWELVE_DATA_API_KEYS (หรือ TWELVE_DATA_API_KEY)")
 if _missing:
     raise EnvironmentError(
         f"Missing required environment variables: {', '.join(_missing)}"
     )
+print(f"[TD] Loaded {len(_TD_KEYS)} Twelve Data key(s)")
 
 # Telegram เป็น optional — แจ้งเตือนตอน startup แทนที่จะ fail เงียบๆ ตอน runtime
 if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
@@ -421,32 +429,42 @@ def fetch_current_gold_price() -> dict:  ### Checked
 
 # --- 2B. Twelve Data helpers (XAU/USD Gold Spot) ---
 
-# Rate limiter: ไม่เกิน 8 API calls ต่อนาที (Twelve Data free plan limit)
-_td_call_times: list = []
+# Rate limiter แบบ multi-key: แต่ละ key มี call_times แยกกัน (8 calls/min/key)
+_td_call_times: dict = {k: [] for k in _TD_KEYS}
+_td_key_index: int = 0
 _td_lock = threading.Lock()
 
 
-def _td_rate_guard() -> None:
+def _td_get_key() -> str:
     """
-    เรียกก่อนทุก Twelve Data request
-    ถ้าใน 60 วินาทีที่ผ่านมามี call ครบ 8 แล้ว → sleep จนครบ 1 นาที แล้วค่อยดำเนินการต่อ
-    Claim slot ภายใน lock เดียวกันแบบ atomic (while-loop) เพื่อป้องกัน race condition
-    ระหว่าง parallel threads ที่รันใน ThreadPoolExecutor
+    คืน Twelve Data API key ที่มี quota ว่าง (< 8 calls/min)
+    วนรอบผ่าน _TD_KEYS ทีละตัว — ถ้าทุก key เต็มให้รอ key ที่จะว่างเร็วที่สุด
+    ทำงานแบบ atomic ภายใน lock ป้องกัน race condition ใน parallel threads
     """
+    global _td_key_index
     while True:
         with _td_lock:
             now_ts = time.time()
-            _td_call_times[:] = [t for t in _td_call_times if now_ts - t < 60]
-            if len(_td_call_times) < 8:
-                _td_call_times.append(now_ts)
-                return
-            wait = 60 - (now_ts - _td_call_times[0]) + 0.2
+            for _ in range(len(_TD_KEYS)):
+                idx = _td_key_index % len(_TD_KEYS)
+                key = _TD_KEYS[idx]
+                times = _td_call_times[key]
+                times[:] = [t for t in times if now_ts - t < 60]
+                if len(times) < 8:
+                    times.append(now_ts)
+                    return key
+                _td_key_index += 1  # key นี้เต็ม → ลอง key ถัดไป
+            # ทุก key เต็ม → รอ key ที่จะว่างเร็วที่สุด
+            earliest = min(
+                _td_call_times[k][0] for k in _TD_KEYS if _td_call_times[k]
+            )
+            wait = max(0.2, 60 - (now_ts - earliest) + 0.2)
             if wait > TD_MAX_WAIT_SEC:
                 raise RuntimeError(
-                    f"[RATE LIMIT] Twelve Data wait {wait:.0f}s > TD_MAX_WAIT_SEC={TD_MAX_WAIT_SEC}s "
-                    "— API อาจ down หรือ quota หมด"
+                    f"[RATE LIMIT] Twelve Data ทุก {len(_TD_KEYS)} keys เต็ม "
+                    f"wait {wait:.0f}s > TD_MAX_WAIT_SEC={TD_MAX_WAIT_SEC}s — quota หมดหรือ API down"
                 )
-            print(f"[RATE LIMIT] Twelve Data 8/min reached — waiting {wait:.1f}s ...")
+            print(f"[RATE LIMIT] Twelve Data ทุก {len(_TD_KEYS)} key(s) เต็ม — waiting {wait:.1f}s ...")
         time.sleep(wait)
 
 
@@ -462,12 +480,11 @@ def _td_indicator(endpoint: str, interval: str, **params) -> dict:  ### Checked
     _TD_RETRIES = 3
     last_err: Exception = None
     for attempt in range(_TD_RETRIES):
-        _td_rate_guard()
         p = {
             "symbol": "XAU/USD",
             "interval": interval,
             "outputsize": 1,
-            "apikey": TWELVE_DATA_API_KEY,
+            "apikey": _td_get_key(),
             **params,
         }
         resp = requests.get(
@@ -518,17 +535,16 @@ def _td_ohlcv(interval: str, outputsize: int = 50) -> pd.DataFrame:  ### Checked
     ใช้เฉพาะสำหรับคำนวณ Fibonacci (50-period swing) และ Spread
     เนื่องจาก Twelve Data ไม่มี endpoint สำหรับทั้งสองตัวนี้
     """
-    _td_rate_guard()
-    p = {
-        "symbol": "XAU/USD",
-        "interval": interval,
-        "outputsize": outputsize,
-        "order": "ASC",
-        "apikey": TWELVE_DATA_API_KEY,
-    }
     _TD_RETRIES = 3
     last_err: Exception = None
     for attempt in range(_TD_RETRIES):
+        p = {
+            "symbol": "XAU/USD",
+            "interval": interval,
+            "outputsize": outputsize,
+            "order": "ASC",
+            "apikey": _td_get_key(),
+        }
         resp = requests.get(
             "https://api.twelvedata.com/time_series", params=p, timeout=30
         )
@@ -554,7 +570,6 @@ def _td_ohlcv(interval: str, outputsize: int = 50) -> pd.DataFrame:  ### Checked
                     f"[RETRY {attempt + 1}/{_TD_RETRIES}] Twelve Data time_series error — retry in {wait}s: {msg}"
                 )
                 time.sleep(wait)
-                _td_rate_guard()
                 continue
             raise last_err
         values = data.get("values", [])
@@ -3039,10 +3054,9 @@ EMERGENCY_REFIRE_MINUTES = int(
 
 def _fetch_xauusd_price() -> float:
     """ดึงราคา XAU/USD ปัจจุบัน — 1 API call (Twelve Data /price endpoint)"""
-    _td_rate_guard()
     resp = requests.get(
         "https://api.twelvedata.com/price",
-        params={"symbol": "XAU/USD", "apikey": TWELVE_DATA_API_KEY},
+        params={"symbol": "XAU/USD", "apikey": _td_get_key()},
         timeout=10,
     )
     resp.raise_for_status()
