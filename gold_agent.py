@@ -4188,7 +4188,7 @@ def _run_agent_impl(time_exit_hint: str = "", alpha_mode: bool = False) -> dict:
             "trade_amount_thb": 0,
             "stop_loss_price": 0,
             "take_profit_price": 0,
-            "confidence_score": 0.1,
+            "confidence_score": 0.5,
             "reasoning": _prefix + "Python HOLD — score ไม่ผ่าน threshold ข้าม LLM",
         }
     else:
