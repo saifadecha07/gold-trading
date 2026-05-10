@@ -15,9 +15,9 @@ services:
       # DATABASE_URL: postgresql://gold:gold@db:5432/gold_db
     volumes:
       - gold_data:/data   # SQLite DB persistent storage
-    depends_on:
-      db:
-        condition: service_healthy
+    # depends_on:         # ปิดไว้ — ใช้ SQLite (DATABASE_URL ไม่ได้ตั้งค่า)
+    #   db:               # เปิดใช้เมื่อสลับเป็น Postgres และ uncomment DATABASE_URL ด้านบน
+    #     condition: service_healthy
 
   # ── Optional: PostgreSQL (comment out if using SQLite) ───────────────────
   db:

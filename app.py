@@ -27,7 +27,10 @@ import gold_agent as agent
 app = Flask(__name__, static_folder=".", static_url_path="")
 CORS(app)
 
-# ─── 30-min scheduler ────────────────────────────────────────────────────────
+# ─── Scheduler ───────────────────────────────────────────────────────────────
+# fast_check_job : ทุก 5 นาที  — pre-filter ด้วย cached indicators + live price
+# alpha_job      : ทุก 45 นาที — full_check(alpha_mode) เฉพาะเมื่อ quota ครบแล้ว
+# tp_sl_monitor  : ทุก 5 นาที  — ตรวจ TP/SL hit (1 Hua Seng Heng call เท่านั้น)
 
 _next_run_at: datetime = None
 _agent_status = {"state": "idle", "error": None}  # idle | running | success | error
@@ -35,49 +38,80 @@ _scheduler_lock  = threading.Lock()   # ป้องกัน race บน _next_
 _portfolio_lock  = threading.Lock()   # serialize concurrent BUY/SELL transaction writes
 
 
-def _scheduled_run():
-    """Run agent every 30 minutes to generate trading signal."""
+def _fast_check_run():
+    """Pre-filter ทุก 5 นาที — เรียก Twelve Data + LLM เฉพาะเมื่อ fast_score สูงพอ"""
     global _next_run_at, _agent_status
     with _scheduler_lock:
         _agent_status = {"state": "running", "error": None}
     try:
-        print(f"[SCHEDULER] Running signal agent...", flush=True)
-        agent.run_agent()
+        # ตรวจ fetched_at ก่อน/หลัง เพื่อรู้ว่า run_agent() ถูก trigger จริงหรือแค่ HOLD
+        # ต้อง acquire lock ป้องกัน race กับ HTTP thread ที่อ่าน _last_run_data พร้อมกัน
+        with agent._last_run_data_lock:
+            _before = agent._last_run_data.get("fetched_at")
+        agent.fast_check()
+        with agent._last_run_data_lock:
+            _after = agent._last_run_data.get("fetched_at")
         with _scheduler_lock:
             _agent_status = {"state": "success", "error": None}
-            _market_cache.clear()  # flush stale market data so next /api/market request fetches fresh
-        print(f"[SCHEDULER] Market cache cleared.", flush=True)
+            if _after != _before:  # run_agent() ถูก trigger → flush market cache
+                _market_cache.clear()
     except Exception as e:
         with _scheduler_lock:
             _agent_status = {"state": "error", "error": str(e)}
-        print(f"[SCHEDULER ERROR] {e}", flush=True)
+        print(f"[FAST CHECK ERROR] {e}", flush=True)
     finally:
-        job = scheduler.get_job("signal_agent")
-        next_t = job.next_run_time if (job and job.next_run_time) else datetime.now(timezone.utc) + timedelta(minutes=30)
+        job = scheduler.get_job("fast_check_job")
+        next_t = job.next_run_time if (job and job.next_run_time) else datetime.now(timezone.utc) + timedelta(minutes=5)
         with _scheduler_lock:
             _next_run_at = next_t
 
 
-scheduler = BackgroundScheduler(timezone="UTC")
-scheduler.add_job(_scheduled_run, "interval", minutes=30, id="signal_agent",
-                  max_instances=1, coalesce=True,
-                  next_run_time=datetime.now(timezone.utc) + timedelta(seconds=5))
+def _alpha_run():
+    """Alpha check ทุก 45 นาที — รันเฉพาะเมื่อ quota session ครบแล้ว"""
+    session = agent.get_current_session()
+    if not session:
+        return
+    trade_count = agent.get_session_trade_count(session["quota_start"], session["quota_end"])
+    if trade_count < agent.QUOTA_MIN_TRADES:
+        print(f"[ALPHA JOB] quota {trade_count}/{agent.QUOTA_MIN_TRADES} ยังไม่ครบ — skip full_check", flush=True)
+        return
+    print(f"[ALPHA JOB] quota ครบ ({trade_count}/{agent.QUOTA_MIN_TRADES}) — trigger full_check()", flush=True)
+    try:
+        agent.full_check()
+        _market_cache.clear()
+    except Exception as e:
+        print(f"[ALPHA JOB ERROR] {e}", flush=True)
+
+
 def _tp_sl_run():
     agent.check_tp_sl_alert()
-    # ไม่ clear _market_cache ที่นี่ — ข้อมูลใน _last_run_data เปลี่ยนแค่เมื่อ run_agent() รัน
-    # _scheduled_run() จัดการ clear cache หลัง run_agent() สำเร็จแล้ว
 
+
+scheduler = BackgroundScheduler(timezone="UTC")
+
+# fast_check ทุก 5 นาที — เริ่มทันที (5 วินาทีหลัง start เพื่อรอ server พร้อม)
+scheduler.add_job(_fast_check_run, "interval", minutes=5, id="fast_check_job",
+                  max_instances=1, coalesce=True,
+                  next_run_time=datetime.now(timezone.utc) + timedelta(seconds=5))
+
+# full_check ทุก 45 นาที — quota-gated (ฟังก์ชันตรวจเองก่อนรัน)
+scheduler.add_job(_alpha_run, "interval", minutes=45, id="alpha_job",
+                  max_instances=1, coalesce=True)
+
+# TP/SL monitor ทุก 5 นาที (คงเดิม)
 scheduler.add_job(_tp_sl_run, "interval", minutes=5, id="tp_sl_monitor",
                   max_instances=1, coalesce=True)
+
 scheduler.start()
+
 # Set initial next_run_at after scheduler starts
-_job = scheduler.get_job("signal_agent")
+_job = scheduler.get_job("fast_check_job")
 if _job and _job.next_run_time:
     _next_run_at = _job.next_run_time
 
-# ─── One-time 05:55 Bangkok reset (April 30, 2026) ──────────────────────────
+# ─── Manual DB Reset (เรียกผ่าน POST /api/admin/reset เท่านั้น) ──────────────
 
-_reset_status = {"state": "pending", "ran_at": None, "error": None}
+_reset_status = {"state": "idle", "ran_at": None, "error": None}
 
 
 def _daily_reset():
@@ -107,17 +141,6 @@ def _daily_reset():
     except Exception as e:
         _reset_status = {"state": "error", "ran_at": None, "error": str(e)}
         print(f"[RESET ERROR] {e}", flush=True)
-
-
-_now_bkk = datetime.now(ZoneInfo("Asia/Bangkok"))
-_reset_run_time = datetime(2026, 4, 30, 5, 55, 0, tzinfo=ZoneInfo("Asia/Bangkok"))
-
-if _now_bkk >= _reset_run_time:
-    print("[RESET] Skip scheduling: target time has already passed.", flush=True)
-    _reset_status["state"] = "skipped"
-else:
-    scheduler.add_job(_daily_reset, "date", run_date=_reset_run_time, id="daily_reset")
-    print(f"[RESET] Scheduled one-time reset at {_reset_run_time.strftime('%Y-%m-%d %H:%M:%S')} Bangkok time", flush=True)
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -586,6 +609,19 @@ def api_portfolio():
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
+
+
+@app.route("/api/admin/reset", methods=["POST"])
+def api_admin_reset():
+    """Reset ฐานข้อมูลทั้งหมด (trades, transactions, news_cache) และตั้ง cash_balance = 1500"""
+    t = threading.Thread(target=_daily_reset, daemon=True)
+    t.start()
+    return jsonify({"ok": True, "message": "reset started"})
+
+
+@app.route("/api/admin/reset-status", methods=["GET"])
+def api_admin_reset_status():
+    return jsonify({"ok": True, "data": _reset_status})
 
 
 @app.route("/api/admin/cleanup-hold", methods=["POST"])

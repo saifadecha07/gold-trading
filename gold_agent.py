@@ -3657,6 +3657,9 @@ def _run_agent_impl(time_exit_hint: str = "", alpha_mode: bool = False) -> dict:
             ),
         }
 
+    # --- Portfolio (fetch ครั้งเดียว — reuse ทั้ง late-session guard + SL cooldown guard) ---
+    _portfolio_quick = fetch_portfolio()
+
     # --- Session & Quota check ---
     session = get_current_session(now)
     if session:
@@ -3685,7 +3688,7 @@ def _run_agent_impl(time_exit_hint: str = "", alpha_mode: bool = False) -> dict:
             quota_met
             and session["remaining_min"] <= 30
             and not _get_pending_position_from_trades(session["quota_start"])[0]
-            and fetch_portfolio().get("total_gold", 0) <= 1e-6
+            and _portfolio_quick.get("total_gold", 0) <= 1e-6
         )
         if _late_no_position:
             print(
@@ -3706,7 +3709,7 @@ def _run_agent_impl(time_exit_hint: str = "", alpha_mode: bool = False) -> dict:
 
     # --- SL Cooldown guard ---
     # หลัง SL โดน → ห้าม BUY ใหม่ SL_COOLDOWN_MINUTES นาที (ยกเว้น hard/final emergency)
-    _portfolio_quick = fetch_portfolio()
+    # _portfolio_quick ถูก fetch แล้วด้านบน (ก่อน session block) — reuse โดยไม่ fetch ซ้ำ
     _in_cooldown = (
         _sl_cooldown_until is not None
         and now_thai() < _sl_cooldown_until
@@ -4407,8 +4410,8 @@ def _compute_fast_score(row: dict, session_name: str = "Europe") -> float:
     bb_mid = float(row.get("BB_Mid") or 0)
     price = float(row.get("Close") or 0)
 
-    # BB position
-    if bb_upper > 0 and bb_lower > 0 and price > 0:
+    # BB position (bb_upper > bb_lower = valid band ป้องกัน corrupted data)
+    if bb_upper > bb_lower > 0 and price > 0:
         if price <= bb_lower:
             score += 2.0
         elif bb_mid > 0 and price <= bb_mid:
