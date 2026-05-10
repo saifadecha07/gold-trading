@@ -122,8 +122,8 @@ EMERGENCY_SCORE_THRESHOLD = int(
     os.getenv("EMERGENCY_SCORE_THRESHOLD", "2")
 )  # threshold ลดลงเมื่อ emergency + ขาด quota
 EMERGENCY_MIN_SCORE = int(
-    os.getenv("EMERGENCY_MIN_SCORE", "1")
-)  # soft emergency: force เฉพาะ score ≥ 1
+    os.getenv("EMERGENCY_MIN_SCORE", "2")
+)  # soft emergency: force เฉพาะ score ≥ 2 (hard/final bypass ทั้งหมด)
 MIN_SL_DISTANCE_THB = int(
     os.getenv("MIN_SL_DISTANCE_THB", "150")
 )  # ระยะขั้นต่ำของ SL จากราคาซื้อ (บาท) — spread แค่ 100 THB จึงลดได้
@@ -183,6 +183,11 @@ RISK_PER_TRADE_PCT = float(
     os.getenv("RISK_PER_TRADE_PCT", "3.0")
 )  # % ของเงินที่ยอมเสียต่อ trade (ATR-based sizing)
 
+# FAST CHECK — pre-filter 5 นาที ใช้ cached indicators (ไม่เรียก Twelve Data ซ้ำ)
+FAST_CHECK_SCORE_THRESHOLD = float(os.getenv("FAST_CHECK_SCORE_THRESHOLD", "3.0"))  # fast_score ขั้นต่ำก่อน trigger full agent
+FAST_CHECK_COOLDOWN_MIN = int(os.getenv("FAST_CHECK_COOLDOWN_MIN", "45"))  # cooldown หลัง trigger (นาที)
+IND_CACHE_TTL_MIN = int(os.getenv("IND_CACHE_TTL_MIN", "35"))  # cache หมดอายุหลัง 35 นาที (30m candle + buffer)
+
 # SL/TP multiplier ต่อ session (คูณกับ ATR_14)
 _SL_TP_BY_SESSION = {
     "Asia": (0.8, 1.2),  # 06:00-11:59 ตลาดนิ่ง — tight
@@ -203,6 +208,14 @@ if _DB_IS_POSTGRES:
 _last_run_data: dict = {}
 _last_run_data_lock = threading.Lock()
 _agent_lock = threading.Lock()  # ป้องกัน run_agent() วิ่งพร้อมกันจาก scheduler + check_tp_sl_alert
+
+# Indicator cache — fast_check() อ่านจากตรงนี้แทนการยิง Twelve Data ซ้ำทุก 5 นาที
+_ind_cache: dict = {"row": None, "macro": None, "news": None, "gold_thb": None, "fetched_at": None}
+_ind_cache_lock = threading.Lock()
+
+# fast_check() cooldown state
+_fast_check_state: dict = {"cooldown_until": None, "last_trigger_score": None}
+_fast_check_lock = threading.Lock()
 
 
 # ==========================================
@@ -610,10 +623,6 @@ def fetch_indicators(interval: str = "1d", outputsize: int = 60) -> tuple:  ### 
         v = _td_indicator("atr", td_int, time_period=14)
         return {"ATR_14": float(v["atr"])}
 
-    def _fetch_roc():
-        v = _td_indicator("roc", td_int, time_period=14)
-        return {"ROC_14": float(v["roc"])}
-
     def _fetch_ohlcv():
         return _td_ohlcv(td_int, outputsize=outputsize)
 
@@ -623,7 +632,6 @@ def fetch_indicators(interval: str = "1d", outputsize: int = 60) -> tuple:  ### 
         _fetch_macd,
         _fetch_bbands,
         _fetch_atr,
-        _fetch_roc,
         _fetch_ohlcv,
     ]
     df = None
@@ -1223,32 +1231,35 @@ def check_spread_limit(gold_price: dict) -> tuple:
     return spread <= SPREAD_LIMIT_THB, round(spread, 2)
 
 
-def get_session_pnl(session_start_iso: str, avg_cost: float = 0.0) -> float:
+def _calc_realized_pnl(since_iso: str) -> float:
     """
-    คำนวณ realized P&L ตั้งแต่ต้น session ปัจจุบัน
-    นับเฉพาะ SELL transactions — BUY คือเปิด position ยังไม่ใช่ขาดทุน
-    realized_pnl = (sell_price - avg_cost) × gold_weight สำหรับทุก SELL
+    คำนวณ realized P&L จาก SELL transactions ตั้งแต่ since_iso
+    แต่ละ SELL จับคู่กับ BUY ล่าสุดก่อนหน้า (by id) แทนการใช้ avg_cost ตัวเดียว
+    ป้องกัน bug: avg_cost ณ ปัจจุบัน ≠ avg_cost ณ เวลาที่ขาย
+    """
+    ph = "%s" if _DB_IS_POSTGRES else "?"
+    # correlated subquery: หา BUY ล่าสุดก่อน SELL แต่ละตัว (by id — ไม่ขึ้นกับ timestamp resolution)
+    q = f"""
+        SELECT s.gold_weight,
+               s.price_per_unit AS sell_price,
+               (SELECT b.price_per_unit FROM transactions b
+                WHERE b.type = 'BUY' AND b.id < s.id
+                ORDER BY b.id DESC LIMIT 1) AS buy_price
+        FROM transactions s
+        WHERE s.type = 'SELL' AND s.timestamp >= {ph}
+        ORDER BY s.id
     """
     conn = None
     try:
         conn = _get_db()
         if _DB_IS_POSTGRES:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                cur.execute(
-                    "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= %s AND type = 'SELL'",
-                    (session_start_iso,),
-                )
+                cur.execute(q, (since_iso,))
                 rows = [dict(r) for r in cur.fetchall()]
         else:
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= ? AND type = 'SELL'",
-                    (session_start_iso,),
-                ).fetchall()
-            ]
+            rows = [dict(r) for r in conn.execute(q, (since_iso,)).fetchall()]
     except Exception as e:
-        print(f"[WARN] get_session_pnl: {e}")
+        print(f"[WARN] _calc_realized_pnl: {e}")
         return 0.0
     finally:
         if conn:
@@ -1256,69 +1267,50 @@ def get_session_pnl(session_start_iso: str, avg_cost: float = 0.0) -> float:
 
     pnl = 0.0
     for r in rows:
-        weight = float(r["gold_weight"])
-        sell_price = float(r["price_per_unit"])
-        pnl += (sell_price - avg_cost) * weight
+        buy_price = r.get("buy_price")
+        if buy_price is None:
+            continue  # ไม่มี BUY ก่อนหน้า — ข้ามไป
+        pnl += (float(r["sell_price"]) - float(buy_price)) * float(r["gold_weight"])
     return round(pnl, 2)
+
+
+def get_session_pnl(session_start_iso: str, avg_cost: float = 0.0) -> float:
+    """
+    คำนวณ realized P&L ตั้งแต่ต้น session ปัจจุบัน
+    แต่ละ SELL จับคู่กับ BUY ล่าสุดก่อนหน้า (avg_cost parameter เก็บไว้เพื่อ backward compat)
+    """
+    return _calc_realized_pnl(session_start_iso)
 
 
 def get_daily_pnl(avg_cost: float = 0.0) -> float:
     """
     คำนวณ realized P&L วันนี้จาก transactions จริง (บาท)
-    นับเฉพาะ SELL transactions — BUY คือเปิด position ยังไม่ใช่ขาดทุน
-    realized_pnl = (sell_price - avg_cost) × gold_weight สำหรับทุก SELL วันนี้
+    แต่ละ SELL จับคู่กับ BUY ล่าสุดก่อนหน้า (avg_cost parameter เก็บไว้เพื่อ backward compat)
     """
     today_start = (
         now_thai().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
     )
-    conn = None
-    try:
-        conn = _get_db()
-        if _DB_IS_POSTGRES:
-            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                cur.execute(
-                    "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= %s AND type = 'SELL'",
-                    (today_start,),
-                )
-                rows = [dict(r) for r in cur.fetchall()]
-        else:
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT type, gold_weight, price_per_unit FROM transactions WHERE timestamp >= ? AND type = 'SELL'",
-                    (today_start,),
-                ).fetchall()
-            ]
-    except Exception as e:
-        print(f"[WARN] get_daily_pnl: {e}")
-        return 0.0
-    finally:
-        if conn:
-            conn.close()
-
-    pnl = 0.0
-    for r in rows:
-        weight = float(r["gold_weight"])
-        sell_price = float(r["price_per_unit"])
-        pnl += (sell_price - avg_cost) * weight
-    return round(pnl, 2)
+    return _calc_realized_pnl(today_start)
 
 
 def compute_sl_tp(
-    action: str, price: float, atr: float, session_name: str = None
+    action: str, price: float, atr: float, session_name: str = None, spread_thb: float = 0
 ) -> tuple:
     """
     คำนวณ SL และ TP จาก ATR ตาม session
     คืน (stop_loss_price, take_profit_price)
-    SL จะถูก enforce ให้ห่างจาก entry อย่างน้อย MIN_SL_DISTANCE_THB บาท
+    ใช้ BID (price - spread) เป็น anchor เพื่อให้ SL/TP วัดจาก market move จริง
+    ไม่ใช่จาก ASK ซึ่งทำให้ effective SL สั้นกว่าตั้งใจ (spread กิน)
     """
     sl_mult, tp_mult = _SL_TP_BY_SESSION.get(session_name, _SL_TP_DEFAULT)
+    # anchor ที่ BID — monitor ก็ใช้ BID ดังนั้น distance จาก BID = market move จริง
+    bid = price - spread_thb if action == "BUY" else price + spread_thb
     if action == "BUY":
-        sl = round(price - max(atr * sl_mult, MIN_SL_DISTANCE_THB), 2)
-        tp = round(price + max(atr * tp_mult, MIN_TP_DISTANCE_THB), 2)
+        sl = round(bid - max(atr * sl_mult, MIN_SL_DISTANCE_THB), 2)
+        tp = round(bid + max(atr * tp_mult, MIN_TP_DISTANCE_THB), 2)
     elif action == "SELL":
-        sl = round(price + max(atr * sl_mult, MIN_SL_DISTANCE_THB), 2)
-        tp = round(price - max(atr * tp_mult, MIN_TP_DISTANCE_THB), 2)
+        sl = round(bid + max(atr * sl_mult, MIN_SL_DISTANCE_THB), 2)
+        tp = round(bid - max(atr * tp_mult, MIN_TP_DISTANCE_THB), 2)
     else:
         sl, tp = 0.0, 0.0
     return sl, tp
@@ -1394,22 +1386,24 @@ def get_open_position_age() -> float:
 
 
 # ==========================================
-# 4b. HIGHER TIMEFRAME BIAS (4h / 1d)
+# 4b. HIGHER TIMEFRAME BIAS (4h / 1h)
 # ==========================================
 
-# TTL cache: 4h bias เปลี่ยนช้า — cache 30 นาที เพื่อประหยัด 6 API calls ต่อ run
+# TTL cache: 1h candle เปลี่ยนทุก 60 นาที — cache 30 นาที เพื่อให้ bias ทัน intraday
 _htf_cache: dict = {"data": None, "expires": None}
-_HTF_CACHE_TTL_MIN = int(os.getenv("HTF_CACHE_TTL_MIN", "120"))
+_HTF_CACHE_TTL_MIN = int(os.getenv("HTF_CACHE_TTL_MIN", "30"))
 
 
 def fetch_htf_bias() -> dict:
     """
-    ดึง EMA(14/30) และ MACD จาก 4h และ 1d เพื่อกำหนด Directional Bias
-    ใช้เป็น filter ป้องกันการเทรดสวน trend ใหญ่
-    คืน dict: { "4h": {...}, "1d": {...}, "bias": "BULLISH"|"BEARISH"|"NEUTRAL" }
+    ดึง EMA(14/30) จาก 4h และ 1h เพื่อกำหนด Directional Bias
+    - 1h = "ตอนนี้ใน session นี้ เทรนด์เป็นยังไง" (intraday — จับ bounce ได้เร็ว)
+    - 4h = "วันนี้โดยรวม เทรนด์เป็นยังไง" (day bias)
+    แทน 1d เพราะ 1d stale จากเมื่อวาน — ไม่สะท้อน intraday reversal
+    คืน dict: { "4h": {...}, "1h": {...}, "bias": "BULLISH"|"BEARISH"|"NEUTRAL" }
 
-    API calls: 3 calls × 2 timeframes = 6 calls
-    Cache TTL: HTF_CACHE_TTL_MIN (default 120 นาที) → ลด 6 calls เหลือ 0 ใน run ถัดไป
+    API calls: 2 calls × 2 timeframes = 4 calls
+    Cache TTL: HTF_CACHE_TTL_MIN (default 30 นาที) → 1h candle อัปเดตทุกชั่วโมง
     """
     global _htf_cache
     if (
@@ -1423,33 +1417,27 @@ def fetch_htf_bias() -> dict:
         return _htf_cache["data"]
 
     result = {}
-    for tf in ("4h", "1d"):
+    for tf in ("4h", "1h"):
         try:
             td_int = _TD_INTERVAL_MAP[tf]
             ema14 = float(_td_indicator("ema", td_int, time_period=14)["ema"])
             ema30 = float(_td_indicator("ema", td_int, time_period=30)["ema"])
-            macd_v = _td_indicator(
-                "macd", td_int, fast_period=12, slow_period=26, signal_period=9
-            )
             result[tf] = {
                 "EMA_14": ema14,
                 "EMA_30": ema30,
                 "MA_Signal": 1 if ema14 > ema30 else -1,
-                "MACD_Hist": float(macd_v["macd_hist"]),
-                "MA_Label": "GoldenCross" if ema14 > ema30 else "DeathCross",
             }
         except Exception as e:
             print(f"[WARN] HTF bias {tf}: {e}")
             result[tf] = None
 
-    # คำนวณ overall bias จาก 4h + 1d
-    # EMA crossover weight=2 (stable, long-term), MACD hist weight=1 (noisy, short-term)
-    # range: -6 to +6 — ต้องการ net ≥ +3 / ≤ -3 ถึงจะ BULLISH/BEARISH
+    # คำนวณ overall bias จาก 4h + 1h
+    # EMA crossover weight=2 per timeframe — range -4 to +4
+    # threshold ≥+3 / ≤-3: ต้องทั้ง 4h และ 1h ชี้ทิศเดียวกันจึงผ่าน (4h=+2, 1h=+2 → net=+4 BULLISH)
     net = 0
-    for tf in ("4h", "1d"):
+    for tf in ("4h", "1h"):
         if result.get(tf):
             net += result[tf]["MA_Signal"] * 2
-            net += 1 if result[tf]["MACD_Hist"] > 0 else -1
 
     bias = "BULLISH" if net >= 3 else "BEARISH" if net <= -3 else "NEUTRAL"
     result["bias"] = bias
@@ -1479,12 +1467,12 @@ def generate_htf_state(htf: dict) -> str:
     )
     lines.append("")
 
-    for tf in ("4h", "1d"):
+    for tf in ("4h", "1h"):
         d = htf.get(tf)
         if d:
+            _ma_dir = "EMA14>EMA30 (BULL)" if d["MA_Signal"] == 1 else "EMA14<EMA30 (BEAR)"
             lines.append(
-                f"{tf.upper()}: EMA14={d['EMA_14']:.2f} EMA30={d['EMA_30']:.2f} "
-                f"MA={d['MA_Label']} MACDhist={d['MACD_Hist']:.4f}"
+                f"{tf.upper()}: EMA14={d['EMA_14']:.2f} EMA30={d['EMA_30']:.2f} [{_ma_dir}]"
             )
         else:
             lines.append(f"{tf.upper()}: N/A")
@@ -1529,7 +1517,6 @@ def generate_tech_state(row):
     spread_label = (
         "WIDE" if (avg_spread > 0 and spread > avg_spread * 1.5) else "Normal"
     )
-    ma_label = "GoldenCross" if row.get("MA_Signal") == 1 else "DeathCross"
     regime = _detect_market_regime(row)
     regime_hint = (
         "→ EMA+MACD นำ | RSI>70 & BB_Upper = momentum ต่อ (ไม่ใช่ overbought)"
@@ -1539,8 +1526,8 @@ def generate_tech_state(row):
         else ""
     )
     return f"""# 1. TECHNICAL STATE (30m)
-Price={_f("Close"):.2f} RSI={_f("RSI"):.2f} MA={ma_label}
-EMA14={_f("EMA_14"):.2f} EMA30={_f("EMA_30"):.2f} MACDhist={_f("MACD_Histogram"):.4f}
+Price={_f("Close"):.2f} RSI={_f("RSI"):.2f} EMA14={_f("EMA_14"):.2f} EMA30={_f("EMA_30"):.2f}
+MACDhist={_f("MACD_Histogram"):.4f}
 BB_Upper={_f("BB_Upper"):.2f} BB_Lower={_f("BB_Lower"):.2f} ATR={_f("ATR_14"):.2f}
 Fibo50={_f("Fibo_50"):.2f} Fibo61.8={_f("Fibo_61_8"):.2f}
 Spread={spread:.2f} AvgSpread={avg_spread:.2f} [{spread_label}]
@@ -1911,7 +1898,7 @@ def create_master_prompt(
     return f"""Thai gold trading AI — Risk Validator. Python คำนวณ signal แล้ว บทบาทของคุณคือ Veto หรือ Confirm เท่านั้น
 
 # SYSTEM PRE-COMPUTATION (Python คำนวณแล้ว — ถูกต้อง 100%)
-Score    : {derived_score:+d} ({strength})
+Score    : {derived_score:+.2f} ({strength})
 HTF Bias : {htf_bias}
 Regime   : {regime}
 Signal   : {python_signal}  {threshold_status}
@@ -2033,32 +2020,38 @@ def _derive_signal_score(
         rsi_score = -1.0
     elif rsi < 40:
         rsi_score = 1.0
-    score += rsi_score * p["rsi_wt"]
+    _rsi_contrib = rsi_score * p["rsi_wt"]
+    score += _rsi_contrib
 
     # --- Bollinger Band (regime-aware) — ไม่คูณ weight เป็น price-level signal ---
     bb_upper = float(row.get("BB_Upper") or 0)
     bb_lower = float(row.get("BB_Lower") or 0)
     price = float(row.get("Close") or 0)
+    _bb_contrib = 0.0
     if bb_upper > 0 and bb_lower > 0 and price > 0:
         if _regime == "TRENDING":
             if price <= bb_lower:
-                score += 1.0  # support bounce ใน trend
+                _bb_contrib = 1.0  # support bounce ใน trend
         else:  # RANGING
             if price <= bb_lower:
-                score += 2.0
+                _bb_contrib = 2.0
             elif price >= bb_upper:
-                score -= 2.0
+                _bb_contrib = -2.0
+    # Cap combined RSI+BB ≤ -4.0 ใน RANGING — ป้องกัน event เดียว (RSI OB + BB Upper) ทำ score ติดลบเกิน
+    if _regime == "RANGING" and _rsi_contrib + _bb_contrib < -4.0:
+        _bb_contrib = -4.0 - _rsi_contrib
+    score += _bb_contrib
 
     # --- Macro × macro_wt ---
     macro_score = 0.0
     if macro:
         roc_dxy = macro.get("ROC_DXY")
         if isinstance(roc_dxy, (int, float)):
-            macro_score += 1.0 if roc_dxy < 0 else -1.0  # DXY ลด → ทองขึ้น
+            macro_score += 0.5 if roc_dxy < 0 else -0.5  # DXY ลด → ทองขึ้น (ลด weight ครึ่ง — correlate สูงกับ USDTHB)
 
         roc_usdthb = macro.get("ROC_USD_THB")
         if isinstance(roc_usdthb, (int, float)):
-            macro_score += 1.0 if roc_usdthb > 0 else -1.0  # USD/THB สูง → ทองไทยแพง
+            macro_score += 0.5 if roc_usdthb > 0 else -0.5  # USD/THB สูง → ทองไทยแพง (ลด weight ครึ่ง)
 
         vix = macro.get("VIX")
         if isinstance(vix, (int, float)):
@@ -2068,18 +2061,18 @@ def _derive_signal_score(
                 macro_score -= 1.0   # risk-on → ลด safe-haven
     score += macro_score * p["macro_wt"]
 
-    # --- News — clamp ±3 ---
+    # --- News — clamp ±2 (ลดจาก ±3 เพราะ compound กับ VIX ทำให้ bearish bias สูงเกิน) ---
     if news_score != 0:
-        score += max(-3.0, min(3.0, float(news_score)))
+        score += max(-2.0, min(2.0, float(news_score)))
 
     # --- HTF Bias Multiplier ---
     _htf_mult = {"BULLISH": 1.2, "NEUTRAL": 1.0, "BEARISH": 0.8}
     score *= _htf_mult.get(htf_bias, 1.0)
 
-    return int(round(score))
+    return round(score, 2)
 
 
-def _score_to_action(score: int, threshold: int = 2) -> str:
+def _score_to_action(score: float, threshold: float = 2.0) -> str:
     if score >= threshold:
         return "BUY"
     if score <= -threshold:
@@ -2097,7 +2090,7 @@ def validate_llm_decision(
     is_emergency: bool = False,  # True = bypass spread limit (end-of-session emergency)
     total_gold: float = 0.0,  # น้ำหนักทองที่ถืออยู่ — ใช้ enforce position stacking rule
     avg_cost: float = 0.0,  # ราคาทุนเฉลี่ยของ position — ใช้ check double BUY loss
-    score_threshold: int = 2,  # ขั้นต่ำของ derived score ที่อนุญาตให้ BUY/SELL
+    score_threshold: float = 2.0,  # ขั้นต่ำของ derived score ที่อนุญาตให้ BUY/SELL
     news_score: int = 0,  # net sentiment score จาก fetch_news_with_sentiment()
     htf_bias: str = "NEUTRAL",  # HTF bias สำหรับ RSI weight adjustment
     python_signal: str = "HOLD",  # pre-computed signal จาก Python — LLM ห้าม upgrade
@@ -2302,15 +2295,15 @@ def validate_llm_decision(
     derived_action = _score_to_action(derived)
     if action == "BUY" and derived < score_threshold and not is_emergency:
         errors.append(
-            f"Score ไม่ผ่าน threshold: derived={derived:+d} < +{score_threshold} ที่ phase นี้กำหนด"
+            f"Score ไม่ผ่าน threshold: derived={derived:+.2f} < +{score_threshold} ที่ phase นี้กำหนด"
         )
     elif action == "SELL" and derived > -score_threshold and not is_emergency and not time_exit_mode:
         errors.append(
-            f"Score ไม่ผ่าน threshold: derived={derived:+d} > -{score_threshold} ที่ phase นี้กำหนด"
+            f"Score ไม่ผ่าน threshold: derived={derived:+.2f} > -{score_threshold} ที่ phase นี้กำหนด"
         )
     elif action != "HOLD" and derived_action != action:
         warnings.append(
-            f"Score mismatch: derived={derived:+d} → '{derived_action}' แต่ LLM ส่ง '{action}'"
+            f"Score mismatch: derived={derived:+.2f} → '{derived_action}' แต่ LLM ส่ง '{action}'"
         )
 
     if errors:
@@ -2323,7 +2316,7 @@ def validate_llm_decision(
             print(f"[VALIDATOR WARN] {w}")
 
     print(
-        f"[VALIDATOR] PASSED — action={action}, amount={trade_amt:,.0f}฿, score={derived:+d}, conf={conf:.0%}, SL={sl:.2f}, TP={tp:.2f}"
+        f"[VALIDATOR] PASSED — action={action}, amount={trade_amt:,.0f}฿, score={derived:+.2f}, conf={conf:.0%}, SL={sl:.2f}, TP={tp:.2f}"
     )
     return decision
 
@@ -3617,17 +3610,17 @@ def get_recent_win_rate(n: int = 10) -> float | None:
 # ==========================================
 # 10. MAIN AGENT RUNNER
 # ==========================================
-def run_agent(time_exit_hint: str = "") -> dict:
+def run_agent(time_exit_hint: str = "", alpha_mode: bool = False) -> dict:
     if not _agent_lock.acquire(blocking=False):
         print("[run_agent] ⚠️ already running — skip concurrent call")
         return {"action": "HOLD", "trade_amount_thb": 0, "stop_loss_price": 0, "take_profit_price": 0, "confidence_score": 0.0, "reasoning": "run_agent already running"}
     try:
-        return _run_agent_impl(time_exit_hint)
+        return _run_agent_impl(time_exit_hint, alpha_mode)
     finally:
         _agent_lock.release()
 
 
-def _run_agent_impl(time_exit_hint: str = "") -> dict:
+def _run_agent_impl(time_exit_hint: str = "", alpha_mode: bool = False) -> dict:
     sep = "=" * 55
     now = now_thai()
     print(f"\n{sep}")
@@ -3858,6 +3851,16 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
             "fetched_at": now_thai(),
         }
 
+    # อัพเดท indicator cache — fast_check() ใช้แทนการเรียก Twelve Data ซ้ำ
+    with _ind_cache_lock:
+        _ind_cache.update({
+            "row": row,
+            "macro": macro,
+            "gold_thb": gold_thb,
+            "news": news,
+            "fetched_at": now_thai(),
+        })
+
     # Win Rate alert ย้ายไป check_tp_sl_alert() แล้ว (ส่งตี 2 วันละครั้ง)
 
     # --- TIME-EXIT rule ---
@@ -3993,7 +3996,7 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
         htf_state = generate_htf_state(_htf_cache["data"])
         _htf_bias = _htf_cache["data"].get("bias", "NEUTRAL")
     else:
-        print("[5a]  Fetching HTF bias (4h / 1d)...")
+        print("[5a]  Fetching HTF bias (4h / 1h)...")
         try:
             htf = fetch_htf_bias()
             htf_state = generate_htf_state(htf)
@@ -4056,6 +4059,11 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
         print(
             f"[CONSEC SL] {_consec_sl_count} SL ติดกัน — ขึ้น score_threshold เป็น {_base_thresh}"
         )
+
+    # --- Alpha mode: full_check() หลัง quota ครบ — ต้องการ setup คุณภาพสูงกว่าปกติ ---
+    if alpha_mode and not is_emergency:
+        _base_thresh = max(_base_thresh, ALPHA_SCORE_THRESHOLD)
+        print(f"[FULL CHECK] alpha_mode — threshold ยกขึ้นเป็น {_base_thresh}")
 
     # --- Item 1: PRE-CLOSE Decision ---
     global _pre_close_fired_ts
@@ -4144,50 +4152,64 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     )
     _python_signal = _score_to_action(_derived_score, _base_thresh)
     _regime = _detect_market_regime(row)
-    print(f"[PRE-COMPUTE] score={_derived_score:+d} signal={_python_signal} regime={_regime} htf={_htf_bias}")
+    print(f"[PRE-COMPUTE] score={_derived_score:+.2f} signal={_python_signal} regime={_regime} htf={_htf_bias}")
 
-    prompt = create_master_prompt(
-        tech_state,
-        macro_state,
-        news_state,
-        history_state,
-        portfolio_state,
-        session_state,
-        htf_state,
-        derived_score=_derived_score,
-        python_signal=_python_signal,
-        regime=_regime,
-        htf_bias=_htf_bias,
-        score_threshold=_base_thresh,
-        time_exit_hint=time_exit_hint,
-    )
-
-    decision = call_llm_with_retry(
-        prompt,
-        row,
-        price,
-        macro,
-        cash_balance,
-        gold_price=gold_thb,
-        is_emergency=is_emergency,
-        total_gold=portfolio.get("total_gold", 0.0),
-        avg_cost=portfolio.get("avg_cost", 0.0),
-        score_threshold=_base_thresh,
-        news_score=_news_score,
-        htf_bias=_htf_bias,
-        python_signal=_python_signal,
-        time_exit_mode=bool(time_exit_hint),
-        session_name=session["name"] if session else "Europe",
-    )
-
-    # Inject Python-computed S1/S2/S3 prefix เข้า reasoning ให้ครบ format เดิม
     _prefix = (
         f"[S1 HTF:{_htf_bias}] "
-        f"[S2 score: {_derived_score:+d} ({_python_signal})] "
+        f"[S2 score: {_derived_score:+.2f} ({_python_signal})] "
         f"[S3 regime:{_regime} threshold:{_base_thresh}] "
     )
-    if "reasoning" in decision:
-        decision["reasoning"] = _prefix + decision["reasoning"]
+
+    # --- LLM Skip Gate ---
+    # LLM ทำหน้าที่ Veto เท่านั้น ถ้า python_signal=HOLD และไม่มี pre-close context
+    # → ไม่มีอะไรให้ Veto → ข้าม LLM ประหยัด API cost
+    # Emergency: ข้ามได้เช่นกัน — override block หลัง decision จัดการเองอยู่แล้ว
+    if _python_signal == "HOLD" and not _pre_close_context:
+        print(f"[SKIP LLM] score={_derived_score:+.2f} → HOLD — ไม่มีอะไรให้ Veto ข้าม LLM")
+        decision = {
+            "action": "HOLD",
+            "trade_amount_thb": 0,
+            "stop_loss_price": 0,
+            "take_profit_price": 0,
+            "confidence_score": 0.1,
+            "reasoning": _prefix + "Python HOLD — score ไม่ผ่าน threshold ข้าม LLM",
+        }
+    else:
+        prompt = create_master_prompt(
+            tech_state,
+            macro_state,
+            news_state,
+            history_state,
+            portfolio_state,
+            session_state,
+            htf_state,
+            derived_score=_derived_score,
+            python_signal=_python_signal,
+            regime=_regime,
+            htf_bias=_htf_bias,
+            score_threshold=_base_thresh,
+            time_exit_hint=time_exit_hint,
+        )
+
+        decision = call_llm_with_retry(
+            prompt,
+            row,
+            price,
+            macro,
+            cash_balance,
+            gold_price=gold_thb,
+            is_emergency=is_emergency,
+            total_gold=portfolio.get("total_gold", 0.0),
+            avg_cost=portfolio.get("avg_cost", 0.0),
+            score_threshold=_base_thresh,
+            news_score=_news_score,
+            htf_bias=_htf_bias,
+            python_signal=_python_signal,
+            time_exit_mode=bool(time_exit_hint),
+            session_name=session["name"] if session else "Europe",
+        )
+        if "reasoning" in decision:
+            decision["reasoning"] = _prefix + decision["reasoning"]
 
     # --- Emergency HOLD override: quota ไม่ครบ + LLM ยัง HOLD → บังคับ BUY/SELL ---
     # Soft emergency (30-15 นาที): force เฉพาะ score ≥ EMERGENCY_MIN_SCORE
@@ -4223,7 +4245,7 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
             )
         elif _is_soft_emergency and _derived_score < EMERGENCY_MIN_SCORE:
             print(
-                f"[SOFT EMERGENCY] score={_derived_score:+d} < EMERGENCY_MIN_SCORE={EMERGENCY_MIN_SCORE} "
+                f"[SOFT EMERGENCY] score={_derived_score:+.2f} < EMERGENCY_MIN_SCORE={EMERGENCY_MIN_SCORE} "
                 f"— ไม่ force trade เพราะสัญญาณแย่เกินไป"
             )
         else:
@@ -4235,14 +4257,14 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
                 else "SOFT"
             )
             print(
-                f"[{tier} EMERGENCY] LLM HOLD แต่ quota ไม่ครบ ({trade_count}/{QUOTA_MIN_TRADES}) score={_derived_score:+d} — บังคับ {_forced}"
+                f"[{tier} EMERGENCY] LLM HOLD แต่ quota ไม่ครบ ({trade_count}/{QUOTA_MIN_TRADES}) score={_derived_score:+.2f} — บังคับ {_forced}"
             )
             decision["action"] = _forced
             decision["trade_amount_thb"] = MIN_TRADE_AMOUNT_THB
             decision["confidence_score"] = 0.6
             decision["reasoning"] = (
                 f"{tier} EMERGENCY override: quota {trade_count}/{QUOTA_MIN_TRADES} ไม่ครบ "
-                f"เหลือ {session['remaining_min']:.0f} นาที score={_derived_score:+d} — บังคับ {_forced} เพื่อให้ครบ quota"
+                f"เหลือ {session['remaining_min']:.0f} นาที score={_derived_score:+.2f} — บังคับ {_forced} เพื่อให้ครบ quota"
             )
             # ติด flag tier เพื่อให้ SL/TP override รู้ว่าต้องใช้ระยะแคบแค่ไหน
             decision["_emergency_tier"] = tier
@@ -4255,34 +4277,21 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
         _entry_thb = (
             current_gold_thb if (current_gold_thb and current_gold_thb > 0) else price
         )
+        # spread สำหรับ BID anchor — monitor ใช้ BID ดังนั้น SL/TP ต้องวัดจาก BID ด้วย
+        _spread = abs(gold_thb["sell"] - gold_thb["buy"]) if gold_thb else 0
+        _bid_entry = _entry_thb - _spread  # BID ณ เวลา BUY = ASK - spread
 
         if _emerg_tier == "FINAL":
             # 5 นาทีสุดท้าย: SL/TP แคบมาก ปิดเร็วจาก price noise
-            _sl = (
-                round(_entry_thb - FINAL_SL_THB, 2)
-                if _action == "BUY"
-                else round(_entry_thb + FINAL_SL_THB, 2)
-            )
-            _tp = (
-                round(_entry_thb + FINAL_TP_THB, 2)
-                if _action == "BUY"
-                else round(_entry_thb - FINAL_TP_THB, 2)
-            )
+            _sl = round(_bid_entry - FINAL_SL_THB, 2)
+            _tp = round(_bid_entry + FINAL_TP_THB, 2)
             print(
                 f"[SL/TP] FINAL EMERGENCY — SL={FINAL_SL_THB} THB, TP={FINAL_TP_THB} THB (ปิดเร็ว)"
             )
         elif _emerg_tier in ("HARD", "SOFT"):
             # 15-5 นาที: tight SL/TP สำหรับ emergency
-            _sl = (
-                round(_entry_thb - EMERGENCY_SL_THB, 2)
-                if _action == "BUY"
-                else round(_entry_thb + EMERGENCY_SL_THB, 2)
-            )
-            _tp = (
-                round(_entry_thb + EMERGENCY_TP_THB, 2)
-                if _action == "BUY"
-                else round(_entry_thb - EMERGENCY_TP_THB, 2)
-            )
+            _sl = round(_bid_entry - EMERGENCY_SL_THB, 2)
+            _tp = round(_bid_entry + EMERGENCY_TP_THB, 2)
             print(
                 f"[SL/TP] {_emerg_tier} EMERGENCY — SL={EMERGENCY_SL_THB} THB, TP={EMERGENCY_TP_THB} THB (tight)"
             )
@@ -4295,7 +4304,7 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
                     _atr_thb = _atr * (current_gold_thb / price)
                 else:
                     _atr_thb = _atr
-                _sl, _tp = compute_sl_tp(_action, _entry_thb, _atr_thb, _session_name)
+                _sl, _tp = compute_sl_tp(_action, _entry_thb, _atr_thb, _session_name, _spread)
                 _sl_m, _tp_m = _SL_TP_BY_SESSION.get(_session_name, _SL_TP_DEFAULT)
                 print(
                     f"[SL/TP] ATR-based (session={_session_name}, SL={_sl_m}×ATR, TP={_tp_m}×ATR)"
@@ -4379,6 +4388,152 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     # execute_trade ถูกปิดไว้ — ให้ผู้ใช้บันทึก transaction เองในหน้า Transaction
     decision.pop("_warnings", None)
     return decision
+
+
+# ==========================================
+# 11. FAST CHECK & FULL CHECK
+# ==========================================
+
+def _compute_fast_score(row: dict, session_name: str = "Europe") -> float:
+    """
+    Pre-filter score จาก cached 30m indicators — ไม่เรียก API ใหม่
+    ใช้ BB position + RSI เท่านั้น  ช่วง: -4 ถึง +4
+    ≥ +3 = BUY zone แรง, ≤ -3 = SELL zone แรง
+    """
+    score = 0.0
+    rsi = float(row.get("RSI", 50))
+    bb_upper = float(row.get("BB_Upper") or 0)
+    bb_lower = float(row.get("BB_Lower") or 0)
+    bb_mid = float(row.get("BB_Mid") or 0)
+    price = float(row.get("Close") or 0)
+
+    # BB position
+    if bb_upper > 0 and bb_lower > 0 and price > 0:
+        if price <= bb_lower:
+            score += 2.0
+        elif bb_mid > 0 and price <= bb_mid:
+            score += 1.0
+        elif price >= bb_upper:
+            score -= 2.0
+        elif bb_mid > 0 and price >= bb_mid:
+            score -= 1.0
+
+    # RSI mean-reversion
+    if rsi < 30:
+        score += 2.0
+    elif rsi < 45:
+        score += 1.0
+    elif rsi > 70:
+        score -= 2.0
+    elif rsi > 55:
+        score -= 1.0
+
+    return round(score, 2)
+
+
+def fast_check() -> dict:
+    """
+    Pre-filter ทุก 5 นาที: ใช้ cached 30m indicators + live price จาก Hua Seng Heng
+    ไม่เรียก Twelve Data / LLM เพิ่มเติม ถ้า fast_score ต่ำกว่า threshold
+    ถ้า fast_score >= FAST_CHECK_SCORE_THRESHOLD → trigger run_agent() เต็มรูปแบบ
+    มี cooldown 45 นาที หลัง trigger — break cooldown เมื่อ |score| เพิ่มขึ้น
+    """
+    now = now_thai()
+
+    # ตรวจ indicator cache
+    with _ind_cache_lock:
+        cached_row = _ind_cache.get("row")
+        fetched_at = _ind_cache.get("fetched_at")
+
+    cache_age_min = (
+        (now - fetched_at).total_seconds() / 60
+        if fetched_at else 9999
+    )
+
+    # cache ว่างหรือเก่าเกิน TTL → ต้อง run full agent เพื่อ refresh
+    if cached_row is None or cache_age_min > IND_CACHE_TTL_MIN:
+        print(f"[FAST CHECK] cache ว่างหรือเก่า {cache_age_min:.0f} min > {IND_CACHE_TTL_MIN} min — trigger full run")
+        return run_agent()
+
+    # Live price จาก Hua Seng Heng (ไม่นับ Twelve Data quota)
+    try:
+        gold_thb_live = fetch_current_gold_price()
+        live_bid = gold_thb_live["buy"]
+        live_ask = gold_thb_live["sell"]
+    except Exception as e:
+        print(f"[FAST CHECK] Live price failed: {e} — HOLD")
+        return {
+            "action": "HOLD", "trade_amount_thb": 0,
+            "stop_loss_price": 0, "take_profit_price": 0,
+            "confidence_score": 0.0,
+            "reasoning": f"fast_check: live price error — {e}",
+        }
+
+    # Session guard
+    session = get_current_session(now)
+    if session is None:
+        return {
+            "action": "HOLD", "trade_amount_thb": 0,
+            "stop_loss_price": 0, "take_profit_price": 0,
+            "confidence_score": 0.0,
+            "reasoning": "fast_check: นอก session — ตลาดปิด",
+        }
+
+    fast_score = _compute_fast_score(cached_row, session["name"])
+    print(
+        f"[FAST CHECK] {now.strftime('%H:%M:%S')} | "
+        f"BID={live_bid:,.0f} ASK={live_ask:,.0f} THB | "
+        f"fast_score={fast_score:+.2f} | cache_age={cache_age_min:.0f}min"
+    )
+
+    # Cooldown — break ถ้า |score| เพิ่มขึ้น (สัญญาณแรงขึ้น)
+    with _fast_check_lock:
+        cd_until = _fast_check_state.get("cooldown_until")
+        last_score = _fast_check_state.get("last_trigger_score")
+
+    in_cooldown = cd_until is not None and now < cd_until
+    score_improved = last_score is not None and abs(fast_score) > abs(last_score)
+
+    if in_cooldown and not score_improved:
+        cd_min = (cd_until - now).total_seconds() / 60
+        print(f"[FAST CHECK] cooldown {cd_min:.0f} min เหลือ (score ไม่เพิ่ม) — HOLD")
+        return {
+            "action": "HOLD", "trade_amount_thb": 0,
+            "stop_loss_price": 0, "take_profit_price": 0,
+            "confidence_score": 0.1,
+            "reasoning": f"fast_check cooldown: {cd_min:.0f} min เหลือ (score={fast_score:+.2f})",
+        }
+
+    if in_cooldown and score_improved:
+        print(f"[FAST CHECK] cooldown break! |score| {abs(last_score):.2f} → {abs(fast_score):.2f}")
+
+    # Pre-filter: score ต่ำเกินไป → HOLD ทันที ไม่เรียก LLM
+    if abs(fast_score) < FAST_CHECK_SCORE_THRESHOLD:
+        print(f"[FAST CHECK] |fast_score|={abs(fast_score):.2f} < {FAST_CHECK_SCORE_THRESHOLD} — HOLD ไม่ trigger full check")
+        return {
+            "action": "HOLD", "trade_amount_thb": 0,
+            "stop_loss_price": 0, "take_profit_price": 0,
+            "confidence_score": 0.1,
+            "reasoning": f"fast_check: score {fast_score:+.2f} ไม่ผ่าน threshold {FAST_CHECK_SCORE_THRESHOLD}",
+        }
+
+    # score ผ่าน → ตั้ง cooldown แล้ว trigger full agent
+    with _fast_check_lock:
+        _fast_check_state["cooldown_until"] = now + timedelta(minutes=FAST_CHECK_COOLDOWN_MIN)
+        _fast_check_state["last_trigger_score"] = fast_score
+
+    print(f"[FAST CHECK] fast_score={fast_score:+.2f} >= {FAST_CHECK_SCORE_THRESHOLD} → trigger run_agent()")
+    return run_agent()
+
+
+def full_check() -> dict:
+    """
+    Alpha-quality check หลัง quota ครบ (ทุก 45 นาที)
+    ใช้ threshold สูง (ALPHA_SCORE_THRESHOLD) — หาเฉพาะ setup คุณภาพสูง
+    LLM ตอบ HOLD → cooldown อยู่ใน run_agent() เดิม (LLM Skip Gate)
+    """
+    print("[FULL CHECK] Alpha mode — threshold สูง (quota ครบแล้ว)")
+    return run_agent(alpha_mode=True)
 
 
 # ==========================================
