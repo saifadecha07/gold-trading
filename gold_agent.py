@@ -4627,6 +4627,7 @@ def fast_check() -> dict:
         fetched_at = _ind_cache.get("fetched_at")
         cached_macro = _ind_cache.get("macro")
         cached_news = _ind_cache.get("news")
+        cached_gold_thb = _ind_cache.get("gold_thb")  # ราคา THB ตอนที่ build cache
 
     cache_age_min = (
         (now - fetched_at).total_seconds() / 60
@@ -4665,9 +4666,19 @@ def fast_check() -> dict:
         }
 
     _cached_news_score = cached_news.get("sentiment_score", 0) if cached_news else 0
+
+    # live_bid อยู่ในหน่วย THB, BB bands อยู่ในหน่วย USD — แปลงโดยใช้ ratio จาก cache
+    # ratio = Close_USD / gold_thb_buy ตอน build cache (ทั้งคู่เป็นเวลาเดียวกัน → ratio แม่น)
+    _cached_close_usd = float(cached_row.get("Close", 0)) if cached_row else 0
+    _cached_gold_buy_thb = float((cached_gold_thb or {}).get("buy", 0))
+    if _cached_close_usd > 0 and _cached_gold_buy_thb > 0:
+        live_bid_usd = live_bid * (_cached_close_usd / _cached_gold_buy_thb)
+    else:
+        live_bid_usd = _cached_close_usd  # fallback: ใช้ Close เดิม
+
     fast_score = _compute_fast_score(
         cached_row, session["name"],
-        live_bid=live_bid,
+        live_bid=live_bid_usd,   # ส่ง USD equivalent แทน THB
         macro=cached_macro,
         news_score=_cached_news_score,
     )
