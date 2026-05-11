@@ -225,6 +225,10 @@ _ind_cache_lock = threading.Lock()
 _fast_check_state: dict = {"cooldown_until": None, "last_trigger_score": None}
 _fast_check_lock = threading.Lock()
 
+# full_check() cooldown state (B-02)
+_full_check_cooldown_until: datetime = None
+_full_check_lock = threading.Lock()
+
 
 # ==========================================
 # 1. DATABASE
@@ -4411,20 +4415,26 @@ def _run_agent_impl(time_exit_hint: str = "", alpha_mode: bool = False) -> dict:
 # 11. FAST CHECK & FULL CHECK
 # ==========================================
 
-def _compute_fast_score(row: dict, session_name: str = "Europe") -> float:
+def _compute_fast_score(
+    row: dict,
+    session_name: str = "Europe",
+    live_bid: float = 0.0,
+    macro: dict = None,
+    news_score: int = 0,
+) -> float:
     """
-    Pre-filter score จาก cached 30m indicators — ไม่เรียก API ใหม่
-    ใช้ BB position + RSI เท่านั้น  ช่วง: -4 ถึง +4
-    ≥ +3 = BUY zone แรง, ≤ -3 = SELL zone แรง
+    Pre-filter score จาก cached indicators + live price — ไม่เรียก API ใหม่
+    BB + RSI + Macro(simplified) + News  ช่วง: ~-7 ถึง +7
+    ≥ +3 = BUY zone, ≤ -3 = SELL zone
     """
     score = 0.0
     rsi = float(row.get("RSI", 50))
     bb_upper = float(row.get("BB_Upper") or 0)
     bb_lower = float(row.get("BB_Lower") or 0)
     bb_mid = float(row.get("BB_Mid") or 0)
-    price = float(row.get("Close") or 0)
+    price = live_bid if live_bid > 0 else float(row.get("Close") or 0)
 
-    # BB position (bb_upper > bb_lower = valid band ป้องกัน corrupted data)
+    # BB position
     if bb_upper > bb_lower > 0 and price > 0:
         if price <= bb_lower:
             score += 2.0
@@ -4445,6 +4455,22 @@ def _compute_fast_score(row: dict, session_name: str = "Europe") -> float:
     elif rsi > 55:
         score -= 1.0
 
+    # Macro (simplified — ป้องกัน false trigger เมื่อ DXY พุง / VIX ต่ำ)
+    if macro:
+        roc_dxy = macro.get("ROC_DXY")
+        if isinstance(roc_dxy, (int, float)):
+            score += 0.5 if roc_dxy < 0 else -0.5
+        roc_usdthb = macro.get("ROC_USD_THB")
+        if isinstance(roc_usdthb, (int, float)):
+            score += 0.5 if roc_usdthb > 0 else -0.5
+        vix = macro.get("VIX")
+        if isinstance(vix, (int, float)):
+            score += 1.0 if vix > 20 else (-1.0 if vix < 15 else 0.0)
+
+    # News sentiment (clamp ±1 เพื่อไม่ให้ dominate)
+    if news_score != 0:
+        score += max(-1.0, min(1.0, float(news_score)))
+
     return round(score, 2)
 
 
@@ -4461,6 +4487,8 @@ def fast_check() -> dict:
     with _ind_cache_lock:
         cached_row = _ind_cache.get("row")
         fetched_at = _ind_cache.get("fetched_at")
+        cached_macro = _ind_cache.get("macro")
+        cached_news = _ind_cache.get("news")
 
     cache_age_min = (
         (now - fetched_at).total_seconds() / 60
@@ -4498,7 +4526,13 @@ def fast_check() -> dict:
             "reasoning": "fast_check: นอก session — ตลาดปิด",
         }
 
-    fast_score = _compute_fast_score(cached_row, session["name"])
+    _cached_news_score = cached_news.get("sentiment_score", 0) if cached_news else 0
+    fast_score = _compute_fast_score(
+        cached_row, session["name"],
+        live_bid=live_bid,
+        macro=cached_macro,
+        news_score=_cached_news_score,
+    )
     print(
         f"[FAST CHECK] {now.strftime('%H:%M:%S')} | "
         f"BID={live_bid:,.0f} ASK={live_ask:,.0f} THB | "
@@ -4511,7 +4545,7 @@ def fast_check() -> dict:
         last_score = _fast_check_state.get("last_trigger_score")
 
     in_cooldown = cd_until is not None and now < cd_until
-    score_improved = last_score is not None and abs(fast_score) > abs(last_score)
+    score_improved = last_score is not None and abs(fast_score) >= abs(last_score) + 1.0
 
     if in_cooldown and not score_improved:
         cd_min = (cd_until - now).total_seconds() / 60
@@ -4553,10 +4587,35 @@ def full_check() -> dict:
     """
     Alpha-quality check หลัง quota ครบ (ทุก 45 นาที)
     ใช้ threshold สูง (ALPHA_SCORE_THRESHOLD) — หาเฉพาะ setup คุณภาพสูง
-    LLM ตอบ HOLD → cooldown อยู่ใน run_agent() เดิม (LLM Skip Gate)
+    - LLM ตอบ HOLD   → cooldown 45 นาที (ไม่รันซ้ำเร็ว)
+    - LLM ตอบ BUY/SELL → cooldown 6 ชั่วโมง + set fast_check cooldown (M-01)
     """
+    global _full_check_cooldown_until
+    now = now_thai()
+
+    with _full_check_lock:
+        if _full_check_cooldown_until and now < _full_check_cooldown_until:
+            cd_min = (_full_check_cooldown_until - now).total_seconds() / 60
+            print(f"[FULL CHECK] cooldown {cd_min:.0f} min เหลือ — skip")
+            return {"action": "HOLD", "trade_amount_thb": 0, "stop_loss_price": 0,
+                    "take_profit_price": 0, "confidence_score": 0.5,
+                    "reasoning": f"full_check cooldown: {cd_min:.0f} min เหลือ"}
+
     print("[FULL CHECK] Alpha mode — threshold สูง (quota ครบแล้ว)")
-    return run_agent(alpha_mode=True)
+    result = run_agent(alpha_mode=True)
+
+    action = result.get("action", "HOLD")
+    with _full_check_lock:
+        if action in ("BUY", "SELL"):
+            _full_check_cooldown_until = now + timedelta(hours=6)
+            # M-01: coordinate กับ fast_check — ไม่ให้ trigger run_agent() ซ้ำ
+            with _fast_check_lock:
+                _fast_check_state["cooldown_until"] = now + timedelta(hours=6)
+                _fast_check_state["last_trigger_score"] = 4.0
+        else:
+            _full_check_cooldown_until = now + timedelta(minutes=45)
+
+    return result
 
 
 # ==========================================
