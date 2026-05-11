@@ -98,9 +98,10 @@ scheduler.add_job(_fast_check_run, "interval", minutes=5, id="fast_check_job",
 scheduler.add_job(_alpha_run, "interval", minutes=45, id="alpha_job",
                   max_instances=1, coalesce=True)
 
-# TP/SL monitor ทุก 5 นาที (คงเดิม)
+# TP/SL monitor ทุก 5 นาที — stagger 2.5 นาทีไม่ให้ชนกับ fast_check_job
 scheduler.add_job(_tp_sl_run, "interval", minutes=5, id="tp_sl_monitor",
-                  max_instances=1, coalesce=True)
+                  max_instances=1, coalesce=True,
+                  next_run_time=datetime.now(timezone.utc) + timedelta(minutes=2, seconds=30))
 
 scheduler.start()
 

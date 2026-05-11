@@ -4424,8 +4424,8 @@ def _compute_fast_score(
 ) -> float:
     """
     Pre-filter score จาก cached indicators + live price — ไม่เรียก API ใหม่
-    BB + RSI + Macro(simplified) + News  ช่วง: ~-7 ถึง +7
-    ≥ +3 = BUY zone, ≤ -3 = SELL zone
+    BB(±2) + RSI(±2) + Macro(±2) + News(±1)  ช่วง: ~-7 ถึง +7
+    ≥ +3.0 = trigger full run_agent(), ≤ -3.0 = trigger full run_agent()
     """
     score = 0.0
     rsi = float(row.get("RSI", 50))
