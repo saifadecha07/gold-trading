@@ -28,8 +28,7 @@ app = Flask(__name__, static_folder=".", static_url_path="")
 CORS(app)
 
 # ─── Scheduler ───────────────────────────────────────────────────────────────
-# fast_check_job : ทุก 5 นาที  — pre-filter ด้วย cached indicators + live price
-# alpha_job      : ทุก 45 นาที — full_check(alpha_mode) เฉพาะเมื่อ quota ครบแล้ว
+# agent_job      : ทุก 30 นาที — full run_agent() ดึง indicator ใหม่ + LLM ทุกรอบ
 # tp_sl_monitor  : ทุก 5 นาที  — ตรวจ TP/SL hit (1 Hua Seng Heng call เท่านั้น)
 
 _next_run_at: datetime = None
@@ -38,49 +37,25 @@ _scheduler_lock  = threading.Lock()   # ป้องกัน race บน _next_
 _portfolio_lock  = threading.Lock()   # serialize concurrent BUY/SELL transaction writes
 
 
-def _fast_check_run():
-    """Pre-filter ทุก 5 นาที — เรียก Twelve Data + LLM เฉพาะเมื่อ fast_score สูงพอ"""
+def _agent_run():
+    """รัน full agent ทุก 30 นาที — ดึง indicator ใหม่ + LLM ทุกรอบ"""
     global _next_run_at, _agent_status
     with _scheduler_lock:
         _agent_status = {"state": "running", "error": None}
     try:
-        # ตรวจ fetched_at ก่อน/หลัง เพื่อรู้ว่า run_agent() ถูก trigger จริงหรือแค่ HOLD
-        # ต้อง acquire lock ป้องกัน race กับ HTTP thread ที่อ่าน _last_run_data พร้อมกัน
-        with agent._last_run_data_lock:
-            _before = agent._last_run_data.get("fetched_at")
-        agent.fast_check()
-        with agent._last_run_data_lock:
-            _after = agent._last_run_data.get("fetched_at")
+        agent.run_agent()
+        _market_cache.clear()
         with _scheduler_lock:
             _agent_status = {"state": "success", "error": None}
-            if _after != _before:  # run_agent() ถูก trigger → flush market cache
-                _market_cache.clear()
     except Exception as e:
         with _scheduler_lock:
             _agent_status = {"state": "error", "error": str(e)}
-        print(f"[FAST CHECK ERROR] {e}", flush=True)
+        print(f"[AGENT JOB ERROR] {e}", flush=True)
     finally:
-        job = scheduler.get_job("fast_check_job")
-        next_t = job.next_run_time if (job and job.next_run_time) else datetime.now(timezone.utc) + timedelta(minutes=5)
+        job = scheduler.get_job("agent_job")
+        next_t = job.next_run_time if (job and job.next_run_time) else datetime.now(timezone.utc) + timedelta(minutes=30)
         with _scheduler_lock:
             _next_run_at = next_t
-
-
-def _alpha_run():
-    """Alpha check ทุก 45 นาที — รันเฉพาะเมื่อ quota session ครบแล้ว"""
-    session = agent.get_current_session()
-    if not session:
-        return
-    trade_count = agent.get_session_trade_count(session["quota_start"], session["quota_end"])
-    if trade_count < agent.QUOTA_MIN_TRADES:
-        print(f"[ALPHA JOB] quota {trade_count}/{agent.QUOTA_MIN_TRADES} ยังไม่ครบ — skip full_check", flush=True)
-        return
-    print(f"[ALPHA JOB] quota ครบ ({trade_count}/{agent.QUOTA_MIN_TRADES}) — trigger full_check()", flush=True)
-    try:
-        agent.full_check()
-        _market_cache.clear()
-    except Exception as e:
-        print(f"[ALPHA JOB ERROR] {e}", flush=True)
 
 
 def _tp_sl_run():
@@ -89,16 +64,12 @@ def _tp_sl_run():
 
 scheduler = BackgroundScheduler(timezone="UTC")
 
-# fast_check ทุก 5 นาที — เริ่มทันที (5 วินาทีหลัง start เพื่อรอ server พร้อม)
-scheduler.add_job(_fast_check_run, "interval", minutes=5, id="fast_check_job",
+# full agent ทุก 30 นาที — ตรงกับ 30m candle ดึง indicator ใหม่ + LLM ทุกรอบ
+scheduler.add_job(_agent_run, "interval", minutes=30, id="agent_job",
                   max_instances=1, coalesce=True,
                   next_run_time=datetime.now(timezone.utc) + timedelta(seconds=5))
 
-# full_check ทุก 45 นาที — quota-gated (ฟังก์ชันตรวจเองก่อนรัน)
-scheduler.add_job(_alpha_run, "interval", minutes=45, id="alpha_job",
-                  max_instances=1, coalesce=True)
-
-# TP/SL monitor ทุก 5 นาที — stagger 2.5 นาทีไม่ให้ชนกับ fast_check_job
+# TP/SL monitor ทุก 5 นาที — stagger 2.5 นาที
 scheduler.add_job(_tp_sl_run, "interval", minutes=5, id="tp_sl_monitor",
                   max_instances=1, coalesce=True,
                   next_run_time=datetime.now(timezone.utc) + timedelta(minutes=2, seconds=30))
@@ -106,7 +77,7 @@ scheduler.add_job(_tp_sl_run, "interval", minutes=5, id="tp_sl_monitor",
 scheduler.start()
 
 # Set initial next_run_at after scheduler starts
-_job = scheduler.get_job("fast_check_job")
+_job = scheduler.get_job("agent_job")
 if _job and _job.next_run_time:
     _next_run_at = _job.next_run_time
 

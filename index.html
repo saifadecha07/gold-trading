@@ -591,7 +591,7 @@
 
     </div>
     <div style="background:#fff8ed; border-radius:12px; padding:12px 16px; font-size:12px; color:#aaa; border-left:4px solid #c8a84b;">
-      เงินสดเริ่มต้น 1,500 บาท — ปรับอัตโนมัติเมื่อมีรายการซื้อ/ขาย — Gemini นำข้อมูลทั้งหมดนี้ไปวิเคราะห์ทุก 5 นาทีครับ
+      เงินสดเริ่มต้น 1,500 บาท — ปรับอัตโนมัติเมื่อมีรายการซื้อ/ขาย — Gemini นำข้อมูลทั้งหมดนี้ไปวิเคราะห์ทุก 30 นาทีครับ
     </div>
   </div><!-- end tabPortfolio -->
 
@@ -1093,7 +1093,7 @@ function _formatCountdown(isoStr) {
 let _nextRunIso = null;
 setInterval(() => {
   const el = document.getElementById("recNextRun");
-  if (el && _nextRunIso) el.textContent = `วิเคราะห์ครั้งถัดไป (5 นาที): ${_formatCountdown(_nextRunIso)}`;
+  if (el && _nextRunIso) el.textContent = `วิเคราะห์ครั้งถัดไป (30 นาที): ${_formatCountdown(_nextRunIso)}`;
 }, 1000);
 
 async function loadLatestDecision() {
