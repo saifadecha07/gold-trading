@@ -117,6 +117,7 @@ QUOTA_SCORE_THRESHOLD = int(
 SPREAD_LIMIT_THB = int(
     os.getenv("SPREAD_LIMIT_THB", "125")
 )  # spread ฮั่วเซ่งเฮง (บาท) ที่ยอมรับได้
+EMERG_BE_MAX_LOSS_THB = int(os.getenv("EMERG_BE_MAX_LOSS_THB", "100"))  # ยอมขาดทุนสูงสุด 100 บาท/บาทน้ำหนักสำหรับ emergency BE
 EMERGENCY_MINUTES = int(
     os.getenv("EMERGENCY_MINUTES", "60")
 )  # นาทีที่เหลือที่จะ trigger soft emergency (เพิ่มจาก 30 → 60)
@@ -345,6 +346,50 @@ def _get_db():
         return conn
 
 
+def _migrate_usd_sltp_to_thb():
+    """one-time migration: แปลง SL/TP BUY เก่าหน่วย USD → THB (รันที่ startup, idempotent)"""
+    USDTHB_FALLBACK = 35.0
+    OZ_TO_BAHT = 2.04
+    conv = USDTHB_FALLBACK / OZ_TO_BAHT  # ≈ 17.16
+    conn = None
+    try:
+        conn = _get_db()
+        if _DB_IS_POSTGRES:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT id, stop_loss_price, take_profit_price FROM trades"
+                    " WHERE action='BUY' AND stop_loss_price > 0 AND stop_loss_price < 10000"
+                )
+                rows = cur.fetchall()
+                for r in rows:
+                    new_sl = round(float(r["stop_loss_price"]) * conv, 2)
+                    new_tp = round(float(r["take_profit_price"]) * conv, 2)
+                    cur.execute(
+                        "UPDATE trades SET stop_loss_price=%s, take_profit_price=%s WHERE id=%s",
+                        (new_sl, new_tp, r["id"]),
+                    )
+        else:
+            rows = conn.execute(
+                "SELECT id, stop_loss_price, take_profit_price FROM trades"
+                " WHERE action='BUY' AND stop_loss_price > 0 AND stop_loss_price < 10000"
+            ).fetchall()
+            for r in rows:
+                new_sl = round(float(r["stop_loss_price"]) * conv, 2)
+                new_tp = round(float(r["take_profit_price"]) * conv, 2)
+                conn.execute(
+                    "UPDATE trades SET stop_loss_price=?, take_profit_price=? WHERE id=?",
+                    (new_sl, new_tp, r["id"]),
+                )
+        conn.commit()
+        if rows:
+            print(f"[MIGRATION] Converted {len(rows)} USD SL/TP entries → THB (×{conv:.2f})")
+    except Exception as e:
+        print(f"[MIGRATION] _migrate_usd_sltp_to_thb failed: {e}")
+    finally:
+        if conn:
+            conn.close()
+
+
 _init_db_last_err = None
 for _init_attempt in range(5):
     try:
@@ -356,6 +401,8 @@ for _init_attempt in range(5):
         time.sleep(2 ** _init_attempt)
 else:
     raise RuntimeError(f"DB initialization failed after 5 attempts: {_init_db_last_err}")
+
+_migrate_usd_sltp_to_thb()
 
 
 # ==========================================
@@ -3084,8 +3131,84 @@ def _fetch_xauusd_price() -> float:
     return float(data["price"])
 
 
+def _update_buy_sl(new_sl: float) -> None:
+    """อัพเดท stop_loss_price ของ BUY signal ล่าสุดใน trades table (ใช้โดย trailing stop)"""
+    conn = None
+    ph = "%s" if _DB_IS_POSTGRES else "?"
+    try:
+        conn = _get_db()
+        q = (
+            f"UPDATE trades SET stop_loss_price = {ph}"
+            f" WHERE id = (SELECT id FROM trades WHERE action='BUY' ORDER BY id DESC LIMIT 1)"
+        )
+        if _DB_IS_POSTGRES:
+            with conn.cursor() as cur:
+                cur.execute(q, (new_sl,))
+        else:
+            conn.execute(q, (new_sl,))
+        conn.commit()
+        print(f"[TRAILING] Updated last BUY SL → {new_sl:.2f}")
+    except Exception as e:
+        print(f"[TRAILING] _update_buy_sl failed: {e}")
+    finally:
+        if conn:
+            conn.close()
+
+
+def _has_pending_sell_after_buy() -> bool:
+    """ตรวจว่ามี SELL signal ใน trades หลังจาก BUY ล่าสุดแล้วหรือยัง (ป้องกัน duplicate SELL)"""
+    conn = None
+    try:
+        conn = _get_db()
+        q = (
+            "SELECT"
+            " (SELECT MAX(id) FROM trades WHERE action='BUY') AS last_buy_id,"
+            " (SELECT MAX(id) FROM trades WHERE action='SELL') AS last_sell_id"
+        )
+        if _DB_IS_POSTGRES:
+            with conn.cursor() as cur:
+                cur.execute(q)
+                r = cur.fetchone()
+                last_buy, last_sell = (r[0] or 0), (r[1] or 0)
+        else:
+            r = conn.execute(q).fetchone()
+            last_buy, last_sell = (r["last_buy_id"] or 0), (r["last_sell_id"] or 0)
+        return last_sell > last_buy
+    except Exception as e:
+        print(f"[TP/SL] _has_pending_sell_after_buy failed: {e}")
+        return False
+    finally:
+        if conn:
+            conn.close()
+
+
+def fetch_last_buy_signal() -> dict | None:
+    """ดึง BUY signal ล่าสุดเพียง 1 record — เร็วกว่า fetch_recent_trades(7) แล้ว filter"""
+    conn = None
+    try:
+        conn = _get_db()
+        q = "SELECT * FROM trades WHERE action='BUY' ORDER BY id DESC LIMIT 1"
+        if _DB_IS_POSTGRES:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(q)
+                row = cur.fetchone()
+                return dict(row) if row else None
+        else:
+            row = conn.execute(q).fetchone()
+            return dict(row) if row else None
+    except Exception as e:
+        print(f"[TP/SL] fetch_last_buy_signal failed: {e}")
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
 def _save_mini_sell(reason: str, price: float, sl: float, tp: float, total_gold: float = 0.0) -> None:
     """บันทึก SELL signal จาก mini-check (TP/SL hit) ลง trades table"""
+    if _has_pending_sell_after_buy():
+        print(f"[TP/SL] มี SELL signal pending แล้ว — skip duplicate: {reason}")
+        return
     trade_amount = round(total_gold * price) if total_gold > 0 and price > 0 else 0
     decision = {
         "action": "SELL",
@@ -3165,7 +3288,7 @@ def check_tp_sl_alert() -> None:
                     f"[EMERGENCY] {quota_group} เหลือ {session_now['remaining_min']:.0f} นาที quota {trade_count}/{QUOTA_MIN_TRADES} — trigger run_agent()"
                 )
                 try:
-                    run_agent()
+                    run_agent(wait_lock_sec=90)  # รอ lock สูงสุด 90 วินาทีแทน skip ทันที
                 except Exception as e:
                     print(f"[EMERGENCY] run_agent() failed: {e}")
                 return  # run_agent() จัดการ TP/SL ด้วยตัวเองแล้ว
@@ -3182,14 +3305,7 @@ def check_tp_sl_alert() -> None:
     _entry_price = portfolio.get("avg_cost", 0.0)
 
     # 2. หา TP/SL จาก BUY signal ล่าสุด
-    try:
-        trades = fetch_recent_trades(days=7)
-    except Exception as e:
-        print(f"[TP/SL] fetch_recent_trades failed: {e}")
-        return
-    last_buy = next(
-        (t for t in trades if str(t.get("action", "")).upper() == "BUY"), None
-    )
+    last_buy = fetch_last_buy_signal()
     if not last_buy:
         return
     tp = float(last_buy.get("take_profit_price") or 0)
@@ -3280,21 +3396,23 @@ def check_tp_sl_alert() -> None:
 
     # 4b. Emergency Breakeven — ขาย ณ breakeven/กำไรนิดหน่อย ถ้า session ใกล้จบและราคาถึงทุน
     _session_be = get_current_session()
+    _loss_thb = _entry_price - price  # บวก = ขาดทุน (BID < ASK ที่ซื้อมา)
     if (
         _session_be
         and _session_be.get("remaining_min", 9999) <= EMERGENCY_MINUTES
         and _entry_price > 0
-        and price >= _entry_price  # buy price ≥ avg_cost (sell price ที่จ่ายไป) = ไม่ขาดทุน
-        and price < tp             # ป้องกัน double trigger กับ TP block ด้านบน
+        and _loss_thb <= EMERG_BE_MAX_LOSS_THB  # ยอมขาดทุนได้ ≤ 100 บาท (ครอบคลุม spread)
+        and price < tp                           # ป้องกัน double trigger กับ TP block ด้านบน
         and _should_alert("EMERG_BE")
     ):
         _tp_sl_alert_sent["EMERG_BE"] = now_ts
         _net_thb = round(price - _entry_price, 2)
         _be_reason = (
             f"EMERGENCY BREAKEVEN: session เหลือ {_session_be['remaining_min']:.0f} นาที | "
-            f"ราคา {price:,.2f} ≥ avg_cost {_entry_price:,.2f} (+{_net_thb:,.0f} THB/บาทน้ำหนัก) — ขาย ณ breakeven/กำไรเล็กน้อย"
+            f"ราคา {price:,.2f} vs avg_cost {_entry_price:,.2f} (net {_net_thb:+,.0f} THB/บาทน้ำหนัก) — ขาย ณ breakeven/ขาดทุน ≤ {EMERG_BE_MAX_LOSS_THB}"
         )
         _save_mini_sell(_be_reason, price, sl, tp, portfolio.get("total_gold", 0.0))
+        _net_label = f"+{_net_thb:,.0f}" if _net_thb >= 0 else f"{_net_thb:,.0f}"
         try:
             _tg_send(
                 f"💚 <b>EMERGENCY BREAKEVEN — SELL Signal สร้างแล้ว</b>\n"
@@ -3302,15 +3420,15 @@ def check_tp_sl_alert() -> None:
                 f"⏱️ Session เหลือ: <b>{_session_be['remaining_min']:.0f} นาที</b>\n"
                 f"💰 ราคาปัจจุบัน: <b>{price:,.2f} THB</b>\n"
                 f"💵 ราคาทุน (avg_cost): <b>{_entry_price:,.2f} THB</b>\n"
-                f"✅ กำไรสุทธิ: <b>+{_net_thb:,.0f} THB/บาทน้ำหนัก</b>\n"
+                f"{'✅' if _net_thb >= 0 else '⚠️'} net: <b>{_net_label} THB/บาทน้ำหนัก</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว (ล็อคกำไร)\n"
+                f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว (ตัด position ก่อน session ปิด)\n"
                 f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
                 f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
             )
             print(
-                f"[TP/SL] 💚 EMERGENCY BREAKEVEN — price={price:,.2f} ≥ avg_cost={_entry_price:,.2f} "
-                f"net=+{_net_thb:,.0f} THB/บาทน้ำหนัก — SELL signal saved"
+                f"[TP/SL] 💚 EMERGENCY BREAKEVEN — price={price:,.2f} avg_cost={_entry_price:,.2f} "
+                f"net={_net_thb:+,.0f} THB/บาทน้ำหนัก (loss_thb={_loss_thb:.0f} ≤ {EMERG_BE_MAX_LOSS_THB}) — SELL signal saved"
             )
         except Exception as e:
             print(f"[TP/SL] Telegram failed: {e}")
@@ -3425,17 +3543,18 @@ def check_tp_sl_alert() -> None:
     trigger = entry_est + tp_distance * TRAILING_STOP_PCT
     if price >= trigger and sl < entry_est and _should_alert("TRAIL"):
         _tp_sl_alert_sent["TRAIL"] = now_ts
+        _update_buy_sl(entry_est)  # อัพเดท SL ใน DB จริง ไม่ใช่แค่ alert
         msg = (
-            f"📈 <b>Trailing Stop — ย้าย SL มา Breakeven</b>\n"
+            f"📈 <b>Trailing Stop — SL อัปเดตเป็น Breakeven แล้ว</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
             f"🎯 Trigger ที่ {TRAILING_STOP_PCT:.0%} ของ TP: <b>{trigger:,.2f} THB</b>\n"
-            f"➡️ ย้าย SL จาก <b>{sl:,.2f}</b> → <b>{entry_est:,.2f} THB</b> (breakeven)\n"
+            f"✅ SL อัปเดต: <b>{sl:,.2f}</b> → <b>{entry_est:,.2f} THB</b> (breakeven)\n"
             f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
         )
         try:
             _tg_send(msg)
-            print(f"[TP/SL] 📈 Trailing stop alert sent (trigger={trigger:.2f})")
+            print(f"[TP/SL] 📈 Trailing stop — SL updated in DB + alert sent (trigger={trigger:.2f})")
         except Exception as e:
             print(f"[TP/SL] Telegram failed: {e}")
 
@@ -3642,8 +3761,13 @@ def get_recent_win_rate(n: int = 10) -> float | None:
 # ==========================================
 # 10. MAIN AGENT RUNNER
 # ==========================================
-def run_agent(time_exit_hint: str = "", alpha_mode: bool = False) -> dict:
-    if not _agent_lock.acquire(blocking=False):
+def run_agent(time_exit_hint: str = "", alpha_mode: bool = False, wait_lock_sec: float = 0) -> dict:
+    """wait_lock_sec > 0 → รอ lock ได้นานสูงสุด N วินาที (ใช้สำหรับ emergency call)"""
+    if wait_lock_sec > 0:
+        acquired = _agent_lock.acquire(blocking=True, timeout=wait_lock_sec)
+    else:
+        acquired = _agent_lock.acquire(blocking=False)
+    if not acquired:
         print("[run_agent] ⚠️ already running — skip concurrent call")
         return {"action": "HOLD", "trade_amount_thb": 0, "stop_loss_price": 0, "take_profit_price": 0, "confidence_score": 0.0, "reasoning": "run_agent already running"}
     try:
