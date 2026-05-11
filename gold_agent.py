@@ -1962,10 +1962,6 @@ def create_master_prompt(
 
     return f"""คุณคือ AI เทรดทองคำไทย — ตัดสินใจเองว่าจะ BUY / SELL / HOLD
 
-# ข้อมูลตลาด (ใช้วิเคราะห์และตัดสินใจ)
-HTF Bias : {htf_bias}
-Regime   : {regime}
-
 ตัดสินใจ BUY / SELL / HOLD โดยวิเคราะห์จากข้อมูลด้านล่างทั้งหมด
 
 # POSITION SIZING (บังคับใช้เสมอ)
@@ -1993,9 +1989,14 @@ Regime   : {regime}
 - อยู่ใน phase อะไร? quota ครบยัง? emergency?
 - มี open position อยู่มั้ย? ถ้ามี → BUY เพิ่มได้ถ้า cash พอ (≥ {MIN_TRADE_AMOUNT_THB:,} บาท หลังหัก buffer)
 - มี PRE-CLOSE alert มั้ย? → ถ้ามีและกำลังกำไร พิจารณา SELL
+- ⏱️ ถือ position ได้เกิน 3 ชม — แต่เมื่อถือครบ 3 ชม ระบบจะเช็คอัตโนมัติ:
+    กำลังกำไร → ถือต่อรอ TP ได้ไม่มีกำหนด
+    ขาดทุนน้อย → ถือต่อได้อีก (ระบบยืดให้)
+    ขาดทุนมาก → ระบบ force SELL
+  ห้ามข้ามคืน — ข้าม session ได้เฉพาะ: quota ครบแล้ว หรือ Europe → US session
 
 ## STEP 2 — Technical + Macro Analysis
-- ดู RSI, MACD, BB, ATR, Stoch, HTF bias ประกอบกัน
+- ดู RSI, MACD, BB, ATR, HTF bias ประกอบกัน
 - RSI ต่ำ (<35) + MACD กลับตัว → โอกาส BUY
 - RSI สูง (>65) + MACD หักลง → พิจารณา SELL หรือ HOLD
 - Regime=TRENDING + HTF Bias ตรงทิศ → เพิ่มน้ำหนักให้ momentum
@@ -2012,8 +2013,10 @@ Regime   : {regime}
 - ราคาเหนือ BB_Upper = breakout → อย่าตัดสิน HOLD เพราะ price above BB อย่างเดียว
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SL และ TP คำนวณอัตโนมัติโดยระบบ — ใส่ 0 เสมอ ไม่ต้องคิดเอง
+
 Return ONLY valid JSON, no markdown, no explanation outside JSON:
-{{"action":"BUY"|"SELL"|"HOLD","trade_amount_thb":<number>,"stop_loss_price":<number>,"take_profit_price":<number>,"reasoning":"[S1 session/risk] [S2 technical analysis] [S3 news filter]","confidence_score":<0.1-1.0>}}""".strip()
+{{"action":"BUY"|"SELL"|"HOLD","trade_amount_thb":<number>,"stop_loss_price":0,"take_profit_price":0,"reasoning":"[S1 session/risk] [S2 technical analysis] [S3 news filter]","confidence_score":<0.1-1.0>}}""".strip()
 
 
 # ==========================================
