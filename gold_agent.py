@@ -4479,12 +4479,14 @@ def fast_check() -> dict:
         live_ask = gold_thb_live["sell"]
     except Exception as e:
         print(f"[FAST CHECK] Live price failed: {e} — HOLD")
-        return {
+        _d = {
             "action": "HOLD", "trade_amount_thb": 0,
             "stop_loss_price": 0, "take_profit_price": 0,
-            "confidence_score": 0.0,
+            "confidence_score": 0.5,
             "reasoning": f"fast_check: live price error — {e}",
         }
+        save_trade(_d)
+        return _d
 
     # Session guard
     session = get_current_session(now)
@@ -4514,12 +4516,14 @@ def fast_check() -> dict:
     if in_cooldown and not score_improved:
         cd_min = (cd_until - now).total_seconds() / 60
         print(f"[FAST CHECK] cooldown {cd_min:.0f} min เหลือ (score ไม่เพิ่ม) — HOLD")
-        return {
+        _d = {
             "action": "HOLD", "trade_amount_thb": 0,
             "stop_loss_price": 0, "take_profit_price": 0,
-            "confidence_score": 0.1,
+            "confidence_score": 0.5,
             "reasoning": f"fast_check cooldown: {cd_min:.0f} min เหลือ (score={fast_score:+.2f})",
         }
+        save_trade(_d)
+        return _d
 
     if in_cooldown and score_improved:
         print(f"[FAST CHECK] cooldown break! |score| {abs(last_score):.2f} → {abs(fast_score):.2f}")
@@ -4527,12 +4531,14 @@ def fast_check() -> dict:
     # Pre-filter: score ต่ำเกินไป → HOLD ทันที ไม่เรียก LLM
     if abs(fast_score) < FAST_CHECK_SCORE_THRESHOLD:
         print(f"[FAST CHECK] |fast_score|={abs(fast_score):.2f} < {FAST_CHECK_SCORE_THRESHOLD} — HOLD ไม่ trigger full check")
-        return {
+        _d = {
             "action": "HOLD", "trade_amount_thb": 0,
             "stop_loss_price": 0, "take_profit_price": 0,
-            "confidence_score": 0.1,
+            "confidence_score": 0.5,
             "reasoning": f"fast_check: score {fast_score:+.2f} ไม่ผ่าน threshold {FAST_CHECK_SCORE_THRESHOLD}",
         }
+        save_trade(_d)
+        return _d
 
     # score ผ่าน → ตั้ง cooldown แล้ว trigger full agent
     with _fast_check_lock:
