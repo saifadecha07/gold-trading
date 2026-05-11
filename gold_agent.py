@@ -194,7 +194,7 @@ RISK_PER_TRADE_PCT = float(
 # FAST CHECK — pre-filter 5 นาที ใช้ cached indicators (ไม่เรียก Twelve Data ซ้ำ)
 FAST_CHECK_SCORE_THRESHOLD = float(os.getenv("FAST_CHECK_SCORE_THRESHOLD", "3.0"))  # fast_score ขั้นต่ำก่อน trigger full agent
 FAST_CHECK_COOLDOWN_MIN = int(os.getenv("FAST_CHECK_COOLDOWN_MIN", "45"))  # cooldown หลัง trigger (นาที)
-IND_CACHE_TTL_MIN = int(os.getenv("IND_CACHE_TTL_MIN", "35"))  # cache หมดอายุหลัง 35 นาที (30m candle + buffer)
+IND_CACHE_TTL_MIN = int(os.getenv("IND_CACHE_TTL_MIN", "31"))  # cache หมดอายุหลัง 31 นาที (30m candle + 1 min buffer)
 
 # SL/TP multiplier ต่อ session (คูณกับ ATR_14)
 _SL_TP_BY_SESSION = {
@@ -718,6 +718,9 @@ def fetch_indicators_scalping(interval: str = "5m") -> dict:
 
 # --- 2C. Macro Data (Twelve Data) ---
 
+_macro_cache: dict = {"data": None, "expires": None}
+_macro_cache_lock = threading.Lock()
+
 
 def fetch_macro_data():  ### Checked
     """
@@ -728,6 +731,13 @@ def fetch_macro_data():  ### Checked
     - USD_THB      : อัตราแลกเปลี่ยน (บาทอ่อน → ทองไทยแพงขึ้น)
     คำนวณ ROC (%) ของ DXY และ USD_THB เพิ่มด้วย
     """
+    global _macro_cache
+    with _macro_cache_lock:
+        now = now_thai()
+        if _macro_cache["data"] and _macro_cache["expires"] and now < _macro_cache["expires"]:
+            print(f"[MACRO] cache hit — หมดอายุใน {(_macro_cache['expires'] - now).total_seconds()/60:.0f} min")
+            return _macro_cache["data"]
+
     import yfinance as yf
 
     symbols = {
@@ -753,6 +763,10 @@ def fetch_macro_data():  ### Checked
         except Exception as e:
             macro[key] = "N/A"
             print(f"[WARN] Cannot fetch {key}: {e}")
+
+    with _macro_cache_lock:
+        _macro_cache = {"data": macro, "expires": now_thai() + timedelta(minutes=60)}
+    print("[MACRO] fetched fresh — cache 60 min")
     return macro
 
 
