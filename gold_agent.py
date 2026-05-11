@@ -2262,18 +2262,9 @@ def validate_llm_decision(
         decision["stop_loss_price"] = 0
         decision["take_profit_price"] = 0
 
-    # SL/TP validation — BUY เท่านั้นที่ต้องการ SL/TP จริง
-    # SELL = ปิด long position ไม่ใช่เปิด short → clear SL/TP เป็น 0
-    if action == "BUY":
-        if sl <= 0:
-            errors.append(f"SL ({sl:.2f}) ต้องเป็นค่าบวก")
-        if tp <= 0:
-            errors.append(f"TP ({tp:.2f}) ต้องเป็นค่าบวก")
-        if sl >= current_price:
-            errors.append(f"BUY: SL ({sl:.2f}) ต้องต่ำกว่าราคา ({current_price:.2f})")
-        if tp <= current_price:
-            errors.append(f"BUY: TP ({tp:.2f}) ต้องสูงกว่าราคา ({current_price:.2f})")
-    elif action == "SELL":
+    # SL/TP validation — ข้ามทั้งหมด เพราะระบบ compute_sl_tp() override ค่า BUY อยู่แล้ว
+    # LLM ส่ง 0 มาเสมอ (ตาม prompt) → ไม่ validate ค่า 0
+    if action == "SELL":
         decision["stop_loss_price"] = 0
         decision["take_profit_price"] = 0
         sl, tp = 0.0, 0.0
