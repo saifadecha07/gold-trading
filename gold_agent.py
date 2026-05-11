@@ -4539,7 +4539,7 @@ def fast_check() -> dict:
         f"fast_score={fast_score:+.2f} | cache_age={cache_age_min:.0f}min"
     )
 
-    # Cooldown — break ถ้า |score| เพิ่มขึ้น (สัญญาณแรงขึ้น)
+    # Cooldown — break ถ้า |score| เพิ่มขึ้น ≥1.0 หรือมีทองและ SELL signal แรง
     with _fast_check_lock:
         cd_until = _fast_check_state.get("cooldown_until")
         last_score = _fast_check_state.get("last_trigger_score")
@@ -4547,7 +4547,12 @@ def fast_check() -> dict:
     in_cooldown = cd_until is not None and now < cd_until
     score_improved = last_score is not None and abs(fast_score) >= abs(last_score) + 1.0
 
-    if in_cooldown and not score_improved:
+    # Bypass cooldown: มีทองอยู่ + SELL signal แรง → ต้องการ exit ไม่รอ cooldown
+    _pf_quick = fetch_portfolio()
+    has_pos = _pf_quick.get("total_gold", 0) > 1e-6
+    sell_bypass = has_pos and fast_score <= -FAST_CHECK_SCORE_THRESHOLD
+
+    if in_cooldown and not score_improved and not sell_bypass:
         cd_min = (cd_until - now).total_seconds() / 60
         print(f"[FAST CHECK] cooldown {cd_min:.0f} min เหลือ (score ไม่เพิ่ม) — HOLD")
         _d = {
@@ -4559,7 +4564,9 @@ def fast_check() -> dict:
         save_trade(_d)
         return _d
 
-    if in_cooldown and score_improved:
+    if sell_bypass:
+        print(f"[FAST CHECK] sell bypass: มีทอง + score={fast_score:+.2f} ≤ -{FAST_CHECK_SCORE_THRESHOLD} — ข้าม cooldown")
+    elif in_cooldown and score_improved:
         print(f"[FAST CHECK] cooldown break! |score| {abs(last_score):.2f} → {abs(fast_score):.2f}")
 
     # Pre-filter: score ต่ำเกินไป → HOLD ทันที ไม่เรียก LLM
@@ -4574,13 +4581,24 @@ def fast_check() -> dict:
         save_trade(_d)
         return _d
 
-    # score ผ่าน → ตั้ง cooldown แล้ว trigger full agent
+    # score ผ่าน → trigger full agent แล้วตั้ง cooldown ตามผลลัพธ์จริง
     with _fast_check_lock:
-        _fast_check_state["cooldown_until"] = now + timedelta(minutes=FAST_CHECK_COOLDOWN_MIN)
         _fast_check_state["last_trigger_score"] = fast_score
 
     print(f"[FAST CHECK] fast_score={fast_score:+.2f} >= {FAST_CHECK_SCORE_THRESHOLD} → trigger run_agent()")
-    return run_agent()
+    result = run_agent()
+
+    _result_action = result.get("action", "HOLD")
+    if _result_action == "BUY":
+        _cd_min = FAST_CHECK_COOLDOWN_MIN  # 45 min — มี position แล้ว cash หมด
+    elif _result_action == "SELL":
+        _cd_min = 10  # 10 min — ปิด position แล้ว cash กลับมา รอสั้นพอ re-entry ได้เร็ว
+    else:
+        _cd_min = 15  # 15 min — HOLD รอ re-evaluate
+    with _fast_check_lock:
+        _fast_check_state["cooldown_until"] = now + timedelta(minutes=_cd_min)
+    print(f"[FAST CHECK] cooldown {_cd_min} นาที (action={_result_action})")
+    return result
 
 
 def full_check() -> dict:
