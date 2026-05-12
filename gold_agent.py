@@ -1971,7 +1971,8 @@ def create_master_prompt(
 
 # POSITION SIZING (บังคับใช้เสมอ)
 - ขั้นต่ำ: {MIN_TRADE_AMOUNT_THB:,} บาท | buffer: {CASH_BUFFER_THB:,} บาท | available = cash_balance - {CASH_BUFFER_THB:,}
-- ถ้า available < {MIN_TRADE_AMOUNT_THB:,} บาท → action = HOLD
+- ถ้า available < {MIN_TRADE_AMOUNT_THB:,} บาท → action = HOLD เท่านั้น
+- ห้าม SELL เพราะเงินสดน้อย — SELL ได้เฉพาะเมื่อสัญญาณเทคนิคบอกให้ขายเท่านั้น
 - BUY เพิ่มได้ถ้า cash ≥ {MIN_TRADE_AMOUNT_THB:,} บาท หลังหักเงินสำรอง (ไม่ block แค่เพราะมีทองอยู่)
 
 {_states_block}
@@ -2170,10 +2171,7 @@ def validate_llm_decision(
     if action == "BUY":
         decision["trade_amount_thb"] = MIN_TRADE_AMOUNT_THB
     elif action == "SELL":
-        _sell_thb_price = (gold_price.get("sell") or gold_price.get("buy") or 0) if gold_price else 0
-        if _sell_thb_price <= 0 and avg_cost > 0:
-            _sell_thb_price = avg_cost  # fallback ใช้ราคาทุน
-        decision["trade_amount_thb"] = round(total_gold * _sell_thb_price) if total_gold > 0 and _sell_thb_price > 0 else MIN_TRADE_AMOUNT_THB
+        decision["trade_amount_thb"] = round(total_gold * avg_cost) if total_gold > 0 and avg_cost > 0 else MIN_TRADE_AMOUNT_THB
     elif action == "HOLD":
         decision["trade_amount_thb"] = 0
     trade_amt = float(decision["trade_amount_thb"])
