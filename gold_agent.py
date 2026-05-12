@@ -2532,8 +2532,8 @@ def fetch_portfolio() -> dict:
             total_cost -= weight * avg
             total_gold -= weight
 
-    # safety clamp — รวม floating-point near-zero (เช่น 1e-14 หลังขายหมด)
-    if total_gold < 1e-9 or total_cost < 0:
+    # safety clamp — รวม floating-point near-zero และ rounding mismatch ระหว่าง BUY/SELL weight
+    if total_gold < 1e-6 or total_cost < 0:
         total_gold = 0.0
         total_cost = 0.0
 
@@ -4045,6 +4045,7 @@ def _run_agent_impl(time_exit_hint: str = "", alpha_mode: bool = False) -> dict:
     if (
         position_age_min >= TIME_EXIT_MINUTES
         and _portfolio_for_guard.get("total_gold", 0) > 1e-6
+        and not _has_recent_sell_signal(30)
     ):
         _last_buy_for_exit = next(
             (
