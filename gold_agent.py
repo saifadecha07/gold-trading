@@ -1972,8 +1972,10 @@ def create_master_prompt(
 # POSITION SIZING (บังคับใช้เสมอ)
 - ขั้นต่ำ: {MIN_TRADE_AMOUNT_THB:,} บาท | buffer: {CASH_BUFFER_THB:,} บาท | available = cash_balance - {CASH_BUFFER_THB:,}
 - ถ้า available < {MIN_TRADE_AMOUNT_THB:,} บาท → action = HOLD เท่านั้น
-- ห้าม SELL เพราะเงินสดน้อย — SELL ได้เฉพาะเมื่อสัญญาณเทคนิคบอกให้ขายเท่านั้น
+- ⛔ ห้าม SELL เพราะเงินสดน้อย หรืออ้างว่า "ไม่มีเงิน BUY จึงควร SELL" — นั่นคือการสร้างกฎที่ไม่มีอยู่จริง
+- SELL ได้เฉพาะเมื่อ STEP 2 (technical) หรือ STEP 3 (news/risk) บ่งชี้ให้ขายเท่านั้น
 - BUY เพิ่มได้ถ้า cash ≥ {MIN_TRADE_AMOUNT_THB:,} บาท หลังหักเงินสำรอง (ไม่ block แค่เพราะมีทองอยู่)
+- ⛔ ห้ามสร้างกฎหรืออ้าง "Section" ที่ไม่มีใน prompt นี้ — ทำตามเฉพาะ STEP 1-3 เท่านั้น
 
 {_states_block}
 
@@ -2538,7 +2540,7 @@ def fetch_portfolio() -> dict:
     avg_cost = (total_cost / total_gold) if total_gold > 0 else 0.0
 
     return {
-        "total_gold": round(total_gold, 4),
+        "total_gold": round(total_gold, 6),
         "avg_cost": round(avg_cost, 2),
         "total_cost": round(total_cost, 2),
         "cash_balance": round(cash_balance, 2),
