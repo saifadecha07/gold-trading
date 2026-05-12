@@ -3562,11 +3562,11 @@ def send_telegram_notification(decision: dict, gold_price: dict, session: dict =
         else "N/A"
     )
 
-    # Amount line: BUY แสดง THB, SELL แสดงน้ำหนักทอง (บาทน้ำหนัก)
-    _basis_price = price_buy if price_buy > 0 else (trade_amt / 1 if trade_amt > 0 else 1)
-    if action == "SELL" and trade_amt > 0 and _basis_price > 0:
-        _gold_weight = trade_amt / _basis_price
-        amount_line = f"💰 <b>Amount:</b> {_gold_weight:.4f} บาทน้ำหนัก (~{trade_amt:,.0f} THB)\n"
+    # Amount line: BUY แสดง THB, SELL แสดงกรัม (ตรงกับแอป ออม Now)
+    _BAHT_TO_GRAM = 15.244  # 1 บาทน้ำหนัก = 15.244 กรัม
+    if action == "SELL" and trade_amt > 0 and price_buy > 0:
+        _gold_weight_gram = (trade_amt / price_buy) * _BAHT_TO_GRAM
+        amount_line = f"💰 <b>Amount:</b> {_gold_weight_gram:.4f} กรัม (~{trade_amt:,.0f} THB)\n"
     else:
         amount_line = f"💰 <b>Amount:</b> {trade_amt:,.0f} THB\n"
 
