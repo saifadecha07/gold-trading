@@ -3136,11 +3136,8 @@ def fetch_last_buy_signal() -> dict | None:
             conn.close()
 
 
-def _save_mini_sell(reason: str, price: float, sl: float, tp: float, total_gold: float = 0.0) -> None:
-    """บันทึก SELL signal จาก mini-check (TP/SL hit) ลง trades table"""
-    if _has_pending_sell_after_buy():
-        print(f"[TP/SL] มี SELL signal pending แล้ว — skip duplicate: {reason}")
-        return
+def _save_mini_sell(reason: str, price: float, sl: float, tp: float, total_gold: float = 0.0) -> bool:
+    """บันทึก SELL signal จาก mini-check (TP/SL hit) ลง trades table — คืน True ถ้า save สำเร็จ"""
     trade_amount = round(total_gold * price) if total_gold > 0 and price > 0 else 0
     decision = {
         "action": "SELL",
@@ -3153,8 +3150,10 @@ def _save_mini_sell(reason: str, price: float, sl: float, tp: float, total_gold:
     try:
         save_trade(decision)
         print(f"[TP/SL] SELL signal saved: {reason}")
+        return True
     except Exception as e:
         print(f"[TP/SL] save_trade failed: {e}")
+        return False
 
 
 def check_tp_sl_alert() -> None:
@@ -3276,21 +3275,22 @@ def check_tp_sl_alert() -> None:
         _consec_sl_count = 0
         _consec_sl_session = None
         reason = f"TP HIT: ราคาทองไทย {price:,.2f} ≥ TP {tp:,.2f} THB — mini-check auto SELL signal"
-        _save_mini_sell(reason, price, sl, tp, portfolio.get("total_gold", 0.0))
-        try:
-            _tg_send(
-                f"🎯 <b>TP HIT — SELL Signal สร้างแล้ว</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
-                f"🎯 TP: <b>{tp:,.2f} THB</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
-                f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
-                f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
-            )
-            print("[TP/SL] ✅ TP hit — SELL signal saved + alert sent")
-        except Exception as e:
-            print(f"[TP/SL] Telegram failed: {e}")
+        _saved = _save_mini_sell(reason, price, sl, tp, portfolio.get("total_gold", 0.0))
+        if _saved:
+            try:
+                _tg_send(
+                    f"🎯 <b>TP HIT — SELL Signal สร้างแล้ว</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
+                    f"🎯 TP: <b>{tp:,.2f} THB</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"✅ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
+                    f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
+                    f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+                )
+                print("[TP/SL] ✅ TP hit — SELL signal saved + alert sent")
+            except Exception as e:
+                print(f"[TP/SL] Telegram failed: {e}")
 
     elif price <= sl and _should_alert("SL"):
         global _sl_cooldown_until
@@ -3306,25 +3306,26 @@ def check_tp_sl_alert() -> None:
             _consec_sl_session = _cur_group
         print(f"[CONSEC SL] count={_consec_sl_count} session={_consec_sl_session}")
         reason = f"SL HIT: ราคาทองไทย {price:,.2f} ≤ SL {sl:,.2f} THB — mini-check auto SELL signal"
-        _save_mini_sell(reason, price, sl, tp, portfolio.get("total_gold", 0.0))
+        _saved = _save_mini_sell(reason, price, sl, tp, portfolio.get("total_gold", 0.0))
         print(
             f"[SL COOLDOWN] ห้าม BUY ใหม่จนถึง {_sl_cooldown_until.strftime('%H:%M')} ({SL_COOLDOWN_MINUTES} นาที)"
         )
-        try:
-            _tg_send(
-                f"🛑 <b>SL HIT — SELL Signal สร้างแล้ว</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
-                f"🛑 SL: <b>{sl:,.2f} THB</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
-                f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
-                f"⏳ Cooldown: ห้าม BUY ใหม่ {SL_COOLDOWN_MINUTES} นาที (ถึง {_sl_cooldown_until.strftime('%H:%M')})\n"
-                f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
-            )
-            print("[TP/SL] 🛑 SL hit — SELL signal saved + alert sent")
-        except Exception as e:
-            print(f"[TP/SL] Telegram failed: {e}")
+        if _saved:
+            try:
+                _tg_send(
+                    f"🛑 <b>SL HIT — SELL Signal สร้างแล้ว</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
+                    f"🛑 SL: <b>{sl:,.2f} THB</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
+                    f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
+                    f"⏳ Cooldown: ห้าม BUY ใหม่ {SL_COOLDOWN_MINUTES} นาที (ถึง {_sl_cooldown_until.strftime('%H:%M')})\n"
+                    f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+                )
+                print("[TP/SL] 🛑 SL hit — SELL signal saved + alert sent")
+            except Exception as e:
+                print(f"[TP/SL] Telegram failed: {e}")
 
     # 4a. 75% SL warning — แจ้งเตือนให้พิจารณา SELL ก่อนถึง SL จริง (ยังไม่ auto SELL)
     _sl_dist = (_entry_price - sl) if (_entry_price > 0 and sl > 0 and _entry_price > sl) else 0
@@ -3341,24 +3342,25 @@ def check_tp_sl_alert() -> None:
             f"SL 75% WARNING: ราคา {price:,.2f} ผ่านมาแล้ว {_pct_to_sl:.0f}% ของ SL distance "
             f"(entry={_entry_price:,.2f} SL={sl:,.2f}) — auto SELL signal"
         )
-        _save_mini_sell(reason, price, sl, tp, portfolio.get("total_gold", 0.0))
-        try:
-            _tg_send(
-                f"⚠️ <b>ใกล้ SL 75% — SELL Signal สร้างแล้ว</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
-                f"📍 Entry (avg_cost): <b>{_entry_price:,.2f} THB</b>\n"
-                f"🔴 SL: <b>{sl:,.2f} THB</b>\n"
-                f"📉 ผ่านมาแล้ว <b>{_pct_to_sl:.0f}%</b> ของ SL distance\n"
-                f"⚠️ เหลืออีก <b>{price - sl:,.2f} THB</b> ถึง SL\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
-                f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
-                f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
-            )
-            print(f"[TP/SL] ⚠️ SL 75% — SELL signal saved + alert sent ({_pct_to_sl:.0f}% ถึง SL)")
-        except Exception as e:
-            print(f"[TP/SL] Telegram failed: {e}")
+        _saved = _save_mini_sell(reason, price, sl, tp, portfolio.get("total_gold", 0.0))
+        if _saved:
+            try:
+                _tg_send(
+                    f"⚠️ <b>ใกล้ SL 75% — SELL Signal สร้างแล้ว</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
+                    f"📍 Entry (avg_cost): <b>{_entry_price:,.2f} THB</b>\n"
+                    f"🔴 SL: <b>{sl:,.2f} THB</b>\n"
+                    f"📉 ผ่านมาแล้ว <b>{_pct_to_sl:.0f}%</b> ของ SL distance\n"
+                    f"⚠️ เหลืออีก <b>{price - sl:,.2f} THB</b> ถึง SL\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"✅ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
+                    f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
+                    f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+                )
+                print(f"[TP/SL] ⚠️ SL 75% — SELL signal saved + alert sent ({_pct_to_sl:.0f}% ถึง SL)")
+            except Exception as e:
+                print(f"[TP/SL] Telegram failed: {e}")
 
     # 4b. Emergency Breakeven — ขาย ณ breakeven/กำไรนิดหน่อย ถ้า session ใกล้จบและราคาถึงทุน
     _session_be = get_current_session()
@@ -3377,27 +3379,28 @@ def check_tp_sl_alert() -> None:
             f"EMERGENCY BREAKEVEN: session เหลือ {_session_be['remaining_min']:.0f} นาที | "
             f"ราคา {price:,.2f} vs avg_cost {_entry_price:,.2f} (net {_net_thb:+,.0f} THB/บาทน้ำหนัก) — ขาย ณ breakeven/ขาดทุน ≤ {EMERG_BE_MAX_LOSS_THB}"
         )
-        _save_mini_sell(_be_reason, price, sl, tp, portfolio.get("total_gold", 0.0))
+        _saved = _save_mini_sell(_be_reason, price, sl, tp, portfolio.get("total_gold", 0.0))
         _net_label = f"+{_net_thb:,.0f}" if _net_thb >= 0 else f"{_net_thb:,.0f}"
-        try:
-            _tg_send(
-                f"💚 <b>EMERGENCY BREAKEVEN — SELL Signal สร้างแล้ว</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"⏱️ Session เหลือ: <b>{_session_be['remaining_min']:.0f} นาที</b>\n"
-                f"💰 ราคาปัจจุบัน: <b>{price:,.2f} THB</b>\n"
-                f"💵 ราคาทุน (avg_cost): <b>{_entry_price:,.2f} THB</b>\n"
-                f"{'✅' if _net_thb >= 0 else '⚠️'} net: <b>{_net_label} THB/บาทน้ำหนัก</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว (ตัด position ก่อน session ปิด)\n"
-                f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
-                f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
-            )
-            print(
-                f"[TP/SL] 💚 EMERGENCY BREAKEVEN — price={price:,.2f} avg_cost={_entry_price:,.2f} "
-                f"net={_net_thb:+,.0f} THB/บาทน้ำหนัก (loss_thb={_loss_thb:.0f} ≤ {EMERG_BE_MAX_LOSS_THB}) — SELL signal saved"
-            )
-        except Exception as e:
-            print(f"[TP/SL] Telegram failed: {e}")
+        if _saved:
+            try:
+                _tg_send(
+                    f"💚 <b>EMERGENCY BREAKEVEN — SELL Signal สร้างแล้ว</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"⏱️ Session เหลือ: <b>{_session_be['remaining_min']:.0f} นาที</b>\n"
+                    f"💰 ราคาปัจจุบัน: <b>{price:,.2f} THB</b>\n"
+                    f"💵 ราคาทุน (avg_cost): <b>{_entry_price:,.2f} THB</b>\n"
+                    f"{'✅' if _net_thb >= 0 else '⚠️'} net: <b>{_net_label} THB/บาทน้ำหนัก</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว (ตัด position ก่อน session ปิด)\n"
+                    f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
+                    f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+                )
+                print(
+                    f"[TP/SL] 💚 EMERGENCY BREAKEVEN — price={price:,.2f} avg_cost={_entry_price:,.2f} "
+                    f"net={_net_thb:+,.0f} THB/บาทน้ำหนัก (loss_thb={_loss_thb:.0f} ≤ {EMERG_BE_MAX_LOSS_THB}) — SELL signal saved"
+                )
+            except Exception as e:
+                print(f"[TP/SL] Telegram failed: {e}")
 
     # 5. TIME_EXIT — ถ้า position อายุ ≥ TIME_EXIT_MINUTES ให้ LLM ประเมิน (หรือ force SELL ถ้า SL ใกล้มาก)
     _position_age_te = get_open_position_age()
@@ -3421,23 +3424,24 @@ def check_tp_sl_alert() -> None:
                 f"TIME-EXIT force SELL: ถือ {_position_age_te:.0f} นาที (≥ {TIME_EXIT_MINUTES} นาที) "
                 f"+ SL proximity {_sl_prox_pct:.0f}% ≥ 75% — ความเสี่ยงสูงเกินไป"
             )
-            _save_mini_sell(_te_reason, price, sl, tp, portfolio.get("total_gold", 0.0))
-            try:
-                _tg_send(
-                    f"⏱️ <b>TIME-EXIT — Force SELL</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⏱️ ถือ position: <b>{_position_age_te:.0f} นาที</b> (≥ {TIME_EXIT_MINUTES} นาที)\n"
-                    f"🚨 SL Proximity: <b>{_sl_prox_pct:.0f}%</b> ≥ 75% — ความเสี่ยงสูง\n"
-                    f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
-                    f"🛑 SL: <b>{sl:,.2f} THB</b> | 🎯 TP: <b>{tp:,.2f} THB</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
-                    f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
-                    f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
-                )
-                print(f"[TIME-EXIT] 🚨 Force SELL — SL proximity {_sl_prox_pct:.0f}%")
-            except Exception as e:
-                print(f"[TP/SL] Telegram failed: {e}")
+            _saved = _save_mini_sell(_te_reason, price, sl, tp, portfolio.get("total_gold", 0.0))
+            if _saved:
+                try:
+                    _tg_send(
+                        f"⏱️ <b>TIME-EXIT — Force SELL</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"⏱️ ถือ position: <b>{_position_age_te:.0f} นาที</b> (≥ {TIME_EXIT_MINUTES} นาที)\n"
+                        f"🚨 SL Proximity: <b>{_sl_prox_pct:.0f}%</b> ≥ 75% — ความเสี่ยงสูง\n"
+                        f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
+                        f"🛑 SL: <b>{sl:,.2f} THB</b> | 🎯 TP: <b>{tp:,.2f} THB</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
+                        f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
+                        f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+                    )
+                    print(f"[TIME-EXIT] 🚨 Force SELL — SL proximity {_sl_prox_pct:.0f}%")
+                except Exception as e:
+                    print(f"[TP/SL] Telegram failed: {e}")
         else:
             # ให้ LLM ประเมิน SELL หรือ HOLD
             _hint = (
@@ -3482,25 +3486,26 @@ def check_tp_sl_alert() -> None:
                 f"TIME-EXIT Emergency (mini-check): ถือ position {position_age_mini:.0f} นาที — "
                 f"SELL เพื่อปิด position ก่อนจบ session ({_sell_reason_th})"
             )
-            _save_mini_sell(reason, price, sl, tp, portfolio.get("total_gold", 0.0))
-            try:
-                _tg_send(
-                    f"⏱️ <b>TIME-EXIT (Emergency) — SELL Signal สร้างแล้ว</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⏱️ ถือ position: <b>{position_age_mini:.0f} นาที</b>\n"
-                    f"⚠️ {_sell_reason_th}\n"
-                    f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
-                    f"{'📈 กำลังกำไร' if is_profit else '📉 ขาดทุน/เท่าทุน'} (entry est. {entry_est:,.2f})\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
-                    f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
-                    f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
-                )
-                print(
-                    f"[TP/SL] ⏱️ TIME-EXIT Emergency — age={position_age_mini:.0f}m remaining={session_now['remaining_min']:.0f}m quota={_quota_now}/{QUOTA_MIN_TRADES} — SELL signal saved"
-                )
-            except Exception as e:
-                print(f"[TP/SL] Telegram failed: {e}")
+            _saved = _save_mini_sell(reason, price, sl, tp, portfolio.get("total_gold", 0.0))
+            if _saved:
+                try:
+                    _tg_send(
+                        f"⏱️ <b>TIME-EXIT (Emergency) — SELL Signal สร้างแล้ว</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"⏱️ ถือ position: <b>{position_age_mini:.0f} นาที</b>\n"
+                        f"⚠️ {_sell_reason_th}\n"
+                        f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
+                        f"{'📈 กำลังกำไร' if is_profit else '📉 ขาดทุน/เท่าทุน'} (entry est. {entry_est:,.2f})\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว\n"
+                        f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
+                        f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+                    )
+                    print(
+                        f"[TP/SL] ⏱️ TIME-EXIT Emergency — age={position_age_mini:.0f}m remaining={session_now['remaining_min']:.0f}m quota={_quota_now}/{QUOTA_MIN_TRADES} — SELL signal saved"
+                    )
+                except Exception as e:
+                    print(f"[TP/SL] Telegram failed: {e}")
             return
 
     # 6. Trailing Stop — ขยับ SL มา breakeven เมื่อกำไรถึง TRAILING_STOP_PCT ของ TP distance
