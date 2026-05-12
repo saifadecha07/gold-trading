@@ -2174,6 +2174,7 @@ def validate_llm_decision(
         _bid_price = (gold_price.get("buy") or 0) if gold_price else 0  # BID = เงินที่ user ได้รับจริง
         _sell_basis = _bid_price if _bid_price > 0 else avg_cost
         decision["trade_amount_thb"] = round(total_gold * _sell_basis) if total_gold > 0 and _sell_basis > 0 else MIN_TRADE_AMOUNT_THB
+        decision["_sell_gold_weight"] = total_gold  # น้ำหนักทองจริงจาก transactions (บาทน้ำหนัก)
     elif action == "HOLD":
         decision["trade_amount_thb"] = 0
     trade_amt = float(decision["trade_amount_thb"])
@@ -3562,11 +3563,15 @@ def send_telegram_notification(decision: dict, gold_price: dict, session: dict =
         else "N/A"
     )
 
-    # Amount line: BUY แสดง THB, SELL แสดงกรัม (ตรงกับแอป ออม Now)
+    # Amount line: BUY แสดง THB, SELL แสดงกรัมจาก transactions (ตรงกับแอป ออม Now)
     _BAHT_TO_GRAM = 15.244  # 1 บาทน้ำหนัก = 15.244 กรัม
-    if action == "SELL" and trade_amt > 0 and price_buy > 0:
-        _gold_weight_gram = (trade_amt / price_buy) * _BAHT_TO_GRAM
-        amount_line = f"💰 <b>Amount:</b> {_gold_weight_gram:.4f} กรัม (~{trade_amt:,.0f} THB)\n"
+    if action == "SELL":
+        _gold_weight_baht = decision.get("_sell_gold_weight", 0)
+        if _gold_weight_baht > 0:
+            _gold_weight_gram = _gold_weight_baht * _BAHT_TO_GRAM
+            amount_line = f"💰 <b>Amount:</b> {_gold_weight_gram:.4f} กรัม (~{trade_amt:,.0f} THB)\n"
+        else:
+            amount_line = f"💰 <b>Amount:</b> {trade_amt:,.0f} THB\n"
     else:
         amount_line = f"💰 <b>Amount:</b> {trade_amt:,.0f} THB\n"
 
