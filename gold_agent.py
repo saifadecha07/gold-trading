@@ -1603,7 +1603,7 @@ def generate_tech_state(row):
     )
     regime = _detect_market_regime(row)
     regime_hint = (
-        "→ EMA+MACD นำ | RSI>70 & BB_Upper = momentum ต่อ (ไม่ใช่ overbought)"
+        "→ EMA+MACD นำ | RSI เป็นข้อมูลเสริม ไม่ใช่ตัวตัดสิน | Walking the Bands ได้ใน strong trend"
         if regime == "TRENDING"
         else "→ RSI+BB นำ | RSI>70 = overbought จริง, BB_Upper = reversal"
         if regime == "RANGING"
@@ -1959,6 +1959,11 @@ def create_master_prompt(
         + "- แนวโน้มตลาด (technical + macro)\n"
         + "- ความเสี่ยงที่ยังถือต่อ vs กำไรที่อาจได้\n"
     ) if time_exit_hint else ""
+    # กรอง state ที่ว่างออก — ป้องกัน blank lines เสีย token context
+    _states_block = "\n\n".join(
+        s for s in [htf_state, tech_state, macro_state, news_state, history_state, portfolio_state, session_state]
+        if s and s.strip()
+    )
 
     return f"""คุณคือ AI เทรดทองคำไทย — ตัดสินใจเองว่าจะ BUY / SELL / HOLD
 
@@ -1969,19 +1974,7 @@ def create_master_prompt(
 - ถ้า available < {MIN_TRADE_AMOUNT_THB:,} บาท → action = HOLD
 - BUY เพิ่มได้ถ้า cash ≥ {MIN_TRADE_AMOUNT_THB:,} บาท หลังหักเงินสำรอง (ไม่ block แค่เพราะมีทองอยู่)
 
-{htf_state}
-
-{tech_state}
-
-{macro_state}
-
-{news_state}
-
-{history_state}
-
-{portfolio_state}
-
-{session_state}
+{_states_block}
 
 ===========================================================
 # DECISION CHAIN
@@ -1997,26 +1990,23 @@ def create_master_prompt(
 
 ## STEP 2 — Technical + Macro Analysis
 - ดู RSI, MACD, BB, ATR, HTF bias ประกอบกัน
-- RSI ต่ำ (<35) + MACD กลับตัว → โอกาส BUY
-- RSI สูง (>65) + MACD หักลง → พิจารณา SELL หรือ HOLD
-- Regime=TRENDING + HTF Bias ตรงทิศ → เพิ่มน้ำหนักให้ momentum
-- Regime=RANGING → ใช้ mean-reversion (RSI oversold/overbought)
+- Regime=TRENDING: ให้ MACD + EMA นำ — RSI เป็นแค่ข้อมูลเสริม ไม่ใช่ตัวตัดสิน
+- Regime=RANGING: ให้ RSI + BB นำ — RSI overbought/oversold มีความหมายเต็มที่
 
 ## STEP 3 — News & Risk Filter
-- HIGH-IMPACT (Fed/NFP/CPI/Interest Rate): ห้ามเทรดทุกกรณี รอข่าวผ่านก่อน
+- HIGH-IMPACT (Fed/NFP/CPI/Interest Rate): ให้ตอบ HOLD (ห้ามเปิดออเดอร์ใหม่) หรือพิจารณา SELL เพื่อลดความเสี่ยงหากถือ position อยู่
 - MEDIUM (Inflation/PMI/Retail Sales/ISM): ประเมินผลกระทบต่อทองก่อน ถ้าเสี่ยงสูง → HOLD
 - Spread > 1.5×AvgSpread → slippage เสี่ยง → พิจารณา HOLD
-- Fibonacci resistance ใกล้ราคา ±0.5% → ระวัง BUY
-
-⚠️ เมื่อ Regime=TRENDING:
-- RSI>70 = momentum ต่อ ไม่ใช่ overbought → อย่าตัดสิน HOLD เพราะ RSI สูงอย่างเดียว
-- ราคาเหนือ BB_Upper = breakout → อย่าตัดสิน HOLD เพราะ price above BB อย่างเดียว
+- Fibonacci resistance ใกล้ราคา ±0.15% → ระวัง BUY
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-SL และ TP คำนวณอัตโนมัติโดยระบบ — ใส่ 0 เสมอ ไม่ต้องคิดเอง
+ค่าต่อไปนี้ระบบคำนวณและ override อัตโนมัติ — ใส่ 0 เสมอ ไม่ต้องคิดเอง:
+- stop_loss_price: ระบบตั้ง SL ห่างจากราคาซื้อ {MIN_SL_DISTANCE_THB} บาท (net ขาดทุน ~{MIN_SL_DISTANCE_THB - 100} บาทหลังหัก spread)
+- take_profit_price: ระบบตั้ง TP ห่างจากราคาซื้อ {MIN_TP_DISTANCE_THB} บาท (net กำไร ~{MIN_TP_DISTANCE_THB - 100} บาทหลังหัก spread)
+- trade_amount_thb: ระบบกำหนดให้ (BUY=ขั้นต่ำ, SELL=ปิดทั้งหมด, HOLD=0)
 
-Return ONLY valid JSON, no markdown, no explanation outside JSON:
-{{"action":"BUY"|"SELL"|"HOLD","trade_amount_thb":<number>,"stop_loss_price":0,"take_profit_price":0,"reasoning":"[S1 session/risk] [S2 technical analysis] [S3 news filter]","confidence_score":<0.1-1.0>}}""".strip()
+Return ONLY valid JSON. Do NOT wrap the output in ```json tags. No markdown, no explanation outside JSON:
+{{"reasoning":"[S1 session/risk] [S2 technical analysis] [S3 news filter]","action":"BUY"|"SELL"|"HOLD","trade_amount_thb":0,"stop_loss_price":0,"take_profit_price":0,"confidence_score":<0.1-1.0>}}""".strip()
 
 
 # ==========================================
@@ -2070,7 +2060,7 @@ def _derive_signal_score(
     rsi_score = 0.0
     if rsi > 70:
         if _regime == "TRENDING" and _ema_trend_up:
-            rsi_score = 0.0   # momentum continuation ใน trend — ไม่หัก
+            rsi_score = -1.0  # RSI>70 ใน TRENDING = ห้าม BUY ใหม่ (รอ pullback)
         elif _ema_trend_up:
             rsi_score = -1.0  # momentum แรงแต่ไม่ใช่ TRENDING
         else:
@@ -2095,7 +2085,9 @@ def _derive_signal_score(
     if bb_upper > 0 and bb_lower > 0 and price > 0:
         if _regime == "TRENDING":
             if price <= bb_lower:
-                _bb_contrib = 1.0  # support bounce ใน trend
+                _bb_contrib = 1.0   # support bounce ใน trend
+            elif price >= bb_upper:
+                _bb_contrib = -1.5  # ห้าม BUY ใหม่เหนือ BB_Upper — รอกลับเข้า band
         else:  # RANGING
             if price <= bb_lower:
                 _bb_contrib = 2.0
@@ -2174,9 +2166,13 @@ def validate_llm_decision(
 
     action = str(decision["action"]).upper()
     decision["action"] = action
-    # Force BUY amount to fixed MIN_TRADE_AMOUNT_THB — ไม่ให้ LLM ตัดสินขนาด position
+    # Override trade_amount_thb ทุก action — LLM ไม่ต้องรู้ขนาด position
     if action == "BUY":
         decision["trade_amount_thb"] = MIN_TRADE_AMOUNT_THB
+    elif action == "SELL":
+        decision["trade_amount_thb"] = round(total_gold * current_price) if total_gold > 0 and current_price > 0 else MIN_TRADE_AMOUNT_THB
+    elif action == "HOLD":
+        decision["trade_amount_thb"] = 0
     trade_amt = float(decision["trade_amount_thb"])
     sl = float(decision["stop_loss_price"])
     tp = float(decision["take_profit_price"])
@@ -2208,6 +2204,13 @@ def validate_llm_decision(
 
     # Position stacking check — อนุญาต BUY เพิ่มได้ถ้าผ่านทุกเงื่อนไข
     if action == "BUY" and total_gold > 0:
+        # Hard cap: max 2 BUY stacked (ป้องกัน martingale / catching a falling knife)
+        _current_position_value = total_gold * current_price if current_price > 0 else 0
+        if _current_position_value >= 2 * MIN_TRADE_AMOUNT_THB:
+            errors.append(
+                f"ห้าม BUY เพิ่ม: position value ({_current_position_value:,.0f} บาท) ≥ "
+                f"2×MIN ({2 * MIN_TRADE_AMOUNT_THB:,} บาท) — max 2 stack เท่านั้น"
+            )
         _available_for_stack = max(0.0, cash_balance - CASH_BUFFER_THB)
         if _available_for_stack < MIN_TRADE_AMOUNT_THB:
             errors.append(
@@ -2227,6 +2230,16 @@ def validate_llm_decision(
                     f"จาก avg_cost {avg_cost:,.0f} — ห้าม average down"
                 )
 
+    # TRENDING safety net — block เฉพาะ exhaustion ชัดเจน (RSI extreme + MACD ยืนยัน)
+    if action == "BUY":
+        _val_regime = _detect_market_regime(row)
+        _val_rsi = float(row.get("RSI", 0) or 0)
+        _val_macd_hist = float(row.get("MACD_Histogram", 0) or 0)
+        if _val_regime == "TRENDING" and _val_rsi > 75 and _val_macd_hist < 0:
+            errors.append(
+                f"ห้าม BUY: RSI={_val_rsi:.1f} > 75 และ MACD_Histogram={_val_macd_hist:.4f} < 0 — momentum หมดแล้ว"
+            )
+
     # trade_amount_thb validation
     _available_cash = max(0.0, cash_balance - CASH_BUFFER_THB)
     if action == "BUY":
@@ -2243,22 +2256,7 @@ def validate_llm_decision(
             warnings.append(
                 f"trade_amount_thb ({trade_amt:,.0f}) สูงกว่าที่ confidence {conf:.0%} อนุญาต ({max_by_conf:,.0f} บาท)"
             )
-    elif action == "SELL":
-        # SELL ใช้ทองแลก ไม่ใช้ cash — ตรวจว่าไม่เกินมูลค่าทองที่ถืออยู่
-        if trade_amt < MIN_TRADE_AMOUNT_THB:
-            errors.append(
-                f"SELL: trade_amount_thb ({trade_amt:,.0f}) ต่ำกว่าขั้นต่ำ ({MIN_TRADE_AMOUNT_THB:,} บาท)"
-            )
-        if total_gold > 0 and avg_cost > 0:
-            _max_sell_value = total_gold * avg_cost * 1.1  # avg_cost เป็น THB/บาทน้ำหนัก tolerance 10%
-            if trade_amt > _max_sell_value:
-                errors.append(
-                    f"SELL: trade_amount_thb ({trade_amt:,.0f}) เกินมูลค่าทองที่ถือ ({_max_sell_value:,.0f} บาท)"
-                )
     elif action == "HOLD":
-        if trade_amt != 0:
-            warnings.append(f"HOLD แต่ trade_amount_thb = {trade_amt:,.0f} — ควรเป็น 0")
-            decision["trade_amount_thb"] = 0
         decision["stop_loss_price"] = 0
         decision["take_profit_price"] = 0
 
@@ -2319,10 +2317,10 @@ def validate_llm_decision(
     fibo_50 = float(row.get("Fibo_50", 0) or 0)
     fibo_618 = float(row.get("Fibo_61_8", 0) or 0)
     if action == "BUY" and fibo_50 > 0:
-        if abs(current_price - fibo_50) / fibo_50 < 0.005:
+        if abs(current_price - fibo_50) / fibo_50 < 0.0015:
             warnings.append(f"ราคาอยู่ใกล้ Fibonacci 50% resistance ({fibo_50:.2f})")
     if action == "SELL" and fibo_618 > 0:
-        if abs(current_price - fibo_618) / fibo_618 < 0.005:
+        if abs(current_price - fibo_618) / fibo_618 < 0.0015:
             warnings.append(f"ราคาอยู่ใกล้ Fibonacci 61.8% support ({fibo_618:.2f})")
 
     if errors:
