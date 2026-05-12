@@ -3136,6 +3136,32 @@ def fetch_last_buy_signal() -> dict | None:
             conn.close()
 
 
+def _has_recent_sell_signal(minutes: int = 30) -> bool:
+    """คืน True ถ้ามี SELL signal ใน trades table ภายใน X นาทีที่ผ่านมา (ป้องกัน duplicate จาก run_agent + check_tp_sl)"""
+    conn = None
+    try:
+        conn = _get_db()
+        if _DB_IS_POSTGRES:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM trades WHERE action='SELL' AND timestamp >= NOW() - INTERVAL '%s minutes' LIMIT 1",
+                    (minutes,),
+                )
+                return cur.fetchone() is not None
+        else:
+            cutoff = (now_thai() - timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
+            row = conn.execute(
+                "SELECT 1 FROM trades WHERE action='SELL' AND timestamp >= ? LIMIT 1", (cutoff,)
+            ).fetchone()
+            return row is not None
+    except Exception as e:
+        print(f"[TP/SL] _has_recent_sell_signal failed: {e}")
+        return False
+    finally:
+        if conn:
+            conn.close()
+
+
 def _save_mini_sell(reason: str, price: float, sl: float, tp: float, total_gold: float = 0.0) -> bool:
     """บันทึก SELL signal จาก mini-check (TP/SL hit) ลง trades table — คืน True ถ้า save สำเร็จ"""
     trade_amount = round(total_gold * price) if total_gold > 0 and price > 0 else 0
@@ -3233,6 +3259,10 @@ def check_tp_sl_alert() -> None:
         return
     if portfolio.get("total_gold", 0) <= 1e-6:
         return  # ไม่มีทองในพอร์ต
+    # ป้องกัน duplicate: ถ้ามี SELL signal ภายใน 30 นาที (จาก run_agent หรือ check_tp_sl ก่อนหน้า) → ข้าม
+    if _has_recent_sell_signal(30):
+        print("[TP/SL] มี SELL signal ล่าสุดภายใน 30 นาที — ข้ามเพื่อป้องกัน duplicate")
+        return
     # entry จริง (avg_cost) — แม่นกว่า (sl+tp)/2 และรองรับ double BUY
     _entry_price = portfolio.get("avg_cost", 0.0)
 
