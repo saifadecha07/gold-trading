@@ -4009,6 +4009,18 @@ def _run_agent_impl(time_exit_hint: str = "", alpha_mode: bool = False) -> dict:
     except Exception as e:
         print(f"[WARN] Cannot fetch Thai gold price: {e}")
 
+    # set _last_run_data เบื้องต้นทันทีหลัง indicators + gold — Dashboard ไม่ต้องรอ news/sentiment
+    global _last_run_data
+    with _last_run_data_lock:
+        _last_run_data = {
+            "row": row,
+            "ohlcv": _ohlcv,
+            "macro": {},
+            "gold_thb": gold_thb,
+            "news": {},
+            "fetched_at": now_thai(),
+        }
+
     # --- 3. Macro ---
     print("[3/5] Fetching macro data...")
     macro = fetch_macro_data()
@@ -4017,8 +4029,7 @@ def _run_agent_impl(time_exit_hint: str = "", alpha_mode: bool = False) -> dict:
     print("[4/5] Fetching news + Gemini sentiment...")
     news = fetch_news_with_sentiment()
 
-    # เก็บข้อมูลทั้งหมดก่อน guards — ป้องกัน Dashboard ว่างเมื่อ blackout / loss guard return เร็ว
-    global _last_run_data
+    # อัพเดทครบทั้งหมดหลัง macro + news เสร็จ
     with _last_run_data_lock:
         _last_run_data = {
             "row": row,
