@@ -2204,8 +2204,8 @@ def validate_llm_decision(
                     "— ระงับการเทรดชั่วคราว"
                 )
 
-    # บล็อก SELL เมื่อไม่มี position
-    if action == "SELL" and total_gold <= 0:
+    # บล็อก SELL เมื่อไม่มี position (ใช้ 1e-6 เผื่อ residual ที่ผ่าน clamp มาได้)
+    if action == "SELL" and total_gold <= 1e-6:
         errors.append("ห้าม SELL: ไม่มีทองที่ถืออยู่ (total_gold = 0) — บังคับ HOLD")
 
     # Position stacking check — อนุญาต BUY เพิ่มได้ถ้าผ่านทุกเงื่อนไข
@@ -2532,8 +2532,9 @@ def fetch_portfolio() -> dict:
             total_cost -= weight * avg
             total_gold -= weight
 
-    # safety clamp — รวม floating-point near-zero และ rounding mismatch ระหว่าง BUY/SELL weight
-    if total_gold < 1e-6 or total_cost < 0:
+    # safety clamp — residual จาก rounding mismatch เช่น 6.56e-6 ต้องใช้ threshold > 6.56e-6
+    # 1e-4 (= 0.0001g) ปลอดภัย: residual < 1e-4 << trade จริง ~0.2116g
+    if total_gold < 1e-4 or total_cost < 0:
         total_gold = 0.0
         total_cost = 0.0
 
@@ -4040,125 +4041,9 @@ def _run_agent_impl(time_exit_hint: str = "", alpha_mode: bool = False) -> dict:
 
     # Win Rate alert ย้ายไป check_tp_sl_alert() แล้ว (ส่งตี 2 วันละครั้ง)
 
-    # --- TIME-EXIT rule ---
-    # กำไร             → รอ TP ต่อเสมอ (ไม่มี time limit)
-    # ขาดทุนน้อย       → ยืดถึง TIME_EXIT_EXTEND_MIN (ราคายังไม่วิ่งถึง TP แต่ก็ไม่ได้เสียมาก)
-    # ขาดทุน ≥ 40% SL  → ออกที่ TIME_EXIT_MINUTES (เสียพอสมควร ไม่คุ้มรอต่อ)
-    # Emergency        → force SELL ทุกกรณีเพื่อนับ quota
+    # TIME-EXIT ถูกจัดการโดย check_tp_sl_alert() (ทุก 5 นาที) แล้ว
+    # ซึ่งจะเรียก run_agent(time_exit_hint=...) เมื่อจำเป็น — ไม่ต้องทำซ้ำที่นี่
     position_age_min = get_open_position_age()
-    if (
-        position_age_min >= TIME_EXIT_MINUTES
-        and _portfolio_for_guard.get("total_gold", 0) > 1e-6
-        and not _has_recent_sell_signal(30)
-    ):
-        _last_buy_for_exit = next(
-            (
-                t
-                for t in fetch_recent_trades(days=7)
-                if str(t.get("action", "")).upper() == "BUY"
-            ),
-            None,
-        )
-        _sl_exit = (
-            float(_last_buy_for_exit.get("stop_loss_price", 0))
-            if _last_buy_for_exit
-            else 0
-        )
-        _tp_exit = (
-            float(_last_buy_for_exit.get("take_profit_price", 0))
-            if _last_buy_for_exit
-            else 0
-        )
-        _entry_exit = (
-            (_sl_exit + _tp_exit) / 2
-            if (_sl_exit > 0 and _tp_exit > 0)
-            else _portfolio_for_guard.get("avg_cost", 0.0)
-        )
-        _is_exit_emergency = session and session["remaining_min"] <= EMERGENCY_MINUTES
-
-        try:
-            _gold_now_exit = fetch_current_gold_price()
-            _price_now_exit = _gold_now_exit["buy"]
-        except Exception:
-            _price_now_exit = 0.0
-
-        _is_profit_exit = (
-            _price_now_exit > _entry_exit
-            if (_price_now_exit > 0 and _entry_exit > 0)
-            else False
-        )
-
-        # คำนวณ loss % เทียบ SL distance
-        _sl_dist_exit = (
-            abs(_entry_exit - _sl_exit) if (_entry_exit > 0 and _sl_exit > 0) else 0
-        )
-        _loss_now = (
-            max(0.0, _entry_exit - _price_now_exit) if _price_now_exit > 0 else 0
-        )
-        _loss_pct_sl = (_loss_now / _sl_dist_exit * 100) if _sl_dist_exit > 0 else 0
-        _small_loss = _loss_pct_sl < TIME_EXIT_LOSS_PCT  # ขาดทุนน้อยกว่า 40% ของ SL
-
-        if not _is_exit_emergency and _is_profit_exit:
-            # กำลังกำไร → รอ TP ต่อไม่มีกำหนด
-            print(
-                f"[TIME-EXIT] age={position_age_min:.0f}m แต่ราคา {_price_now_exit:,.0f} > entry {_entry_exit:,.0f} (กำไร) → รอ TP"
-            )
-        elif (
-            not _is_exit_emergency
-            and _small_loss
-            and position_age_min < TIME_EXIT_EXTEND_MIN
-        ):
-            # ขาดทุนน้อย (< 40% SL) + ยังไม่ถึง extend limit → รอต่อ
-            print(
-                f"[TIME-EXIT] age={position_age_min:.0f}m ขาดทุน {_loss_now:,.0f} THB "
-                f"({_loss_pct_sl:.0f}% ของ SL) — น้อย ยืดถึง {TIME_EXIT_EXTEND_MIN} นาที"
-            )
-        else:
-            # ออก: ขาดทุนมาก / ถึง extend limit / emergency
-            if _is_exit_emergency:
-                _exit_reason = (
-                    f"TIME-EXIT Emergency: ถือ {position_age_min:.0f} นาที "
-                    f"+ session เหลือ {session['remaining_min']:.0f} นาที — Force SELL"
-                )
-            elif position_age_min >= TIME_EXIT_EXTEND_MIN:
-                _exit_reason = (
-                    f"TIME-EXIT: ถือ {position_age_min:.0f} นาที ≥ {TIME_EXIT_EXTEND_MIN} นาที (extend limit) "
-                    f"ขาดทุน {_loss_now:,.0f} THB — ปิด position"
-                )
-            else:
-                _exit_reason = (
-                    f"TIME-EXIT: ถือ {position_age_min:.0f} นาที ขาดทุน {_loss_now:,.0f} THB "
-                    f"({_loss_pct_sl:.0f}% ของ SL ≥ {TIME_EXIT_LOSS_PCT:.0f}%) — ไม่คุ้มรอต่อ"
-                )
-            print(f"[TIME-EXIT] {_exit_reason}")
-            decision = {
-                "action": "SELL",
-                "trade_amount_thb": round(
-                    _portfolio_for_guard.get("total_gold", 0)
-                    * _portfolio_for_guard.get("avg_cost", 0)
-                ),
-                "stop_loss_price": 0,
-                "take_profit_price": 0,
-                "confidence_score": 0.5,
-                "reasoning": _exit_reason,
-            }
-            save_trade(decision)
-            try:
-                _tg_send(
-                    f"⏱️ <b>TIME-EXIT</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"ถือ position มา <b>{position_age_min:.0f} นาที</b>\n"
-                    + (
-                        f"⚠️ Emergency: session เหลือ {session['remaining_min']:.0f} นาที\n"
-                        if _is_exit_emergency
-                        else f"📉 ขาดทุน {_loss_now:,.0f} THB ({_loss_pct_sl:.0f}% ของ SL)\n"
-                    )
-                    + f"⚠️ ควร <b>SELL</b> เพื่อปิด position\n"
-                    f"⏰ {now.strftime('%Y-%m-%d %H:%M:%S')}"
-                )
-            except Exception:
-                pass
-            return decision
 
     # --- 5. Build prompt & call LLM ---
     print("[5/5] Assembling prompt and calling Gemini...")
