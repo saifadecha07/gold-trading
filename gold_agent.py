@@ -2170,7 +2170,10 @@ def validate_llm_decision(
     if action == "BUY":
         decision["trade_amount_thb"] = MIN_TRADE_AMOUNT_THB
     elif action == "SELL":
-        decision["trade_amount_thb"] = round(total_gold * current_price) if total_gold > 0 and current_price > 0 else MIN_TRADE_AMOUNT_THB
+        _sell_thb_price = (gold_price.get("sell") or gold_price.get("buy") or 0) if gold_price else 0
+        if _sell_thb_price <= 0 and avg_cost > 0:
+            _sell_thb_price = avg_cost  # fallback ใช้ราคาทุน
+        decision["trade_amount_thb"] = round(total_gold * _sell_thb_price) if total_gold > 0 and _sell_thb_price > 0 else MIN_TRADE_AMOUNT_THB
     elif action == "HOLD":
         decision["trade_amount_thb"] = 0
     trade_amt = float(decision["trade_amount_thb"])
