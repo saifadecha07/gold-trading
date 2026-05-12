@@ -793,9 +793,9 @@ def fetch_macro_data():  ### Checked
                 current = hist["Close"].iloc[-1]
                 prev = hist["Close"].iloc[-2] if len(hist) >= 2 else current
                 macro[key] = round(float(current), 4)
-                if key == "DXY":
+                if key == "DXY" and prev != 0:
                     macro["ROC_DXY"] = round(((current - prev) / prev) * 100, 4)
-                if key == "USD_THB":
+                if key == "USD_THB" and prev != 0:
                     macro["ROC_USD_THB"] = round(((current - prev) / prev) * 100, 4)
             else:
                 macro[key] = "N/A"
@@ -2171,7 +2171,9 @@ def validate_llm_decision(
     if action == "BUY":
         decision["trade_amount_thb"] = MIN_TRADE_AMOUNT_THB
     elif action == "SELL":
-        decision["trade_amount_thb"] = round(total_gold * avg_cost) if total_gold > 0 and avg_cost > 0 else MIN_TRADE_AMOUNT_THB
+        _bid_price = (gold_price.get("buy") or 0) if gold_price else 0  # BID = เงินที่ user ได้รับจริง
+        _sell_basis = _bid_price if _bid_price > 0 else avg_cost
+        decision["trade_amount_thb"] = round(total_gold * _sell_basis) if total_gold > 0 and _sell_basis > 0 else MIN_TRADE_AMOUNT_THB
     elif action == "HOLD":
         decision["trade_amount_thb"] = 0
     trade_amt = float(decision["trade_amount_thb"])
