@@ -2540,7 +2540,7 @@ def fetch_portfolio() -> dict:
     avg_cost = (total_cost / total_gold) if total_gold > 0 else 0.0
 
     return {
-        "total_gold": round(total_gold, 6),
+        "total_gold": total_gold,  # full float precision — ป้องกัน rounding ทำให้ gram คลาดเคลื่อน
         "avg_cost": round(avg_cost, 2),
         "total_cost": round(total_cost, 2),
         "cash_balance": round(cash_balance, 2),
@@ -3141,6 +3141,7 @@ def _save_mini_sell(reason: str, price: float, sl: float, tp: float, total_gold:
     trade_amount = round(total_gold * price) if total_gold > 0 and price > 0 else 0
     decision = {
         "action": "SELL",
+        "price": price,
         "trade_amount_thb": trade_amount,
         "stop_loss_price": sl,
         "take_profit_price": tp,
