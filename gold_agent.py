@@ -2974,18 +2974,18 @@ def execute_trade(decision: dict, gold_price: dict, portfolio: dict = None) -> b
         if price_buy <= 0:
             print("[EXEC] ราคา buy ไม่ถูกต้อง — ข้าม")
             return False
-        # คำนวณน้ำหนักทองที่จะขายจาก trade_amount_thb (ใช้ portfolio ที่ส่งเข้ามา ไม่ fetch ซ้ำ)
+        # ขายทองทั้งหมดที่ถืออยู่ — ไม่คำนวณย้อนกลับจาก THB เพื่อป้องกัน rounding error
         if portfolio is None:
             portfolio = fetch_portfolio()
         gold_owned = portfolio.get("total_gold", 0)
-        gold_weight = min(round(trade_amt / price_buy, 6), gold_owned)
+        gold_weight = gold_owned  # ขาย exactly เท่าที่ซื้อมา
         if gold_weight <= 0:
             print("[EXEC] ไม่มีทองในพอร์ตที่จะขาย — ข้าม")
             return False
         actual_revenue = round(gold_weight * price_buy, 2)
         cash_delta = actual_revenue  # เงินเข้า
         price_unit = price_buy
-        note = f"SELL {gold_weight:.4f} บาทน้ำหนัก @ {price_buy:,.0f} THB (revenue {actual_revenue:,.0f} บาท)"
+        note = f"SELL {gold_weight:.6f} บาทน้ำหนัก @ {price_buy:,.0f} THB (revenue {actual_revenue:,.0f} บาท)"
 
     conn = None
     ph = "%s" if _DB_IS_POSTGRES else "?"
