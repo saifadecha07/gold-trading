@@ -3322,6 +3322,7 @@ def check_tp_sl_alert() -> None:
                 print("[TP/SL] ✅ TP hit — SELL signal saved + alert sent")
             except Exception as e:
                 print(f"[TP/SL] Telegram failed: {e}")
+        return  # TP hit แล้ว — ไม่ต้องตรวจ TIME_EXIT ซ้อน
 
     elif price <= sl and _should_alert("SL"):
         global _sl_cooldown_until
@@ -3357,6 +3358,7 @@ def check_tp_sl_alert() -> None:
                 print("[TP/SL] 🛑 SL hit — SELL signal saved + alert sent")
             except Exception as e:
                 print(f"[TP/SL] Telegram failed: {e}")
+        return  # SL hit แล้ว — ไม่ต้องตรวจ TIME_EXIT ซ้อน
 
     # 4a. 75% SL warning — แจ้งเตือนให้พิจารณา SELL ก่อนถึง SL จริง (ยังไม่ auto SELL)
     _sl_dist = (_entry_price - sl) if (_entry_price > 0 and sl > 0 and _entry_price > sl) else 0
@@ -3432,6 +3434,7 @@ def check_tp_sl_alert() -> None:
                 )
             except Exception as e:
                 print(f"[TP/SL] Telegram failed: {e}")
+        return  # Emergency Breakeven สร้าง SELL แล้ว — ไม่ต้องตรวจ TIME_EXIT ซ้อน
 
     # 5. TIME_EXIT — ถ้า position อายุ ≥ TIME_EXIT_MINUTES ให้ LLM ประเมิน (หรือ force SELL ถ้า SL ใกล้มาก)
     _position_age_te = get_open_position_age()
@@ -3473,6 +3476,7 @@ def check_tp_sl_alert() -> None:
                     print(f"[TIME-EXIT] 🚨 Force SELL — SL proximity {_sl_prox_pct:.0f}%")
                 except Exception as e:
                     print(f"[TP/SL] Telegram failed: {e}")
+            return  # Force SELL แล้ว — ไม่ต้องตรวจ Emergency ซ้อน
         else:
             # ให้ LLM ประเมิน SELL หรือ HOLD
             _hint = (
