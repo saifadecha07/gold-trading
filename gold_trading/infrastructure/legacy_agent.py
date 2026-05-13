@@ -1401,22 +1401,22 @@ def get_open_position_age() -> float:
 
 
 # ==========================================
-# 4b. HIGHER TIMEFRAME BIAS (4h / 1d)
+# 4b. HIGHER TIMEFRAME BIAS (1h / 4h)
 # ==========================================
 
-# TTL cache: 4h bias เปลี่ยนช้า — cache 30 นาที เพื่อประหยัด 6 API calls ต่อ run
+# TTL cache: 1h/4h bias เปลี่ยนช้า — cache 60 นาที เพื่อประหยัด 6 API calls ต่อ run
 _htf_cache: dict = {"data": None, "expires": None}
-_HTF_CACHE_TTL_MIN = int(os.getenv("HTF_CACHE_TTL_MIN", "120"))
+_HTF_CACHE_TTL_MIN = int(os.getenv("HTF_CACHE_TTL_MIN", "60"))
 
 
 def fetch_htf_bias() -> dict:
     """
-    ดึง EMA(14/30) และ MACD จาก 4h และ 1d เพื่อกำหนด Directional Bias
+    ดึง EMA(14/30) และ MACD จาก 1h และ 4h เพื่อกำหนด Directional Bias
     ใช้เป็น filter ป้องกันการเทรดสวน trend ใหญ่
-    คืน dict: { "4h": {...}, "1d": {...}, "bias": "BULLISH"|"BEARISH"|"NEUTRAL" }
+    คืน dict: { "1h": {...}, "4h": {...}, "bias": "BULLISH"|"BEARISH"|"NEUTRAL" }
 
     API calls: 3 calls × 2 timeframes = 6 calls
-    Cache TTL: HTF_CACHE_TTL_MIN (default 120 นาที) → ลด 6 calls เหลือ 0 ใน run ถัดไป
+    Cache TTL: HTF_CACHE_TTL_MIN (default 60 นาที) → ลด 6 calls เหลือ 0 ใน run ถัดไป
     """
     global _htf_cache
     if (
@@ -1430,7 +1430,7 @@ def fetch_htf_bias() -> dict:
         return _htf_cache["data"]
 
     result = {}
-    for tf in ("4h", "1d"):
+    for tf in ("1h", "4h"):
         try:
             td_int = _TD_INTERVAL_MAP[tf]
             ema14 = float(_td_indicator("ema", td_int, time_period=14)["ema"])
@@ -1449,11 +1449,11 @@ def fetch_htf_bias() -> dict:
             print(f"[WARN] HTF bias {tf}: {e}")
             result[tf] = None
 
-    # คำนวณ overall bias จาก 4h + 1d
+    # คำนวณ overall bias จาก 1h + 4h
     # EMA crossover weight=2 (stable, long-term), MACD hist weight=1 (noisy, short-term)
     # range: -6 to +6 — ต้องการ net ≥ +3 / ≤ -3 ถึงจะ BULLISH/BEARISH
     net = 0
-    for tf in ("4h", "1d"):
+    for tf in ("1h", "4h"):
         if result.get(tf):
             net += result[tf]["MA_Signal"] * 2
             net += 1 if result[tf]["MACD_Hist"] > 0 else -1
@@ -1479,14 +1479,14 @@ def generate_htf_state(htf: dict) -> str:
 
     lines = [f"# 0. HIGHER TIMEFRAME BIAS (Directional Filter) {bias_emoji} {bias}"]
     lines.append(
-        "ถ้า HTF Bias = BEARISH → ห้าม BUY ยกเว้น score ≥ +5 หรืออยู่ใน EMERGENCY mode"
+        "HTF Bias = BEARISH → BUY forbidden unless score ≥ +5 or EMERGENCY mode is active"
     )
     lines.append(
-        "ถ้า HTF Bias = BULLISH → ห้าม SELL ยกเว้น score ≤ -4 หรืออยู่ใน EMERGENCY mode"
+        "HTF Bias = BULLISH → SELL forbidden unless score ≤ -4 or EMERGENCY mode is active"
     )
     lines.append("")
 
-    for tf in ("4h", "1d"):
+    for tf in ("1h", "4h"):
         d = htf.get(tf)
         if d:
             lines.append(
@@ -1539,9 +1539,9 @@ def generate_tech_state(row):
     ma_label = "GoldenCross" if row.get("MA_Signal") == 1 else "DeathCross"
     regime = _detect_market_regime(row)
     regime_hint = (
-        "→ EMA+MACD นำ | RSI>70 & BB_Upper = momentum ต่อ (ไม่ใช่ overbought)"
+        "→ EMA+MACD lead | RSI>70 & BB_Upper = momentum continuation (not overbought)"
         if regime == "TRENDING"
-        else "→ RSI+BB นำ | RSI>70 = overbought จริง, BB_Upper = reversal"
+        else "→ RSI+BB lead | RSI>70 = truly overbought, BB_Upper = reversal signal"
         if regime == "RANGING"
         else ""
     )
@@ -1812,7 +1812,7 @@ def generate_session_state(
                 # ไม่มี position → ไม่เปิด BUY ใหม่ใน 5 นาทีสุดท้าย เพราะเวลาไม่พอ BUY+SELL ทัน
                 lines.append(
                     f"🔴 FINAL EMERGENCY: {remaining:.0f} min left, quota {trade_count}/{QUOTA_MIN_TRADES}. "
-                    f"No open position — HOLD (เวลาไม่พอ BUY+SELL ก่อน session จบ)."
+                    f"No open position — HOLD (insufficient time to open and close a BUY before session ends)."
                 )
         elif fresh_pos:
             # เพิ่งซื้อใน session นี้ — รอ tight SL/TP ทำงาน
@@ -1837,10 +1837,10 @@ def generate_session_state(
             )
     elif session["phase"] == "quota":
         lines.append(
-            "QuotaFill : Agent รันทุก 30 นาที — ใช้ 5m data ใน prompt เพื่อดู momentum ล่าสุด แต่ไม่ใช่ scalping จริง"
+            "QuotaFill : Agent runs every 30 min — 5m data in prompt shows recent momentum but this is NOT true scalping."
         )
         lines.append(
-            "           ตัดสินใจบน 30m candle เป็นหลัก | ใช้ 5m RSI/BB เป็น entry timing context เท่านั้น"
+            "           Decision based on 30m candle | 5m RSI/BB used as entry timing context only."
         )
         lines.append(
             "           For quota-forced trades: as soon as any profit appears, "
@@ -1907,29 +1907,31 @@ def create_master_prompt(
 
     # Pre-compute ก่อน f-string หลัก — Python 3.11 ไม่อนุญาต f"""...""" ซ้อนใน f"""..."""
     _time_exit_section = (
-        "\n[TIME-EXIT ALERT (จาก mini-check ทุก 5 นาที)]\n"
+        "\n[TIME-EXIT ALERT (from 5-min interval check)]\n"
         + time_exit_hint + "\n"
-        + "ประเมินว่าควร SELL ปิด position หรือ HOLD ต่อ โดยพิจารณาจาก:\n"
-        + "- ราคาปัจจุบันเทียบ entry / TP / SL\n"
-        + "- แนวโน้มตลาด (technical + macro)\n"
-        + "- ความเสี่ยงที่ยังถือต่อ vs กำไรที่อาจได้\n"
+        + "Evaluate whether to SELL to close position or HOLD, considering:\n"
+        + "- Current price vs entry / TP / SL\n"
+        + "- Market trend (technical + macro)\n"
+        + "- Risk of holding further vs potential remaining profit\n"
     ) if time_exit_hint else ""
 
-    return f"""Thai gold trading AI — Risk Validator. Python คำนวณ signal แล้ว บทบาทของคุณคือ Veto หรือ Confirm เท่านั้น
+    return f"""You are a Senior Thai Gold Trading Risk Analyst — XAU/THB (Hua Seng Heng).
+Python has pre-computed the signal and score. Your role is to Veto or Confirm only — do NOT generate new signals.
 
-# SYSTEM PRE-COMPUTATION (Python คำนวณแล้ว — ถูกต้อง 100%)
+# SYSTEM PRE-COMPUTATION (Python-computed — authoritative)
 Score    : {derived_score:+d} ({strength})
 HTF Bias : {htf_bias}
 Regime   : {regime}
 Signal   : {python_signal}  {threshold_status}
 
-⚠️  ถ้า Python Signal = HOLD → ต้องส่ง HOLD เสมอ ห้าม upgrade เป็น BUY/SELL
-✅  อนุญาต Veto: ถ้าเห็นความเสี่ยงซ่อนอยู่ → เปลี่ยน BUY/SELL เป็น HOLD พร้อมระบุเหตุผล
+⚠️  If Python Signal = HOLD → you MUST return HOLD. Never upgrade to BUY/SELL.
+✅  Veto allowed: if you identify hidden risk → downgrade BUY/SELL to HOLD with one-sentence reason.
 
-# POSITION SIZING (บังคับใช้เสมอ)
-- ขั้นต่ำ: {MIN_TRADE_AMOUNT_THB:,} บาท | buffer: {CASH_BUFFER_THB:,} บาท | available = cash_balance - {CASH_BUFFER_THB:,}
-- ถ้า available < {MIN_TRADE_AMOUNT_THB:,} บาท → action = HOLD
-- BUY เพิ่มได้ถ้า cash ≥ {MIN_TRADE_AMOUNT_THB:,} บาท หลังหักเงินสำรอง (ไม่ block แค่เพราะมีทองอยู่)
+# POSITION SIZING (always enforced)
+- Minimum order: {MIN_TRADE_AMOUNT_THB:,} THB | reserve buffer: {CASH_BUFFER_THB:,} THB | see actual spendable cash in PORTFOLIO STATUS
+- If spendable cash < {MIN_TRADE_AMOUNT_THB:,} THB → action = HOLD
+- BUY stacking allowed if cash ≥ {MIN_TRADE_AMOUNT_THB:,} THB after buffer (holding gold does NOT block BUY)
+- Daily loss limit: {MAX_DAILY_LOSS_THB:,} THB (Python-enforced — if today P&L is near limit, be conservative)
 
 {htf_state}
 
@@ -1948,27 +1950,27 @@ Signal   : {python_signal}  {threshold_status}
 ===========================================================
 # VALIDATION CHAIN
 {_time_exit_section}## STEP 1 — Session & Risk Check
-- อยู่ใน phase อะไร? quota ครบยัง? emergency?
-- มี open position อยู่มั้ย? ถ้ามี → BUY เพิ่มได้ถ้า cash พอ (≥ {MIN_TRADE_AMOUNT_THB:,} บาท หลังหัก buffer)
-- มี PRE-CLOSE alert มั้ย? → ถ้ามีและกำลังกำไร พิจารณา SELL
+- Identify current phase, quota status, and whether emergency mode is active.
+- Is there an open position? If yes → BUY stacking allowed if cash ≥ {MIN_TRADE_AMOUNT_THB:,} THB after buffer.
+- Is there a PRE-CLOSE alert? → If currently in profit, consider SELL.
 
 ## STEP 2 — News & Context Veto
-- มีข่าวลบแรงที่ขัดกับ Python signal มั้ย? (Fed surprise / war / crash)
-- Spread > 1.5×AvgSpread มั้ย? → slippage เสี่ยง → Veto
-- Fibonacci resistance ใกล้ราคา ±0.5% มั้ย? → Veto BUY
-- ถ้าไม่มีความเสี่ยงชัดเจน → ยืนยัน {python_signal}
-- ถ้ามีความเสี่ยง → Veto เป็น HOLD พร้อมระบุเหตุผล 1 ประโยค
+- Is there strong adverse news contradicting the Python signal? (Fed surprise / war / crash)
+- Is Spread > 1.5×AvgSpread? → slippage risk → Veto
+- Is Fibonacci resistance within ±0.5% of price? → Veto BUY
+- No clear risk identified → Confirm {python_signal}
+- Risk identified → Veto to HOLD with one-sentence reason
 
-⚠️ ข้อห้าม Veto เมื่อ Regime=TRENDING:
-- RSI>70 ใน TRENDING = momentum ต่อ ไม่ใช่ overbought → ห้าม Veto เพราะ RSI สูง
-- ราคาเหนือ BB_Upper ใน TRENDING = breakout → ห้าม Veto เพราะ price above BB
+⚠️ Veto restrictions when Regime=TRENDING:
+- RSI>70 in TRENDING = momentum continuation, NOT overbought → do NOT Veto due to high RSI
+- Price above BB_Upper in TRENDING = breakout → do NOT Veto due to price above BB
 
 **Pre-news Rules:**
-- 🚫 HIGH-IMPACT (Fed/NFP/CPI/Interest Rate): ห้ามเทรดทุกกรณี รอข่าวผ่านก่อน
-- ⚠️ MEDIUM (Inflation/PMI/Retail Sales/ISM): ประเมินผลกระทบต่อทองก่อน
-  - ถ้าข่าวกระทบทองน้อย (ตามประวัติ) หรือ score แข็งแกร่ง → Confirm ตาม Python signal
-  - ถ้าข่าวมีโอกาส surprise ตลาด → Veto เป็น HOLD พร้อมระบุเหตุผล
-  - PMI/ISM กระทบทองน้อยกว่า Inflation → ยาก Veto ถ้า score ≥ 4
+- 🚫 HIGH-IMPACT (Fed/NFP/CPI/Interest Rate): NEVER trade — wait for news to pass.
+- ⚠️ MEDIUM (Inflation/PMI/Retail Sales/ISM): assess gold impact first.
+  - If historical gold impact is low OR score is strong → Confirm Python signal
+  - If news could surprise the market → Veto to HOLD with reason
+  - PMI/ISM have less gold impact than Inflation → hard to Veto if score ≥ 4
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Return ONLY valid JSON, no markdown, no explanation outside JSON:
@@ -2583,51 +2585,51 @@ def generate_portfolio_state(
         "# 5. PORTFOLIO STATUS",
         "| Field | Value |",
         "|---|---|",
-        f"| เงินสดในพอร์ต | {cash_balance:,.2f} บาท |",
+        f"| Cash Balance | {cash_balance:,.2f} THB |",
     ]
 
     if total_gold > 0:
-        lines.append(f"| ทองที่ถืออยู่ | {total_gold:.4f} บาทน้ำหนัก |")
-        lines.append(f"| ราคาทุนเฉลี่ย | {avg_cost:,.0f} บาท/บาทน้ำหนัก |")
+        lines.append(f"| Gold Held | {total_gold:.4f} baht-weight |")
+        lines.append(f"| Avg Cost | {avg_cost:,.0f} THB/baht-weight |")
         if current_gold_thb and avg_cost > 0:
             current_value = total_gold * current_gold_thb
             cost_value = total_gold * avg_cost
             pnl = current_value - cost_value
             pnl_pct = (pnl / cost_value) * 100
             lines.append(
-                f"| ราคาปัจจุบัน (Gold Now) | {current_gold_thb:,.0f} บาท/บาทน้ำหนัก |"
+                f"| Current Gold Price | {current_gold_thb:,.0f} THB/baht-weight |"
             )
-            lines.append(f"| กำไร/ขาดทุน | {pnl:+,.0f} บาท ({pnl_pct:+.1f}%) |")
+            lines.append(f"| Unrealized P&L | {pnl:+,.0f} THB ({pnl_pct:+.1f}%) |")
     else:
-        lines.append("| ทองที่ถืออยู่ | ไม่มี |")
+        lines.append("| Gold Held | None |")
 
-    lines.append(f"| กำไร/ขาดทุน session นี้ (realized) | {session_pnl:+,.0f} บาท |")
-    lines.append(f"| กำไร/ขาดทุนสะสมวันนี้ (realized) | {daily_pnl:+,.0f} บาท |")
+    lines.append(f"| Session P&L (realized) | {session_pnl:+,.0f} THB |")
+    lines.append(f"| Today P&L (realized) | {daily_pnl:+,.0f} THB |")
 
     available = max(0.0, cash_balance - CASH_BUFFER_THB)
-    available_floor = int(available)  # floor ป้องกัน LLM ส่ง trade_amount เกิน cash จริง
-    lines.append(f"| เงินสำรอง (buffer ห้ามใช้) | {CASH_BUFFER_THB:,} บาท |")
-    lines.append(f"| เงินที่ใช้ได้จริง | {available_floor:,} บาท |")
+    available_floor = int(available)  # floor prevents LLM from sending trade_amount exceeding real cash
+    lines.append(f"| Reserved Buffer (do not use) | {CASH_BUFFER_THB:,} THB |")
+    lines.append(f"| Spendable Cash | {available_floor:,} THB |")
     if available_floor < MIN_TRADE_AMOUNT_THB:
         if total_gold > 0:
-            lines.append("| สถานะ | เงินไม่พอ BUY — แต่สามารถ SELL ปิด position ได้ |")
+            lines.append("| Status | Insufficient cash to BUY — SELL to close position is allowed |")
         else:
-            lines.append("| สถานะ | เงินไม่พอซื้อ และไม่มีทอง — ต้องเป็น HOLD เท่านั้น |")
+            lines.append("| Status | No cash and no gold — action MUST be HOLD |")
     else:
-        lines.append(f"| ซื้อขั้นต่ำต่อครั้ง | {MIN_TRADE_AMOUNT_THB:,} บาท |")
+        lines.append(f"| Min Order Size | {MIN_TRADE_AMOUNT_THB:,} THB |")
         if current_gold_thb and current_gold_thb > 0:
             can_buy = available_floor / current_gold_thb
-            lines.append(f"| ซื้อทองได้สูงสุด (จากเงินที่ใช้ได้) | {can_buy:.4f} บาทน้ำหนัก |")
+            lines.append(f"| Max Purchasable Gold | {can_buy:.4f} baht-weight |")
 
     lines.append("")
     _sizing_note = (
-        f"(BUY ขั้นต่ำ {MIN_TRADE_AMOUNT_THB:,} บาท — ถ้าเงินไม่พอ BUY แต่มีทองอยู่ ให้ SELL ปิด position แทน HOLD)"
+        f"(Min BUY {MIN_TRADE_AMOUNT_THB:,} THB — if cash insufficient but gold is held, SELL to close instead of HOLD)"
         if total_gold > 0
-        else f"(ซื้อขั้นต่ำ {MIN_TRADE_AMOUNT_THB:,} บาท — ถ้าเงินไม่พอให้ trade_amount_thb=0 และ action=HOLD)"
+        else f"(Min order {MIN_TRADE_AMOUNT_THB:,} THB — if cash insufficient, set trade_amount_thb=0 and action=HOLD)"
     )
     lines.append(
-        "ใช้ข้อมูล portfolio นี้คำนวณ trade_amount_thb ใน JSON response: "
-        "พิจารณาจากเงินที่ใช้ได้จริง, confidence_score, position ปัจจุบัน และ P/L "
+        "Use this portfolio data to compute trade_amount_thb in your JSON response: "
+        "factor in spendable cash, confidence_score, current position, and P&L. "
         + _sizing_note
     )
     return "\n".join(lines)
@@ -4000,7 +4002,7 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
         htf_state = generate_htf_state(_htf_cache["data"])
         _htf_bias = _htf_cache["data"].get("bias", "NEUTRAL")
     else:
-        print("[5a]  Fetching HTF bias (4h / 1d)...")
+        print("[5a]  Fetching HTF bias (1h / 4h)...")
         try:
             htf = fetch_htf_bias()
             htf_state = generate_htf_state(htf)
