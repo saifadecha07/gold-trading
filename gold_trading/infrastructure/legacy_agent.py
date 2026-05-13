@@ -1120,30 +1120,30 @@ _SESSIONS_WEEKEND = [
 ]
 
 
-def _is_market_closed(now: datetime) -> bool:
-    """ตลาดทองไทยปิด:
-    - วันอาทิตย์        : ปิดนอก 09:30-17:30
-    - วันเสาร์          : ปิดนอก 00:00-01:59 (ต่อจาก US ศุกร์) และ 09:30-17:30
-    - วันจันทร์         : 00:00-05:59 (ไม่มี overnight จากอาทิตย์)
-    - วันอังคาร-ศุกร์   : 02:00-05:59 (ระหว่าง US end กับ Asia start)
-    """
-    weekday = now.weekday()  # 0=Mon … 6=Sun
-    total_min = now.hour * 60 + now.minute
-    _sv_open = 9 * 60 + 30  # 09:30
-    _sv_close = 17 * 60 + 30  # 17:30
+# def _is_market_closed(now: datetime) -> bool:
+#     """ตลาดทองไทยปิด:
+#     - วันอาทิตย์        : ปิดนอก 09:30-17:30
+#     - วันเสาร์          : ปิดนอก 00:00-01:59 (ต่อจาก US ศุกร์) และ 09:30-17:30
+#     - วันจันทร์         : 00:00-05:59 (ไม่มี overnight จากอาทิตย์)
+#     - วันอังคาร-ศุกร์   : 02:00-05:59 (ระหว่าง US end กับ Asia start)
+#     """
+#     weekday = now.weekday()  # 0=Mon … 6=Sun
+#     total_min = now.hour * 60 + now.minute
+#     _sv_open = 9 * 60 + 30  # 09:30
+#     _sv_close = 17 * 60 + 30  # 17:30
 
-    if weekday == 6:  # อาทิตย์
-        return not (_sv_open <= total_min <= _sv_close)
-    if weekday == 5:  # เสาร์ — เปิด 00:00-01:59 (US ข้ามคืน) + 09:30-17:30
-        return not (total_min <= 119 or _sv_open <= total_min <= _sv_close)
-    if weekday == 0:  # จันทร์ — ไม่มี overnight
-        return total_min < 6 * 60
-    # อังคาร-ศุกร์: US overnight 00:00-01:59 เปิด, 02:00-05:59 ปิด
-    if total_min <= 119:
-        return False
-    if total_min <= 359:
-        return True
-    return False
+#     if weekday == 6:  # อาทิตย์
+#         return not (_sv_open <= total_min <= _sv_close)
+#     if weekday == 5:  # เสาร์ — เปิด 00:00-01:59 (US ข้ามคืน) + 09:30-17:30
+#         return not (total_min <= 119 or _sv_open <= total_min <= _sv_close)
+#     if weekday == 0:  # จันทร์ — ไม่มี overnight
+#         return total_min < 6 * 60
+#     # อังคาร-ศุกร์: US overnight 00:00-01:59 เปิด, 02:00-05:59 ปิด
+#     if total_min <= 119:
+#         return False
+#     if total_min <= 359:
+#         return True
+#     return False
 
 
 def get_current_session(now: datetime = None) -> dict:
