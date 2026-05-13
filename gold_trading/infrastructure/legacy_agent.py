@@ -3772,7 +3772,7 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     print(f"  GOLD SIGNAL AGENT — {now.strftime('%Y-%m-%d %H:%M:%S')}")
     print(sep)
 
-    --- Market closed guard --- (ปิดชั่วคราวเพื่อ debug)
+    # --- Market closed guard ---
     if _is_market_closed(now):
         print("[MARKET] ตลาดทองปิด — HOLD อัตโนมัติ")
         try:
