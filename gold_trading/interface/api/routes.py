@@ -270,7 +270,7 @@ def create_app() -> Flask:
             data = _get_cached(_market_cache, "30M", 1200, _build_market_snapshot)
             return jsonify({"ok": True, "data": data})
         except RuntimeError as e:
-            return jsonify({"ok": False, "loading": True, "error": str(e)}), 503
+            return jsonify({"ok": False, "loading": True, "error": str(e)}), 200
         except Exception as e:
             return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()}), 500
 
@@ -318,7 +318,7 @@ def create_app() -> Flask:
         try:
             last = agent._last_run_data
             if not last or "news" not in last:
-                return jsonify({"ok": False, "loading": True, "error": "ยังไม่มีข้อมูลข่าว"}), 503
+                return jsonify({"ok": False, "loading": True, "error": "ยังไม่มีข้อมูลข่าว"}), 200
             news = last["news"]
             return jsonify({"ok": True, "data": {
                 "yahoo":   news.get("Yahoo_Gold", []),
