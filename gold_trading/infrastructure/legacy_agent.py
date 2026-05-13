@@ -363,7 +363,7 @@ def fetch_current_gold_price() -> dict:  ### Checked
         try:
             resp = requests.get(
                 "https://apicheckpricev3.huasengheng.com/api/values/getprice/",
-                timeout=10,
+                timeout=(5, 8),  # (connect, read) — explicit split prevents TCP hang
             )
             resp.raise_for_status()
             data = resp.json()
