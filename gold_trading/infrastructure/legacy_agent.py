@@ -348,6 +348,32 @@ _TD_INTERVAL_MAP = {
 }
 
 
+def _with_timeout(fn, seconds, fallback):
+    """Run fn() in a daemon thread with a hard wall-clock timeout.
+    Returns fallback if fn does not complete within `seconds`.
+    Prevents TCP/network hangs from blocking the entire run_agent() pipeline.
+    """
+    import threading
+    result = [fallback]
+    exc = [None]
+
+    def _run():
+        try:
+            result[0] = fn()
+        except Exception as e:
+            exc[0] = e
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    t.join(timeout=seconds)
+    if t.is_alive():
+        print(f"[TIMEOUT] {fn.__name__} exceeded {seconds}s — using fallback")
+        return fallback
+    if exc[0] is not None:
+        raise exc[0]
+    return result[0]
+
+
 # --- 2A. ราคาทองปัจจุบัน (ฮั่วเซ่งเฮง 96.5%) ---
 
 
@@ -3842,14 +3868,15 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     gold_thb = None
     current_gold_thb = None
     try:
-        gold_thb = fetch_current_gold_price()
-        current_gold_thb = gold_thb["sell"]
+        gold_thb = _with_timeout(fetch_current_gold_price, 15, None)
+        if gold_thb:
+            current_gold_thb = gold_thb["sell"]
     except Exception as e:
         print(f"[WARN] Cannot fetch Thai gold price: {e}")
 
     # --- 3. Macro ---
     print("[3/5] Fetching macro data...")
-    macro = fetch_macro_data()
+    macro = _with_timeout(fetch_macro_data, 25, {})
 
     # --- 4. News + sentiment ---
     print("[4/5] Fetching news + Gemini sentiment...")
