@@ -3948,7 +3948,10 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     # --- 1. Indicators (ดึงก่อน guards เพื่อให้ Dashboard มีข้อมูลเสมอ) ---
     print("[1/5] Fetching indicators from Twelve Data (XAU/USD 30m)...")
     try:
-        row, _ohlcv = fetch_indicators("30m")
+        _ind_result = _with_timeout(lambda: fetch_indicators("30m"), 120, None)
+        if _ind_result is None:
+            raise RuntimeError("fetch_indicators timeout (>120s) — Twelve Data ไม่ตอบสนอง")
+        row, _ohlcv = _ind_result
         price = float(row["Close"])
     except Exception as e:
         print(f"[FATAL] ดึง indicator ล้มเหลว — หยุดทำงาน: {e}")
@@ -3959,7 +3962,7 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     if not is_emergency and session and session["phase"] == "quota" and not quota_met:
         print("[1b]  Fetching 5m scalping indicators (RSI+BB+OHLCV = 3 calls)...")
         try:
-            row_5m = fetch_indicators_scalping("5m")
+            row_5m = _with_timeout(lambda: fetch_indicators_scalping("5m"), 60, None)
         except Exception as e:
             print(f"[WARN] 5m scalping indicators failed: {e}")
 
@@ -4132,10 +4135,13 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     else:
         print("[5a]  Fetching HTF bias (1h / 4h)...")
         try:
-            htf = fetch_htf_bias()
-            htf_state = generate_htf_state(htf)
-            _htf_bias = htf.get("bias", "NEUTRAL")
-            print(f"[HTF] Bias = {_htf_bias}")
+            htf = _with_timeout(fetch_htf_bias, 90, None)
+            if htf:
+                htf_state = generate_htf_state(htf)
+                _htf_bias = htf.get("bias", "NEUTRAL")
+                print(f"[HTF] Bias = {_htf_bias}")
+            else:
+                print("[WARN] HTF bias timeout — using NEUTRAL")
         except Exception as e:
             print(f"[WARN] HTF bias failed: {e}")
 
