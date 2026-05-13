@@ -1065,7 +1065,7 @@ def get_current_session(now: datetime = None) -> dict:
         elapsed_min = elapsed_s / 60
         if front_loaded:
             # รอ front_offset นาทีแรกให้ตลาดตั้งทิศ แล้ว emergency window 60 นาที
-            # Asia/Europe: offset=60 → emergency 07:00-08:00 / 13:00-14:00
+            # Asia: offset=60 → emergency 07:00-08:00 | Europe: offset=300 → emergency 17:00-18:00
             # Sat/Sun:     offset=210 → emergency 13:00-14:00 (09:30 + 3.5h)
             w = elapsed_min - front_offset
             if 0 <= w < EMERGENCY_MINUTES:
@@ -1137,7 +1137,7 @@ def get_current_session(now: datetime = None) -> dict:
     if 12 * 60 <= total_min <= 17 * 60 + 59:  # Europe 12:00-17:59
         ss = now.replace(hour=12, minute=0, second=0, microsecond=0)
         se = now.replace(hour=17, minute=59, second=59, microsecond=999999)
-        return _build("Europe", "Trend Breakout", ss, se, False, front_loaded=True)
+        return _build("Europe", "Trend Breakout", ss, se, False, front_loaded=True, front_offset=300)
 
     if total_min >= 18 * 60:  # US 18:00-23:59 (เริ่มต้น)
         nxt = now + timedelta(days=1)
