@@ -3770,35 +3770,34 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     print(f"  GOLD SIGNAL AGENT — {now.strftime('%Y-%m-%d %H:%M:%S')}")
     print(sep)
 
-    # --- Market closed guard ---
-    if _is_market_closed(now):
-        print("[MARKET] ตลาดทองปิด — HOLD อัตโนมัติ")
-        # ถ้ามี open position ค้างอยู่ ส่ง Telegram แจ้ง
-        try:
-            _pf = fetch_portfolio()
-            if _pf.get("total_gold", 0) > 1e-6:
-                _tg_send(
-                    f"⚠️ <b>ตลาดปิด — มี Open Position ค้างอยู่</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"🥇 ทองที่ถือ: <b>{_pf['total_gold']:.4f} บาทน้ำหนัก</b>\n"
-                    f"💰 ราคาทุน: <b>{_pf.get('avg_cost', 0):,.0f} บาท</b>\n"
-                    f"⏰ ตลาดเปิดใหม่: <b>06:00 น.</b>\n"
-                    f"📅 {now.strftime('%Y-%m-%d %H:%M:%S')}"
-                )
-        except Exception:
-            pass
-        return {
-            "action": "HOLD",
-            "trade_amount_thb": 0,
-            "stop_loss_price": 0,
-            "take_profit_price": 0,
-            "confidence_score": 0.1,
-            "reasoning": (
-                "นอก session เสาร์/อาทิตย์ (09:30-17:30) — ตลาดปิด"
-                if now.weekday() >= 5
-                else "ตลาดทองปิด — รอ session ถัดไป (Asia 06:00 หรือ US 18:00)"
-            ),
-        }
+    # --- Market closed guard --- (ปิดชั่วคราวเพื่อ debug)
+    # if _is_market_closed(now):
+    #     print("[MARKET] ตลาดทองปิด — HOLD อัตโนมัติ")
+    #     try:
+    #         _pf = fetch_portfolio()
+    #         if _pf.get("total_gold", 0) > 1e-6:
+    #             _tg_send(
+    #                 f"⚠️ <b>ตลาดปิด — มี Open Position ค้างอยู่</b>\n"
+    #                 f"━━━━━━━━━━━━━━━━━━━━\n"
+    #                 f"🥇 ทองที่ถือ: <b>{_pf['total_gold']:.4f} บาทน้ำหนัก</b>\n"
+    #                 f"💰 ราคาทุน: <b>{_pf.get('avg_cost', 0):,.0f} บาท</b>\n"
+    #                 f"⏰ ตลาดเปิดใหม่: <b>06:00 น.</b>\n"
+    #                 f"📅 {now.strftime('%Y-%m-%d %H:%M:%S')}"
+    #             )
+    #     except Exception:
+    #         pass
+    #     return {
+    #         "action": "HOLD",
+    #         "trade_amount_thb": 0,
+    #         "stop_loss_price": 0,
+    #         "take_profit_price": 0,
+    #         "confidence_score": 0.1,
+    #         "reasoning": (
+    #             "นอก session เสาร์/อาทิตย์ (09:30-17:30) — ตลาดปิด"
+    #             if now.weekday() >= 5
+    #             else "ตลาดทองปิด — รอ session ถัดไป (Asia 06:00 หรือ US 18:00)"
+    #         ),
+    #     }
 
     # --- Session & Quota check ---
     session = get_current_session(now)
