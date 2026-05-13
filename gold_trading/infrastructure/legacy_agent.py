@@ -1120,30 +1120,30 @@ _SESSIONS_WEEKEND = [
 ]
 
 
-# def _is_market_closed(now: datetime) -> bool:
-#     """ตลาดทองไทยปิด:
-#     - วันอาทิตย์        : ปิดนอก 09:30-17:30
-#     - วันเสาร์          : ปิดนอก 00:00-01:59 (ต่อจาก US ศุกร์) และ 09:30-17:30
-#     - วันจันทร์         : 00:00-05:59 (ไม่มี overnight จากอาทิตย์)
-#     - วันอังคาร-ศุกร์   : 02:00-05:59 (ระหว่าง US end กับ Asia start)
-#     """
-#     weekday = now.weekday()  # 0=Mon … 6=Sun
-#     total_min = now.hour * 60 + now.minute
-#     _sv_open = 9 * 60 + 30  # 09:30
-#     _sv_close = 17 * 60 + 30  # 17:30
+def _is_market_closed(now: datetime) -> bool:
+    """ตลาดทองไทยปิด:
+    - วันอาทิตย์        : ปิดนอก 09:30-17:30
+    - วันเสาร์          : ปิดนอก 00:00-01:59 (ต่อจาก US ศุกร์) และ 09:30-17:30
+    - วันจันทร์         : 00:00-05:59 (ไม่มี overnight จากอาทิตย์)
+    - วันอังคาร-ศุกร์   : 02:00-05:59 (ระหว่าง US end กับ Asia start)
+    """
+    weekday = now.weekday()  # 0=Mon … 6=Sun
+    total_min = now.hour * 60 + now.minute
+    _sv_open = 9 * 60 + 30  # 09:30
+    _sv_close = 17 * 60 + 30  # 17:30
 
-#     if weekday == 6:  # อาทิตย์
-#         return not (_sv_open <= total_min <= _sv_close)
-#     if weekday == 5:  # เสาร์ — เปิด 00:00-01:59 (US ข้ามคืน) + 09:30-17:30
-#         return not (total_min <= 119 or _sv_open <= total_min <= _sv_close)
-#     if weekday == 0:  # จันทร์ — ไม่มี overnight
-#         return total_min < 6 * 60
-#     # อังคาร-ศุกร์: US overnight 00:00-01:59 เปิด, 02:00-05:59 ปิด
-#     if total_min <= 119:
-#         return False
-#     if total_min <= 359:
-#         return True
-#     return False
+    if weekday == 6:  # อาทิตย์
+        return not (_sv_open <= total_min <= _sv_close)
+    if weekday == 5:  # เสาร์ — เปิด 00:00-01:59 (US ข้ามคืน) + 09:30-17:30
+        return not (total_min <= 119 or _sv_open <= total_min <= _sv_close)
+    if weekday == 0:  # จันทร์ — ไม่มี overnight
+        return total_min < 6 * 60
+    # อังคาร-ศุกร์: US overnight 00:00-01:59 เปิด, 02:00-05:59 ปิด
+    if total_min <= 119:
+        return False
+    if total_min <= 359:
+        return True
+    return False
 
 
 def get_current_session(now: datetime = None) -> dict:
@@ -3770,34 +3770,34 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
     print(f"  GOLD SIGNAL AGENT — {now.strftime('%Y-%m-%d %H:%M:%S')}")
     print(sep)
 
-    # --- Market closed guard --- (ปิดชั่วคราวเพื่อ debug)
-    # if _is_market_closed(now):
-    #     print("[MARKET] ตลาดทองปิด — HOLD อัตโนมัติ")
-    #     try:
-    #         _pf = fetch_portfolio()
-    #         if _pf.get("total_gold", 0) > 1e-6:
-    #             _tg_send(
-    #                 f"⚠️ <b>ตลาดปิด — มี Open Position ค้างอยู่</b>\n"
-    #                 f"━━━━━━━━━━━━━━━━━━━━\n"
-    #                 f"🥇 ทองที่ถือ: <b>{_pf['total_gold']:.4f} บาทน้ำหนัก</b>\n"
-    #                 f"💰 ราคาทุน: <b>{_pf.get('avg_cost', 0):,.0f} บาท</b>\n"
-    #                 f"⏰ ตลาดเปิดใหม่: <b>06:00 น.</b>\n"
-    #                 f"📅 {now.strftime('%Y-%m-%d %H:%M:%S')}"
-    #             )
-    #     except Exception:
-    #         pass
-    #     return {
-    #         "action": "HOLD",
-    #         "trade_amount_thb": 0,
-    #         "stop_loss_price": 0,
-    #         "take_profit_price": 0,
-    #         "confidence_score": 0.1,
-    #         "reasoning": (
-    #             "นอก session เสาร์/อาทิตย์ (09:30-17:30) — ตลาดปิด"
-    #             if now.weekday() >= 5
-    #             else "ตลาดทองปิด — รอ session ถัดไป (Asia 06:00 หรือ US 18:00)"
-    #         ),
-    #     }
+    --- Market closed guard --- (ปิดชั่วคราวเพื่อ debug)
+    if _is_market_closed(now):
+        print("[MARKET] ตลาดทองปิด — HOLD อัตโนมัติ")
+        try:
+            _pf = fetch_portfolio()
+            if _pf.get("total_gold", 0) > 1e-6:
+                _tg_send(
+                    f"⚠️ <b>ตลาดปิด — มี Open Position ค้างอยู่</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🥇 ทองที่ถือ: <b>{_pf['total_gold']:.4f} บาทน้ำหนัก</b>\n"
+                    f"💰 ราคาทุน: <b>{_pf.get('avg_cost', 0):,.0f} บาท</b>\n"
+                    f"⏰ ตลาดเปิดใหม่: <b>06:00 น.</b>\n"
+                    f"📅 {now.strftime('%Y-%m-%d %H:%M:%S')}"
+                )
+        except Exception:
+            pass
+        return {
+            "action": "HOLD",
+            "trade_amount_thb": 0,
+            "stop_loss_price": 0,
+            "take_profit_price": 0,
+            "confidence_score": 0.1,
+            "reasoning": (
+                "นอก session เสาร์/อาทิตย์ (09:30-17:30) — ตลาดปิด"
+                if now.weekday() >= 5
+                else "ตลาดทองปิด — รอ session ถัดไป (Asia 06:00 หรือ US 18:00)"
+            ),
+        }
 
     # --- Session & Quota check ---
     session = get_current_session(now)
