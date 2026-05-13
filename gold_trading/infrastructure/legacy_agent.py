@@ -2784,7 +2784,7 @@ def call_llm(prompt: str, model: str = None, thinking_level: str = None) -> dict
 
     _gen_config = types.GenerateContentConfig(
         temperature=0,
-        http_options=types.HttpOptions(timeout=120000),
+        http_options=types.HttpOptions(timeout=45000),  # 45s per call — ลดจาก 120s
     )
 
     client = genai.Client(api_key=GEMINI_API_KEY)
@@ -2859,7 +2859,7 @@ def call_llm_with_retry(
         use_model = GEMINI_FALLBACK_MODEL if use_fallback else GEMINI_TRADING_MODEL
 
         if attempt > 1:
-            wait_sec = 60 if use_fallback else 30
+            wait_sec = 15 if use_fallback else 10
             print(f"[LLM] Waiting {wait_sec}s before attempt {attempt}...")
             time.sleep(wait_sec)
 
@@ -2908,8 +2908,8 @@ def call_llm_with_retry(
         print(f"[LLM] Phase2: 503/504 fallback — trying {GEMINI_FALLBACK_MODEL} × 3")
         for attempt in range(1, 4):
             if attempt > 1:
-                print(f"[LLM] Phase2 waiting 30s before attempt {attempt}...")
-                time.sleep(30)
+                print(f"[LLM] Phase2 waiting 10s before attempt {attempt}...")
+                time.sleep(10)
             try:
                 print(
                     f"[LLM] Phase2 attempt {attempt}/3 — model: {GEMINI_FALLBACK_MODEL}"
@@ -3980,7 +3980,7 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
 
     # --- 4. News + sentiment ---
     print("[4/5] Fetching news + Gemini sentiment...")
-    news = fetch_news_with_sentiment()
+    news = _with_timeout(fetch_news_with_sentiment, 60, {"Yahoo_Gold": [], "Finnhub_Macro": [], "sentiment_score": 0})
 
     # เก็บข้อมูลทั้งหมดก่อน guards — ป้องกัน Dashboard ว่างเมื่อ blackout / loss guard return เร็ว
     global _last_run_data
@@ -4299,22 +4299,33 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
         time_exit_hint=time_exit_hint,
     )
 
-    decision = call_llm_with_retry(
-        prompt,
-        row,
-        price,
-        macro,
-        cash_balance,
-        gold_price=gold_thb,
-        is_emergency=is_emergency,
-        total_gold=portfolio.get("total_gold", 0.0),
-        avg_cost=portfolio.get("avg_cost", 0.0),
-        score_threshold=_base_thresh,
-        news_score=_news_score,
-        htf_bias=_htf_bias,
-        python_signal=_python_signal,
-        time_exit_mode=bool(time_exit_hint),
-        session_name=session["name"] if session else "Europe",
+    decision = _with_timeout(
+        lambda: call_llm_with_retry(
+            prompt,
+            row,
+            price,
+            macro,
+            cash_balance,
+            gold_price=gold_thb,
+            is_emergency=is_emergency,
+            total_gold=portfolio.get("total_gold", 0.0),
+            avg_cost=portfolio.get("avg_cost", 0.0),
+            score_threshold=_base_thresh,
+            news_score=_news_score,
+            htf_bias=_htf_bias,
+            python_signal=_python_signal,
+            time_exit_mode=bool(time_exit_hint),
+            session_name=session["name"] if session else "Europe",
+        ),
+        180,  # 3 minutes hard cap for entire LLM call chain
+        {
+            "action": "HOLD",
+            "trade_amount_thb": 0,
+            "stop_loss_price": 0,
+            "take_profit_price": 0,
+            "confidence_score": 0,
+            "reasoning": "LLM timeout (>180s) — forced HOLD",
+        },
     )
 
     # Inject Python-computed S1/S2/S3 prefix เข้า reasoning ให้ครบ format เดิม

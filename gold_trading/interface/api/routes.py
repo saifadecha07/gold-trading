@@ -171,7 +171,7 @@ def _build_scheduler() -> BackgroundScheduler:
     global _next_run_at
 
     def _run_signal():
-        global _agent_status
+        global _agent_status, _next_run_at
         with _scheduler_lock:
             _agent_status = {"state": "running", "error": None}
         try:
