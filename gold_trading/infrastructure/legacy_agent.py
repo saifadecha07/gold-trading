@@ -1305,20 +1305,27 @@ def get_daily_pnl(avg_cost: float = 0.0) -> float:
 
 
 def compute_sl_tp(
-    action: str, price: float, atr: float, session_name: str = None
+    action: str, price: float, atr: float, session_name: str = None,
+    spread_thb: float = 0.0,
 ) -> tuple:
     """
     คำนวณ SL และ TP จาก ATR ตาม session
     คืน (stop_loss_price, take_profit_price)
     SL จะถูก enforce ให้ห่างจาก entry อย่างน้อย MIN_SL_DISTANCE_THB บาท
+
+    หมายเหตุ: `price` คือ entry (ask สำหรับ BUY, bid สำหรับ SELL)
+    แต่ SL/TP จะ trigger ที่อีกฝั่งของ spread (bid สำหรับ BUY, ask สำหรับ SELL)
+    จึงต้อง shift reference ไปฝั่ง trigger ก่อนคิดระยะ ATR
     """
     sl_mult, tp_mult = _SL_TP_BY_SESSION.get(session_name, _SL_TP_DEFAULT)
     if action == "BUY":
-        sl = round(price - max(atr * sl_mult, MIN_SL_DISTANCE_THB), 2)
-        tp = round(price + max(atr * tp_mult, MIN_TP_DISTANCE_THB), 2)
+        trigger_ref = price - spread_thb            # bid = ask - spread
+        sl = round(trigger_ref - max(atr * sl_mult, MIN_SL_DISTANCE_THB), 2)
+        tp = round(trigger_ref + max(atr * tp_mult, MIN_TP_DISTANCE_THB), 2)
     elif action == "SELL":
-        sl = round(price + max(atr * sl_mult, MIN_SL_DISTANCE_THB), 2)
-        tp = round(price - max(atr * tp_mult, MIN_TP_DISTANCE_THB), 2)
+        trigger_ref = price + spread_thb            # ask = bid + spread
+        sl = round(trigger_ref + max(atr * sl_mult, MIN_SL_DISTANCE_THB), 2)
+        tp = round(trigger_ref - max(atr * tp_mult, MIN_TP_DISTANCE_THB), 2)
     else:
         sl, tp = 0.0, 0.0
     return sl, tp
@@ -4295,7 +4302,8 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
                     _atr_thb = _atr * (current_gold_thb / price)
                 else:
                     _atr_thb = _atr
-                _sl, _tp = compute_sl_tp(_action, _entry_thb, _atr_thb, _session_name)
+                _spread_thb = abs(gold_thb.get("sell", 0) - gold_thb.get("buy", 0)) if gold_thb else 0.0
+                _sl, _tp = compute_sl_tp(_action, _entry_thb, _atr_thb, _session_name, _spread_thb)
                 _sl_m, _tp_m = _SL_TP_BY_SESSION.get(_session_name, _SL_TP_DEFAULT)
                 print(
                     f"[SL/TP] ATR-based (session={_session_name}, SL={_sl_m}×ATR, TP={_tp_m}×ATR)"

@@ -23,15 +23,23 @@ def compute_sl_tp(
     session_name: str | None,
     min_sl_distance: float,
     min_tp_distance: float,
+    spread_thb: float = 0.0,
 ) -> tuple[float, float]:
-    """Return (stop_loss_price, take_profit_price) based on ATR and session."""
+    """Return (stop_loss_price, take_profit_price) based on ATR and session.
+
+    `price` is the entry price (ask for BUY, bid for SELL). SL/TP trigger at
+    the opposite side of the spread (bid for BUY, ask for SELL), so we shift
+    the reference to the trigger side before applying the ATR distance.
+    """
     sl_mult, tp_mult = _SL_TP_BY_SESSION.get(session_name or "", _SL_TP_DEFAULT)
     if action == TradeAction.BUY:
-        sl = round(price - max(atr * sl_mult, min_sl_distance), 2)
-        tp = round(price + max(atr * tp_mult, min_tp_distance), 2)
+        trigger_ref = price - spread_thb            # bid = ask - spread
+        sl = round(trigger_ref - max(atr * sl_mult, min_sl_distance), 2)
+        tp = round(trigger_ref + max(atr * tp_mult, min_tp_distance), 2)
     elif action == TradeAction.SELL:
-        sl = round(price + max(atr * sl_mult, min_sl_distance), 2)
-        tp = round(price - max(atr * tp_mult, min_tp_distance), 2)
+        trigger_ref = price + spread_thb            # ask = bid + spread
+        sl = round(trigger_ref + max(atr * sl_mult, min_sl_distance), 2)
+        tp = round(trigger_ref - max(atr * tp_mult, min_tp_distance), 2)
     else:
         sl, tp = 0.0, 0.0
     return sl, tp

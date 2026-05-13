@@ -162,6 +162,7 @@ class GenerateTradingSignal:
                 action, entry, atr_thb, session.name,
                 settings.MIN_SL_DISTANCE_THB,
                 settings.MIN_TP_DISTANCE_THB,
+                gold_price.spread,
             )
             sl = adjust_sl_round_number(sl, action, 100,
                                         settings.SL_ROUND_BUFFER_THB,
