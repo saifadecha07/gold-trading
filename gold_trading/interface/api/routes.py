@@ -240,6 +240,14 @@ def create_app() -> Flask:
                 static_url_path="")
     CORS(app)
 
+    # Pre-populate _last_run_data from DB cache so /api/market returns stale data
+    # immediately on startup instead of 503 (for ~90s until first run_agent() completes)
+    _cached_run = agent._load_run_cache()
+    if _cached_run:
+        with agent._last_run_data_lock:
+            agent._last_run_data = _cached_run
+        print("[STARTUP] Run cache loaded — /api/market ready immediately", flush=True)
+
     sched = _build_scheduler()
     sched.start()
     job = sched.get_job("signal_agent")

@@ -252,6 +252,13 @@ def _init_db():
                 "INSERT INTO portfolio_config (id, cash_balance) VALUES (1, 1500)"
                 " ON CONFLICT (id) DO NOTHING"
             )
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS run_cache (
+                    id        INTEGER PRIMARY KEY,
+                    data_json TEXT,
+                    saved_at  TIMESTAMPTZ DEFAULT NOW()
+                )
+            """)
         conn.commit()
         conn.close()
     else:
@@ -294,6 +301,13 @@ def _init_db():
         conn.execute(
             "INSERT OR IGNORE INTO portfolio_config (id, cash_balance) VALUES (1, 1500)"
         )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS run_cache (
+                id        INTEGER PRIMARY KEY,
+                data_json TEXT,
+                saved_at  TEXT DEFAULT (datetime('now'))
+            )
+        """)
         conn.commit()
         conn.close()
 
@@ -331,6 +345,93 @@ for _init_attempt in range(5):
         time.sleep(2 ** _init_attempt)
 else:
     raise RuntimeError(f"DB initialization failed after 5 attempts: {_init_db_last_err}")
+
+
+def _save_run_cache(data: dict) -> None:
+    """Persist _last_run_data to DB so /api/market returns stale data on startup instead of 503."""
+    try:
+        import io
+        ohlcv = data.get("ohlcv")
+        serialized = {
+            "row": data.get("row", {}),
+            "ohlcv_json": ohlcv.to_json(orient="split") if (ohlcv is not None and not ohlcv.empty) else None,
+            "macro": data.get("macro", {}),
+            "gold_thb": data.get("gold_thb"),
+            "news": data.get("news"),
+            "fetched_at": data["fetched_at"].isoformat() if isinstance(data.get("fetched_at"), datetime) else "",
+        }
+        payload = json.dumps(serialized, default=str)
+        conn = _get_db()
+        try:
+            if _DB_IS_POSTGRES:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO run_cache (id, data_json) VALUES (1, %s)"
+                        " ON CONFLICT (id) DO UPDATE SET data_json = EXCLUDED.data_json, saved_at = NOW()",
+                        (payload,),
+                    )
+                conn.commit()
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO run_cache (id, data_json, saved_at) VALUES (1, ?, datetime('now'))",
+                    (payload,),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"[CACHE] save failed: {e}")
+
+
+def _load_run_cache() -> dict | None:
+    """Load persisted _last_run_data from DB. Returns None if no cache or older than 4 hours."""
+    try:
+        import io as _io
+        conn = _get_db()
+        try:
+            if _DB_IS_POSTGRES:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT data_json FROM run_cache WHERE id = 1")
+                    row = cur.fetchone()
+                    payload = row[0] if row else None
+            else:
+                cur = conn.execute("SELECT data_json FROM run_cache WHERE id = 1")
+                row = cur.fetchone()
+                payload = row["data_json"] if row else None
+        finally:
+            conn.close()
+
+        if not payload:
+            return None
+
+        serialized = json.loads(payload)
+
+        fetched_at_str = serialized.get("fetched_at", "")
+        try:
+            fetched_at = datetime.fromisoformat(fetched_at_str)
+        except Exception:
+            return None
+
+        age_min = (now_thai() - fetched_at.replace(tzinfo=None)).total_seconds() / 60
+        if age_min > 240:
+            print(f"[CACHE] Stale ({age_min:.0f}m old) — skipped", flush=True)
+            return None
+
+        ohlcv_json = serialized.get("ohlcv_json")
+        ohlcv = pd.read_json(_io.StringIO(ohlcv_json), orient="split") if ohlcv_json else pd.DataFrame()
+
+        print(f"[CACHE] Loaded run cache from {age_min:.0f}m ago", flush=True)
+        return {
+            "row": serialized.get("row", {}),
+            "ohlcv": ohlcv,
+            "macro": serialized.get("macro", {}),
+            "gold_thb": serialized.get("gold_thb"),
+            "news": serialized.get("news"),
+            "fetched_at": fetched_at,
+        }
+    except Exception as e:
+        print(f"[CACHE] load failed: {e}", flush=True)
+        return None
 
 
 # ==========================================
@@ -3893,6 +3994,7 @@ def _run_agent_impl(time_exit_hint: str = "") -> dict:
             "news": news,
             "fetched_at": now_thai(),
         }
+    _save_run_cache(_last_run_data)
 
     # Win Rate alert ย้ายไป check_tp_sl_alert() แล้ว (ส่งตี 2 วันละครั้ง)
 
