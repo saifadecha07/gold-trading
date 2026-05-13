@@ -402,6 +402,7 @@ def _load_run_cache() -> dict | None:
             conn.close()
 
         if not payload:
+            print("[CACHE] run_cache table is empty — no data to restore", flush=True)
             return None
 
         serialized = json.loads(payload)
@@ -410,10 +411,11 @@ def _load_run_cache() -> dict | None:
         try:
             fetched_at = datetime.fromisoformat(fetched_at_str)
         except Exception:
+            print(f"[CACHE] Bad fetched_at value: {fetched_at_str!r} — skipped", flush=True)
             return None
 
         age_min = (now_thai() - fetched_at.replace(tzinfo=None)).total_seconds() / 60
-        if age_min > 240:
+        if age_min > 720:  # 12h — ครอบคลุม market-closed window (4h) + buffer
             print(f"[CACHE] Stale ({age_min:.0f}m old) — skipped", flush=True)
             return None
 

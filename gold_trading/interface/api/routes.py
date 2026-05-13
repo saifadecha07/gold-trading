@@ -247,6 +247,8 @@ def create_app() -> Flask:
         with agent._last_run_data_lock:
             agent._last_run_data = _cached_run
         print("[STARTUP] Run cache loaded — /api/market ready immediately", flush=True)
+    else:
+        print("[STARTUP] No run cache — /api/market will return loading until first agent run (~5s)", flush=True)
 
     sched = _build_scheduler()
     sched.start()
