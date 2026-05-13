@@ -240,3 +240,4 @@ Score threshold:
 | Notifications | Telegram Bot API |
 | Deployment | Railway (Docker) |
 | Architecture | Clean Architecture + DDD |
+.
