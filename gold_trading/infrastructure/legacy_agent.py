@@ -2211,8 +2211,10 @@ def _derive_signal_score(
         score += max(-3.0, min(3.0, float(news_score)))
 
     # --- HTF Bias Multiplier ---
+    # ใช้ sign-preserving เพื่อให้ BULLISH ×1.2 ช่วย BUY และลด SELL (ไม่ใช่เพิ่ม SELL)
     _htf_mult = {"BULLISH": 1.2, "NEUTRAL": 1.0, "BEARISH": 0.8}
-    score *= _htf_mult.get(htf_bias, 1.0)
+    _sign = 1 if score >= 0 else -1
+    score = _sign * abs(score) * _htf_mult.get(htf_bias, 1.0)
 
     return int(round(score))
 
