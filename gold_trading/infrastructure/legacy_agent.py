@@ -3076,6 +3076,37 @@ def save_trade(decision: dict):
             conn.close()
 
 
+def update_last_buy_sl(new_sl: float) -> bool:
+    """UPDATE stop_loss_price ของ BUY trade ล่าสุดใน DB (ใช้โดย trailing stop)"""
+    conn = None
+    ph = "%s" if _DB_IS_POSTGRES else "?"
+    try:
+        conn = _get_db()
+        sql = (
+            f"UPDATE trades SET stop_loss_price = {ph} WHERE id = "
+            f"(SELECT id FROM trades WHERE action='BUY' ORDER BY id DESC LIMIT 1)"
+        )
+        if _DB_IS_POSTGRES:
+            with conn.cursor() as cur:
+                cur.execute(sql, (round(new_sl, 2),))
+                updated = cur.rowcount
+        else:
+            cur = conn.execute(sql, (round(new_sl, 2),))
+            updated = cur.rowcount
+        conn.commit()
+        if updated:
+            print(f"[TRAIL] ✅ SL updated → {new_sl:,.2f} THB in DB")
+            return True
+        print("[TRAIL] ⚠️ ไม่พบ BUY trade — ไม่ได้ update SL")
+        return False
+    except Exception as e:
+        print(f"[TRAIL] ❌ update_last_buy_sl failed: {e}")
+        return False
+    finally:
+        if conn:
+            conn.close()
+
+
 def execute_trade(decision: dict, gold_price: dict, portfolio: dict = None) -> bool:
     """
     บันทึกการซื้อขายจริงลงตาราง transactions และตัด/เพิ่มเงินสดใน portfolio_config
@@ -3540,17 +3571,20 @@ def check_tp_sl_alert() -> None:
     trigger = entry_est + tp_distance * TRAILING_STOP_PCT
     if price >= trigger and sl < entry_est and _should_alert("TRAIL"):
         _tp_sl_alert_sent["TRAIL"] = now_ts
+        db_updated = update_last_buy_sl(entry_est)
+        status_line = "✅ อัพเดท SL ใน DB แล้ว" if db_updated else "⚠️ ไม่สามารถอัพเดท SL ใน DB — โปรดย้าย SL เอง"
         msg = (
-            f"📈 <b>Trailing Stop — ย้าย SL มา Breakeven</b>\n"
+            f"📈 <b>Trailing Stop — SL ย้ายมา Breakeven แล้ว</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
             f"🎯 Trigger ที่ {TRAILING_STOP_PCT:.0%} ของ TP: <b>{trigger:,.2f} THB</b>\n"
-            f"➡️ ย้าย SL จาก <b>{sl:,.2f}</b> → <b>{entry_est:,.2f} THB</b> (breakeven)\n"
+            f"➡️ SL ใหม่: <b>{entry_est:,.2f} THB</b> (breakeven)\n"
+            f"{status_line}\n"
             f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
         )
         try:
             _tg_send(msg)
-            print(f"[TP/SL] 📈 Trailing stop alert sent (trigger={trigger:.2f})")
+            print(f"[TP/SL] 📈 Trailing stop triggered — SL → {entry_est:,.2f} (trigger={trigger:.2f})")
         except Exception as e:
             print(f"[TP/SL] Telegram failed: {e}")
 
