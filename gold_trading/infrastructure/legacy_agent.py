@@ -1194,7 +1194,7 @@ def get_current_session(now: datetime = None) -> dict:
         elapsed_min = elapsed_s / 60
         if front_loaded:
             # รอ front_offset นาทีแรกให้ตลาดตั้งทิศ แล้ว emergency window 60 นาที
-            # Asia: offset=60 → emergency 07:00-08:00 | Europe: offset=300 → emergency 17:00-18:00
+            # Asia: offset=240 → emergency 10:00-11:00 | Europe: offset=120 → emergency 14:00-15:00
             # Sat/Sun:     offset=210 → emergency 13:00-14:00 (09:30 + 3.5h)
             w = elapsed_min - front_offset
             if 0 <= w < EMERGENCY_MINUTES:
@@ -1203,8 +1203,10 @@ def get_current_session(now: datetime = None) -> dict:
                 is_hard = FINAL_EMERGENCY_MINUTES <= w_remain < HARD_EMERGENCY_MINUTES
                 is_soft = HARD_EMERGENCY_MINUTES <= w_remain < EMERGENCY_MINUTES
             else:
+                w_remain = 0.0
                 is_final = is_hard = is_soft = False
         else:
+            w_remain = remain  # end-based: window remaining = session remaining
             is_final = remain < FINAL_EMERGENCY_MINUTES
             is_hard = FINAL_EMERGENCY_MINUTES <= remain < HARD_EMERGENCY_MINUTES
             is_soft = HARD_EMERGENCY_MINUTES <= remain < EMERGENCY_MINUTES
@@ -1222,6 +1224,7 @@ def get_current_session(now: datetime = None) -> dict:
             "progress_pct": round(pct * 100, 1),
             "elapsed_min": round(elapsed_min, 1),
             "remaining_min": round(remain, 1),
+            "emergency_window_remaining_min": round(w_remain, 1),
             "is_emergency": is_soft or is_hard or is_final,
             "is_soft_emergency": is_soft,
             "is_hard_emergency": is_hard,
@@ -1261,7 +1264,7 @@ def get_current_session(now: datetime = None) -> dict:
     if 6 * 60 <= total_min <= 11 * 60 + 59:  # Asia 06:00-11:59
         ss = now.replace(hour=6, minute=0, second=0, microsecond=0)
         se = now.replace(hour=11, minute=59, second=59, microsecond=999999)
-        return _build("Asia", "Thai Gold Arbitrage & Range", ss, se, False, front_loaded=True, front_offset=300)
+        return _build("Asia", "Thai Gold Arbitrage & Range", ss, se, False, front_loaded=True, front_offset=240)
 
     if 12 * 60 <= total_min <= 17 * 60 + 59:  # Europe 12:00-17:59
         ss = now.replace(hour=12, minute=0, second=0, microsecond=0)
@@ -1932,32 +1935,39 @@ def generate_session_state(
 
         if is_final:
             if has_position:
-                # มี position อยู่ → force SELL ปิดก่อน session จบ
                 lines.append(
                     f"🔴 FINAL EMERGENCY: {remaining:.0f} min left, quota {trade_count}/{QUOTA_MIN_TRADES}. "
                     f"MUST SELL NOW to close position. SL={FINAL_SL_THB} THB / TP={FINAL_TP_THB} THB. Override all rules."
                 )
             else:
-                # ไม่มี position → ไม่เปิด BUY ใหม่ใน 5 นาทีสุดท้าย เพราะเวลาไม่พอ BUY+SELL ทัน
                 lines.append(
                     f"🔴 FINAL EMERGENCY: {remaining:.0f} min left, quota {trade_count}/{QUOTA_MIN_TRADES}. "
                     f"No open position — HOLD (insufficient time to open and close a BUY before session ends)."
                 )
+        elif is_hard:
+            if has_position:
+                # มี position → ยังมีเวลา 10-30 นาที ปล่อย SL/TP ทำงานต่อ ไม่ force SELL
+                lines.append(
+                    f"⚠️  HARD EMERGENCY: {remaining:.0f} min left, quota {trade_count}/{QUOTA_MIN_TRADES}. "
+                    f"Position open ({position_age_min:.0f} min) — hold and let SL/TP work. "
+                    f"SL={EMERGENCY_SL_THB} THB / TP={EMERGENCY_TP_THB} THB."
+                )
+            else:
+                # ไม่มี position → force BUY ทันที
+                lines.append(
+                    f"⚠️  HARD EMERGENCY: {remaining:.0f} min left, still need {shortage} trade(s). "
+                    f"MUST BUY NOW (trade_amount_thb={MIN_TRADE_AMOUNT_THB}). "
+                    f"System will apply tight SL={EMERGENCY_SL_THB} THB / TP={EMERGENCY_TP_THB} THB. Override score/spread."
+                )
         elif fresh_pos:
-            # เพิ่งซื้อใน session นี้ — รอ tight SL/TP ทำงาน
+            # Soft emergency + position เพิ่งเปิด → รอ SL/TP ทำงานก่อน
             lines.append(
                 f"⚠️  EMERGENCY: {remaining:.0f} min left, quota {trade_count}/{QUOTA_MIN_TRADES}. "
                 f"Position is fresh ({position_age_min:.0f} min old) — DO NOT force SELL. "
                 f"System applied SL={EMERGENCY_SL_THB} THB / TP={EMERGENCY_TP_THB} THB, let it work."
             )
-        elif is_hard or is_final:
-            forced_action = "SELL (close position)" if has_position else "BUY"
-            lines.append(
-                f"⚠️  HARD EMERGENCY: {remaining:.0f} min left, still need {shortage} trade(s). "
-                f"MUST {forced_action} NOW (trade_amount_thb={MIN_TRADE_AMOUNT_THB}). "
-                f"System will apply tight SL={EMERGENCY_SL_THB} THB / TP={EMERGENCY_TP_THB} THB. Override score/spread."
-            )
         else:
+            # Soft emergency + position ไม่ fresh (หรือไม่มี position)
             forced_action = "SELL (close position)" if has_position else "BUY"
             lines.append(
                 f"⚠️  SOFT EMERGENCY: {remaining:.0f} min left, still need {shortage} trade(s). "
@@ -3514,19 +3524,22 @@ def check_tp_sl_alert() -> None:
                 print(f"[TIME-EXIT] run_agent() failed: {e}")
             return  # run_agent() จัดการต่อแล้ว
 
-    # 6. Emergency TIME_EXIT — force-sell ก่อนจบ session เพื่อนับ quota
+    # 6. Emergency TIME_EXIT — force-sell เฉพาะ Final emergency (< 10 นาทีสุดท้ายของ window)
+    # Soft/Hard: ปล่อย SL/TP ทำงานต่อ, Final: เวลาหมดแล้ว force ปิด position
     position_age_mini = get_open_position_age()
     session_now = get_current_session()
-    is_emergency_exit = session_now and session_now.get("is_emergency", False)
+    is_emergency_exit = session_now and session_now.get("is_final_emergency", False)
     if is_emergency_exit:
         _quota_check = get_session_trade_count(
             session_now["quota_start"], session_now["quota_end"]
         )
         _quota_met = _quota_check >= QUOTA_MIN_TRADES
+        # front-loaded: ใช้ window remaining แทน session remaining เพื่อ force exit ก่อน window จบ
+        _exit_ref_min = session_now.get("emergency_window_remaining_min", session_now["remaining_min"])
         if _quota_met:
-            effective_time_exit = max(20.0, session_now["remaining_min"] - 2)
+            effective_time_exit = max(20.0, _exit_ref_min - 2)
         else:
-            effective_time_exit = max(2.0, session_now["remaining_min"] - 2)
+            effective_time_exit = max(2.0, _exit_ref_min - 2)
         if position_age_mini >= effective_time_exit and _should_alert("TIME_EXIT_EMERGENCY"):
             entry_est = _entry_price if _entry_price > 0 else (sl + tp) / 2
             is_profit = price > entry_est
