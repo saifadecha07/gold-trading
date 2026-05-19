@@ -1261,7 +1261,7 @@ def get_current_session(now: datetime = None) -> dict:
     if 6 * 60 <= total_min <= 11 * 60 + 59:  # Asia 06:00-11:59
         ss = now.replace(hour=6, minute=0, second=0, microsecond=0)
         se = now.replace(hour=11, minute=59, second=59, microsecond=999999)
-        return _build("Asia", "Thai Gold Arbitrage & Range", ss, se, False, front_loaded=True, front_offset=240)
+        return _build("Asia", "Thai Gold Arbitrage & Range", ss, se, False, front_loaded=True, front_offset=300)
 
     if 12 * 60 <= total_min <= 17 * 60 + 59:  # Europe 12:00-17:59
         ss = now.replace(hour=12, minute=0, second=0, microsecond=0)
