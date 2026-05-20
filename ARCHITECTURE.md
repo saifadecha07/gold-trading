@@ -175,15 +175,16 @@ Every 30 minutes (APScheduler)
 
 ## Session Schedule (Thai Time)
 
-| Session   | Time            | Emergency Window     | Type        |
-|-----------|-----------------|----------------------|-------------|
-| Asia      | 06:00 – 11:59   | 07:00 – 08:00        | front-loaded|
-| Europe    | 12:00 – 17:59   | 17:00 – 17:59        | front-loaded|
-| US        | 18:00 – 01:59+1 | last 60 min (≈00:59)  | end-of-session |
-| Saturday  | 09:30 – 17:30   | 13:00 – 14:00        | front-loaded|
-| Sunday    | 09:30 – 17:30   | 13:00 – 14:00        | front-loaded|
+| Session  | Time            | Emergency Window     | Type           |
+| -------- | --------------- | -------------------- | -------------- |
+| Asia     | 06:00 – 11:59   | 07:00 – 08:00        | front-loaded   |
+| Europe   | 12:00 – 17:59   | 17:00 – 17:59        | front-loaded   |
+| US       | 18:00 – 01:59+1 | last 60 min (≈00:59) | end-of-session |
+| Saturday | 09:30 – 17:30   | 13:00 – 14:00        | front-loaded   |
+| Sunday   | 09:30 – 17:30   | 13:00 – 14:00        | front-loaded   |
 
 Emergency phases (within window):
+
 - **Soft**: 30–60 min remaining — force if score ≥ 1
 - **Hard**: 10–30 min remaining — force trade
 - **Final**: < 10 min remaining — force close position, no new BUY
@@ -192,17 +193,18 @@ Emergency phases (within window):
 
 ## Score Weights by Session
 
-| Indicator     | Asia | Europe | US   | Weekend |
-|---------------|------|--------|------|---------|
-| RSI           | ×1.0 | ×1.0   | ×1.0 | ×1.5    |
-| MACD Hist     | ×1.0 | ×1.0   | ×1.8 | ×1.0    |
-| EMA Cross     | ±1   | ±1     | ±1   | ±1      |
-| BB touch      | ±1   | ±1     | ±1   | ±1      |
-| ROC           | ±1   | ±1     | ±1   | ±1      |
-| DXY ROC       | ±1   | ±1     | ±1   | ±1      |
-| News          | ±2   | ±2     | ±2   | ±2      |
+| Indicator | Asia | Europe | US   | Weekend |
+| --------- | ---- | ------ | ---- | ------- |
+| RSI       | ×1.0 | ×1.0   | ×1.0 | ×1.5    |
+| MACD Hist | ×1.0 | ×1.0   | ×1.8 | ×1.0    |
+| EMA Cross | ±1   | ±1     | ±1   | ±1      |
+| BB touch  | ±1   | ±1     | ±1   | ±1      |
+| ROC       | ±1   | ±1     | ±1   | ±1      |
+| DXY ROC   | ±1   | ±1     | ±1   | ±1      |
+| News      | ±2   | ±2     | ±2   | ±2      |
 
 Score threshold:
+
 - **Phase 1 (Alpha)**: Asia/Europe 5, US 8, Weekend 4
 - **Phase 2 (Quota)**: Asia/Europe 3, US 6, Weekend 3
 
@@ -210,34 +212,35 @@ Score threshold:
 
 ## Risk Management Rules
 
-| Rule | Value |
-|------|-------|
-| Min trade amount | 1,000 THB |
-| Risk per trade | 3% of cash |
-| Daily loss limit | cash × 3% × 2 (min 150 THB) |
-| Session loss limit | cash × 3% (min 50 THB) |
-| SL cooldown after hit | 60 min |
-| Spread limit | 125 THB |
-| Min SL distance | 150 THB |
-| Min TP distance | 200 THB |
-| Trailing stop | 50% of TP distance |
-| SL round-number buffer | ±20 THB → shift 30 THB |
+| Rule                   | Value                       |
+| ---------------------- | --------------------------- |
+| Min trade amount       | 1,000 THB                   |
+| Risk per trade         | 3% of cash                  |
+| Daily loss limit       | cash × 3% × 2 (min 150 THB) |
+| Session loss limit     | cash × 3% (min 50 THB)      |
+| SL cooldown after hit  | 60 min                      |
+| Spread limit           | 125 THB                     |
+| Min SL distance        | 150 THB                     |
+| Min TP distance        | 200 THB                     |
+| Trailing stop          | 50% of TP distance          |
+| SL round-number buffer | ±20 THB → shift 30 THB      |
 
 ---
 
 ## Tech Stack
 
-| Component | Technology |
-|-----------|-----------|
-| Language | Python 3.11 |
-| Web Framework | Flask + Flask-CORS |
-| Scheduler | APScheduler |
-| Database | SQLite (local) / PostgreSQL (Railway) |
-| LLM | Google Gemini 3 Flash (trading) + 2.5 Flash (fallback/sentiment) |
-| Market Data | Twelve Data API (indicators), yfinance (macro) |
-| Gold Price | Hua Seng Heng API (96.5%) |
-| News | Yahoo Finance RSS + Finnhub |
-| Notifications | Telegram Bot API |
-| Deployment | Railway (Docker) |
-| Architecture | Clean Architecture + DDD |
+| Component     | Technology                                                       |
+| ------------- | ---------------------------------------------------------------- |
+| Language      | Python 3.11                                                      |
+| Web Framework | Flask + Flask-CORS                                               |
+| Scheduler     | APScheduler                                                      |
+| Database      | SQLite (local) / PostgreSQL (Railway)                            |
+| LLM           | Google Gemini 3 Flash (trading) + 2.5 Flash (fallback/sentiment) |
+| Market Data   | Twelve Data API (indicators), yfinance (macro)                   |
+| Gold Price    | Hua Seng Heng API (96.5%)                                        |
+| News          | Yahoo Finance RSS + Finnhub                                      |
+| Notifications | Telegram Bot API                                                 |
+| Deployment    | Railway (Docker)                                                 |
+| Architecture  | Clean Architecture + DDD                                         |
+
 ..
