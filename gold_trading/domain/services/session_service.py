@@ -132,7 +132,7 @@ def get_current_session(now: datetime) -> TradingSession | None:
         ss = now.replace(hour=12, minute=0, second=0, microsecond=0)
         se = now.replace(hour=17, minute=59, second=59, microsecond=999999)
         return _build("Europe", "Trend Breakout", ss, se, False, now,
-                      front_loaded=True, front_offset=300)
+                      front_loaded=True, front_offset=60)
 
     if total_min >= 18 * 60:                   # US 18:00-23:59
         nxt = now + timedelta(days=1)
