@@ -106,7 +106,8 @@ def get_current_session(now: datetime) -> TradingSession | None:
             prev = now - timedelta(days=1)
             ss = prev.replace(hour=18, minute=0, second=0, microsecond=0)
             se = now.replace(hour=1, minute=59, second=59, microsecond=999999)
-            return _build("US", "News-Driven Intelligence", ss, se, False, now)
+            return _build("US", "News-Driven Intelligence", ss, se, False, now,
+                          front_loaded=True, front_offset=240)
         if sv_open <= total_min <= sv_close:
             ss = now.replace(hour=9, minute=30, second=0, microsecond=0)
             se = now.replace(hour=17, minute=30, second=59, microsecond=999999)
@@ -119,7 +120,8 @@ def get_current_session(now: datetime) -> TradingSession | None:
         prev = now - timedelta(days=1)
         ss = prev.replace(hour=18, minute=0, second=0, microsecond=0)
         se = now.replace(hour=1, minute=59, second=59, microsecond=999999)
-        return _build("US", "News-Driven Intelligence", ss, se, False, now)
+        return _build("US", "News-Driven Intelligence", ss, se, False, now,
+                      front_loaded=True, front_offset=240)
 
     # ── Weekday regular sessions ───────────────────────────────────────────────
     if 6 * 60 <= total_min <= 11 * 60 + 59:   # Asia 06:00-11:59
@@ -138,6 +140,7 @@ def get_current_session(now: datetime) -> TradingSession | None:
         nxt = now + timedelta(days=1)
         ss = now.replace(hour=18, minute=0, second=0, microsecond=0)
         se = nxt.replace(hour=1, minute=59, second=59, microsecond=999999)
-        return _build("US", "News-Driven Intelligence", ss, se, False, now)
+        return _build("US", "News-Driven Intelligence", ss, se, False, now,
+                      front_loaded=True, front_offset=240)
 
     return None  # 02:00-05:59 or Monday 00:00-05:59 — market closed

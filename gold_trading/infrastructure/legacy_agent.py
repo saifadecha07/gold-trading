@@ -1246,7 +1246,7 @@ def get_current_session(now: datetime = None) -> dict:
             prev = now - timedelta(days=1)
             ss = prev.replace(hour=18, minute=0, second=0, microsecond=0)
             se = now.replace(hour=1, minute=59, second=59, microsecond=999999)
-            return _build("US", "News-Driven Intelligence", ss, se, False)
+            return _build("US", "News-Driven Intelligence", ss, se, False, front_loaded=True, front_offset=240)
         if _sv_open <= total_min <= _sv_close:  # 09:30-17:30
             ss = now.replace(hour=9, minute=30, second=0, microsecond=0)
             se = now.replace(hour=17, minute=30, second=59, microsecond=999999)
@@ -1258,7 +1258,7 @@ def get_current_session(now: datetime = None) -> dict:
         prev = now - timedelta(days=1)
         ss = prev.replace(hour=18, minute=0, second=0, microsecond=0)
         se = now.replace(hour=1, minute=59, second=59, microsecond=999999)
-        return _build("US", "News-Driven Intelligence", ss, se, False)
+        return _build("US", "News-Driven Intelligence", ss, se, False, front_loaded=True, front_offset=240)
 
     # ── จ-ศ sessions ปกติ ────────────────────────────────────────────────────
     if 6 * 60 <= total_min <= 11 * 60 + 59:  # Asia 06:00-11:59
@@ -1275,7 +1275,7 @@ def get_current_session(now: datetime = None) -> dict:
         nxt = now + timedelta(days=1)
         ss = now.replace(hour=18, minute=0, second=0, microsecond=0)
         se = nxt.replace(hour=1, minute=59, second=59, microsecond=999999)
-        return _build("US", "News-Driven Intelligence", ss, se, False)
+        return _build("US", "News-Driven Intelligence", ss, se, False, front_loaded=True, front_offset=240)
 
     return None  # 02:00-05:59 หรือ จันทร์ 00:00-05:59 — ตลาดปิด
 
