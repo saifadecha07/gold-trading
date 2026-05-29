@@ -3378,6 +3378,45 @@ def check_tp_sl_alert() -> None:
     def _should_alert(key: str) -> bool:
         return now_ts - _tp_sl_alert_sent.get(key, 0) > cooldown
 
+    # --- US Session Hard Close ตอน 01:55 ---
+    # Force SELL ทุก position ที่เหลืออยู่ก่อน US session ปิด 01:59
+    # เพื่อป้องกัน gap ข้ามคืนที่อาจเกิดขึ้นระหว่าง 02:00-05:59
+    _session_hc = get_current_session()
+    if (
+        _session_hc
+        and _session_hc["name"] == "US"
+        and _session_hc["remaining_min"] <= 5
+        and _should_alert("US_HARD_CLOSE")
+    ):
+        _tp_sl_alert_sent["US_HARD_CLOSE"] = now_ts
+        _hc_pnl = price - _entry_price if _entry_price > 0 else 0
+        _hc_reason = (
+            f"US SESSION HARD CLOSE: เหลือ {_session_hc['remaining_min']:.0f} นาทีก่อนปิด 01:59 "
+            f"— Force SELL ปิด position ก่อน gap ข้ามคืน "
+            f"(ราคา {price:,.2f} THB avg_cost {_entry_price:,.2f} THB P&L {_hc_pnl:+,.0f} THB)"
+        )
+        _save_mini_sell(_hc_reason, price, sl, tp, portfolio.get("total_gold", 0.0))
+        try:
+            _tg_send(
+                f"🔔 <b>US SESSION HARD CLOSE — Force SELL</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⏱️ เหลือเวลา: <b>{_session_hc['remaining_min']:.0f} นาที</b> ก่อน session ปิด 01:59\n"
+                f"💰 ราคาทองไทย: <b>{price:,.2f} THB</b>\n"
+                f"💵 ราคาทุน (avg_cost): <b>{_entry_price:,.2f} THB</b>\n"
+                f"📊 P&L: <b>{_hc_pnl:+,.0f} THB/บาทน้ำหนัก</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⚠️ ระบบสร้าง <b>SELL signal</b> แล้ว (Force ปิดก่อน gap)\n"
+                f"📝 กรุณาบันทึก transaction ในหน้า Transaction\n"
+                f"⏰ {now_thai().strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            print(
+                f"[US HARD CLOSE] Force SELL — remaining={_session_hc['remaining_min']:.0f}min "
+                f"price={price:,.2f} avg_cost={_entry_price:,.2f} P&L={_hc_pnl:+,.0f}"
+            )
+        except Exception as e:
+            print(f"[US HARD CLOSE] Telegram failed: {e}")
+        return
+
     if price >= tp and _should_alert("TP"):
         _tp_sl_alert_sent["TP"] = now_ts
         # Item 6: TP hit → reset consecutive SL counter
